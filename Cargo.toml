@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/siphon-pbx-flow"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/siphon-project/siphon-pbx"
+publish = false
+
+# House rules enforced by the compiler rather than by review:
+# - no `.unwrap()` / `.expect()` outside tests (clippy.toml allows them in `#[cfg(test)]`),
+# - no `unsafe` anywhere in this workspace. Nothing a PBX control plane does needs it; the
+#   code that legitimately does (transport, allocator, codecs) lives in siphon-sip / siphon-rtp.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

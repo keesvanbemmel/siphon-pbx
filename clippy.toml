@@ -1,0 +1,11 @@
+# Clippy configuration for siphon-pbx (conventions shared with siphon-sip and siphon-rtp).
+#
+# too-many-arguments-threshold: call-control and flow-block signatures legitimately carry many
+# protocol and policy fields, so the default of 7 yields false positives. 12 is siphon-sip's value:
+# the lint still flags genuinely egregious signatures without scattering allow attributes.
+too-many-arguments-threshold = 12
+
+# The workspace denies `unwrap_used` / `expect_used` in production code (see Cargo.toml). Tests are
+# where a panic on an unexpected value is the correct failure, so they stay allowed there.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true

@@ -1,0 +1,41 @@
+name: repo hygiene
+
+# Two guards over every tracked file:
+# 1. no reference to local, gitignored tooling or its scratch directories;
+# 2. no third-party product names. Comparisons with other products are kept out of the tree, and
+#    so are the names themselves.
+# The search patterns are assembled from fragments at run time, so this file contains none of the
+# literal strings it forbids. .gitignore and .dockerignore list the local directories on purpose
+# and are excluded from the first scan.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  no-stray-references:
+    name: no stray local-tooling or product references
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Scan for local-tooling references
+        run: |
+          p1='cl''aude'; p2='anthr''opic'; p3='sub''agent'; p4='project mem''ory'
+          if git grep -nIiE "$p1|$p2|$p3|$p4" -- . ':!.gitignore' ':!.dockerignore'; then
+            echo "::error::a tracked file references local tooling that must stay out of the repo; reword it"
+            exit 1
+          fi
+          echo "clean: no local-tooling references"
+      - name: Scan for third-party product names
+        run: |
+          v1='yea''star'; v2='3''cx'; v3='porta''one'; v4='porta''sip'; v5='porta''switch'; v6='tel''smart'
+          if git grep -nIiwE "$v1|$v2|$v3|$v4|$v5|$v6" -- .; then
+            echo "::error::a tracked file names a third-party product; describe the behaviour generically"
+            exit 1
+          fi
+          echo "clean: no third-party product names"
