@@ -5,3 +5,29 @@ All notable changes to siphon-pbx are documented here. The format follows
 [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+### Added
+
+- Call-flow model, validator, sans-IO executor, queue engine and deterministic simulator
+  (`siphon-pbx-flow`).
+- The server: Postgres storage with embedded migrations, first-run setup behind a one-time code,
+  sessions, and a JSON API for extensions, prompts, mailboxes, schedules, overrides, queues and flows
+  (`siphon-pbx-core`, `siphon-pbx-api`, `siphon-pbx`).
+- Flows are edited as drafts with a revision (so two tabs cannot overwrite each other), published as
+  immutable versions, and rolled back by making an earlier version live again. A published version's
+  inbound numbers claim those numbers system-wide.
+- The web UI: setup wizard, flow editor on a canvas with validation and the simulator, and pages for
+  extensions, schedules, overrides, queues, voicemail boxes and prompts.
+- Rolling upgrades: migrations declare the oldest release that can still run against them, a release
+  refuses to start against a schema it cannot serve, and a migration that would break a running older
+  release waits for it to stop. Running instances are listed in the UI.
+- Continuous capture: a HEP collector for the SIP and RTCP that siphon-sip and siphon-rtp send,
+  stored per call in a month-partitioned table, with a Calls page showing the SIP ladder, the quality
+  the RTCP reports (loss, jitter, round trip, an E-model score) and a pcap of the whole call.
+- Prometheus metrics on their own listener, and a compose stack with Prometheus scraping siphon-pbx,
+  ready for siphon-sip and siphon-rtp when they join it.
+- A compose stack that generates its own secrets on first start.
+- A bill of materials on every CI run: the crate graph as SPDX and CycloneDX, and the web packages as
+  CycloneDX, because the UI is built into the binary. See `docs/supply-chain.md`.
+- Inter and JetBrains Mono are bundled with the UI (SIL Open Font License 1.1, unmodified release
+  files with their checksums recorded), so it keeps its type on a closed network.

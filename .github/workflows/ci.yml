@@ -45,6 +45,24 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-latest
+    # The storage and API tests run against a real Postgres, never a mock: the schema, the
+    # migrations and every query are part of what is under test.
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: siphon_pbx
+          POSTGRES_PASSWORD: siphon-pbx-test
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U siphon_pbx"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      SIPHON_PBX_TEST_DATABASE_URL: postgresql://siphon_pbx:siphon-pbx-test@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -52,6 +70,25 @@ jobs:
       # Integration tests are not #[ignore]d, so they run here too. --locked keeps the build
       # reproducible against the committed lockfile.
       - run: cargo test --workspace --all-features --locked
+
+  web:
+    name: web (types, tests, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      # The editor carries its own copy of the port rules; this checks it against the fixture the
+      # Rust model writes, so the two cannot drift apart unnoticed.
+      - run: npm test
+      - run: npm run build
 
   docs:
     name: doc
@@ -79,12 +116,50 @@ jobs:
       - name: Check bans + licenses + sources
         run: cargo deny --all-features check bans licenses sources
 
+  # A bill of materials for what actually ships: the crate graph, and the web packages, because the
+  # UI is built into the binary rather than served beside it.
+  sbom:
+    name: SBOM (SPDX + CycloneDX)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # Pinned like cargo-deny: the component list a scanner ingests should not change because a
+      # tool shipped a new version overnight.
+      - name: Install cargo-sbom (pinned)
+        run: cargo install cargo-sbom --version 0.10.0 --locked
+      - name: Crate graph as SPDX
+        run: cargo sbom --output-format spdx_json_2_3 > siphon-pbx.spdx.json
+      - name: Crate graph as CycloneDX
+        run: cargo sbom --output-format cyclone_dx_json_1_4 > siphon-pbx.cdx.json
+      - name: Install web packages
+        run: npm ci
+        working-directory: web
+      # Runtime packages only: the build tools are not in the binary.
+      - name: Web graph as CycloneDX
+        run: npm sbom --sbom-format cyclonedx --omit dev > ../siphon-pbx-web.cdx.json
+        working-directory: web
+      - name: Upload the bill of materials
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: |
+            siphon-pbx.spdx.json
+            siphon-pbx.cdx.json
+            siphon-pbx-web.cdx.json
+
   # Single required status check: branch protection points at this one job, so adding or renaming
   # a job above never silently drops it from the gate.
   ci:
     name: CI passed
     if: always()
-    needs: [fmt, clippy, test, docs, deny]
+    needs: [fmt, clippy, test, docs, deny, web, sbom]
     runs-on: ubuntu-latest
     steps:
       - name: All jobs succeeded
