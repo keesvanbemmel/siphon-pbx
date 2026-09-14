@@ -112,3 +112,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   `GET /api/v1/operator/audit` every change, newest first, a page at a time with `before`. Changes to
   extensions, phone passwords, prompts, schedules, overrides, queues, voicemail boxes and flows are not
   in it yet.
+- HTTPS in front of siphon-pbx (`deploy/docker-compose.tls.yml`): Caddy on ports 80 and 443, pinned
+  by digest, with a certificate from Let's Encrypt issued the first time a name is opened, and only
+  for a name siphon-pbx serves. Caddy asks siphon-pbx's internal listener (`/tls/allowed`) before
+  every issuance, so a hostname given to an organisation in the console needs nothing else, and a
+  name pointed at the machine by anyone else gets no certificate. `SIPHON_PBX_CERTIFICATE_ISSUER=internal`
+  issues from Caddy's own authority on a closed network. `deploy/e2e/tls.sh` runs the overlay on the
+  telephony stack.
