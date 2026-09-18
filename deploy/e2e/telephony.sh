@@ -68,6 +68,8 @@ services:
     image: $image
   init-telephony:
     image: $image
+  init-sip-tls:
+    image: $image
   telephony-ready:
     image: $image
 EOF
