@@ -22,6 +22,28 @@ All notable changes to siphon-pbx are documented here. The format follows
   end-to-end test grows a `HOST_NETWORK=1` mode plus a CI job that runs alone to prove that shape
   rather than only the published one.
 
+### Changed
+
+- A dial out may leave its failure ports unconnected, and one left so tells the caller what the far
+  end said. A carrier's answer is final — there is nowhere else for the call to go and nothing left
+  for the flow to decide — so requiring all four to be wired only made an author send them to a
+  single refusal, which is how a carrier's "unknown number" reached the caller as "forbidden".
+  Wiring a port still wins: that is how a flow says it has something better to do with that case.
+  Left unconnected, a refusal relays the carrier's own code, and busy, no answer and no route answer
+  486, 408 and 503.
+
+### Fixed
+
+- A call out presents the number the flow chose, in `From`, where it used to present the trunk's
+  account. A carrier looks its source up by that user and an account name is not a number: one
+  answered `404 No network found for src number` to a `From` carrying the account, so a call that
+  authenticated and reached the carrier still got nowhere. The account is what the digest identifies
+  us by, which is a separate header, so presenting a number there costs nothing — except at a carrier
+  that identifies an endpoint by the `From` user rather than by address, which has to identify us the
+  other way instead. A flow asking for the trunk's own identity, or naming no number, still falls back
+  to the account. The number is named in the organisation's own SIP domain rather than the carrier's
+  host, for the asserted identity too: it is our identity, not theirs.
+
 ### Fixed
 
 - A call out a trunk says it comes from the trunk's own account, so a carrier that looks its account up
