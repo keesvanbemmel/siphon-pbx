@@ -76,6 +76,48 @@ All notable changes to siphon-pbx are documented here. The format follows
   known by its addresses cannot be recognised by one and is refused rather than quietly sending
   nothing.
 
+- **The security-relevant half of siphon-sip's configuration is now rendered.** Nothing bounded a call:
+  with no `session_timer:` block siphon-sip negotiates no session timer on any dialog, so a carrier leg
+  that went silent without a BYE held its call, its media anchor and its RTP ports until the process
+  restarted. Both are set now, the RFC 4028 timer (30 min, floor 90 s) plus a four-hour ceiling on an
+  answered call that a dispatcher sweep enforces whether or not the far end honours the extension — the
+  second is what caps a hijacked extension left off-hook. Every outbound leg is now built under the
+  `sip-trunk-edge@2026` header policy, so a phone's own make, firmware and asserted `P-*` no longer
+  cross to the carrier; the number a call out presents is unaffected, since it is injected after the
+  policy runs. The registrar gained the four bounds its defaults leave off for the benefit of IMS and
+  single-device deployments: a phone can no longer bind a contact under another extension's address, ask
+  for a one-second registration, accumulate bindings without limit, or stay advertised as reachable
+  after the connection it registered on has closed. Known scanner `User-Agent`s are dropped on sight.
+  siphon-sip now carries a stable identity to the media engine instead of the container id, which is
+  what lets it recognise its own calls after a restart and release the media a restart abandoned —
+  before this, a restart taken to apply a listener change left the relay holding ports for calls that
+  no longer existed.
+
+  **A source that floods the box or keeps failing authentication is now rate-limited and then banned**,
+  which is what answers the enumeration a SIP port on the public internet attracts within minutes. Both
+  guards key on the request's source, so neither could be set while every phone's SIP arrived from the
+  address of the proxy that terminated its TLS: the score would have been the whole estate's on one
+  address, and a handful of bad digests from anywhere would have taken every phone offline at once. Now
+  that the proxy passes each phone's own address through, a ban lands on the one handset that earned it.
+  The ceilings sit an order of magnitude above real traffic (ten requests a second from one address,
+  against about six per call) because being over a rate limit is a capacity verdict and not evidence of
+  intent, and both bans are shorter than siphon-sip suggests, because a wrong verdict here lands on a
+  handset somebody is holding or on a trunk carrying every inbound call. Two things this does not reach,
+  stated so nobody assumes otherwise: a malformed datagram is refused by the parser before any of it
+  runs, and a scanner on plain UDP has each probe dropped but earns no ban, since a forgeable source
+  address must never let one datagram get somebody else's blocked.
+
+  **A configured carrier is never scored by any of it**, because it is the one peer that cannot clear its
+  own score: a successful digest is what resets a source, and a trunk never presents one — authenticated
+  by address it has no credentials, and a registering trunk authenticates to us rather than the other way
+  round. Left scorable, any signal that ever reached a trunk would accumulate with nothing to reset it,
+  every inbound call shares that one address, and the ban would show up as "the carrier stopped sending
+  us calls". The exemption is read from the trunks already stored — the source networks declared for a
+  trunk, and its host where that host is an address — so there is no second list to keep in step, and a
+  carrier known only by a DNS name is exempt once its source networks are filled in, since resolving here
+  would freeze one lookup into a file that outlives it. A carrier is exempt from the abuse controls and
+  is still not allowed to say which phone a request came from: that stays the fronting proxy's alone.
+
 - **A host-network deployment shape**, `deploy/docker-compose.host.yml` (with
   `deploy/docker-compose.tls-host.yml` for the proxy), where every service binds the
   machine's own namespace instead of publishing ports into it. A published port costs a `docker-proxy`
