@@ -11,6 +11,9 @@
 #   office.test serves its related origins document for passkeys through Caddy, as application/json
 #   a name siphon-pbx does not serve fails the TLS handshake, and no certificate is issued for it
 #   plain HTTP is redirected to HTTPS
+#   a phone registers over SIP/TLS through the proxy and is rung back down that connection
+#   siphon-sip records the phone's own address for that REGISTER, not the proxy's (PROXY protocol on the
+#     hop), and takes a header from — and exempts — the proxy's network alone
 #
 # A certificate from Let's Encrypt itself needs a name the internet resolves to the machine, so that is
 # checked where siphon-pbx is deployed, not here.
@@ -351,6 +354,81 @@ done
   cat "$work/phone.log" >&2
   fail "extension 201 did not register over TLS through the proxy"
 }
+
+step "siphon-sip recorded the phone's own address on that REGISTER, not the proxy's"
+# What the PROXY protocol on the re-encrypted hop is for, and the only assertion that shows it working:
+# the proxy terminates the phone's TLS and opens its own connection, so without the header the source of
+# every phone's SIP is the proxy — auto-ban scores the proxy, NAT return-routing writes it into
+# received=/rport=, the media relay is aimed at it, and the capture and the CDR record one address for
+# every subscriber.
+#
+# The phone runs here and reaches the proxy through a published port, so the address the proxy sees for it
+# is this machine's own on the stack's bridge: the network's gateway. On a deployment it is the phone's
+# public address instead. Either way it is not the proxy's, and both addresses come from Docker rather
+# than from an assumption about how it translates.
+caddy_container="$(compose ps --quiet caddy)"
+[ -n "$caddy_container" ] || fail "the TLS proxy is not running"
+caddy_address="$(docker inspect \
+  --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$caddy_container" |
+  grep -m 1 '\.')"
+stack_network="$(docker inspect \
+  --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' \
+  "$caddy_container" | grep -m 1 .)"
+stack_subnet="$(docker network inspect \
+  --format '{{range .IPAM.Config}}{{println .Subnet}}{{end}}' "$stack_network" | grep -m 1 '\.')"
+phone_address="$(docker network inspect \
+  --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' "$stack_network" | grep -m 1 '\.')"
+[ -n "$caddy_address" ] && [ -n "$phone_address" ] && [ -n "$stack_subnet" ] ||
+  fail "could not read the proxy's address ($caddy_address), the phone's ($phone_address) or the network ($stack_subnet)"
+[ "$caddy_address" != "$phone_address" ] ||
+  fail "the proxy and the phone share an address ($caddy_address), so this step could not tell them apart"
+
+# "REGISTER 201@sip.office.test tenant=sip.office.test from <address>:<port>/tls accepted"
+logged_address="$(compose logs --no-color siphon-sip |
+  grep -F 'REGISTER 201@sip.office.test' | grep -F ' accepted' | tail -n 1 |
+  sed -n 's|.* from \([0-9.]*\):[0-9]*/tls accepted.*|\1|p')"
+[ -n "$logged_address" ] || {
+  compose logs --no-color siphon-sip | grep -F REGISTER | tail -n 10 >&2
+  fail "siphon-sip logged no accepted REGISTER over TLS for extension 201"
+}
+[ "$logged_address" != "$caddy_address" ] ||
+  fail "siphon-sip still sees the proxy ($caddy_address) as the source of the phone's REGISTER: the PROXY header is not reaching it"
+[ "$logged_address" = "$phone_address" ] ||
+  fail "siphon-sip logged $logged_address, which is neither the proxy ($caddy_address) nor where the phone reached it from ($phone_address)"
+
+# And it reaches siphon-pbx with the binding, which is the address an administrator sees in the console.
+contact_source="$(api_call GET /extensions/registrations |
+  jq -r 'map(select(.number == "201")) | .[0].contacts[0].source // ""')"
+case "$contact_source" in
+  *"$caddy_address"*) fail "the stored registration source is the proxy: $contact_source" ;;
+  *"$phone_address"*) ;;
+  *) fail "the stored registration source is \"$contact_source\", not the phone's address ($phone_address)" ;;
+esac
+
+# The two lists that let this happen, read from what siphon-sip is actually running: the header is
+# accepted from the proxy's network alone, and that same network is all the abuse controls exempt — not
+# the private address space it sits in. The file is root-owned on a volume only siphon-sip mounts, so a
+# throwaway container reads it rather than assuming siphon-sip's image has a shell.
+rendered="$(docker run --rm --user 0:0 --entrypoint /bin/sh \
+  --volume "${project}_siphon-sip-config:/rendered:ro" "$image" \
+  -c 'cat /rendered/siphon.yaml')" || fail "could not read the rendered siphon.yaml"
+allowed="$(awk '/^      from:/ { in_from = 1; next }
+  in_from && /^      - / { print $2; next }
+  in_from { in_from = 0 }' <<<"$rendered")"
+[ "$allowed" = "$stack_subnet" ] ||
+  fail "siphon-sip takes a PROXY header from \"$allowed\", not from the network the proxy is on ($stack_subnet)"
+exempt="$(awk '/^security:/ { in_security = 1; next }
+  in_security && /^[^ ]/ { in_security = 0 }
+  in_security && /^  - / { print $2 }' <<<"$rendered")"
+[ "$exempt" = "$stack_subnet" ] ||
+  fail "siphon-sip exempts \"$exempt\", not the network the proxy is on ($stack_subnet)"
+case "$exempt" in
+  10.0.0.0/8 | 172.16.0.0/12 | 192.168.0.0/16)
+    fail "siphon-sip still exempts a whole private address family ($exempt)"
+    ;;
+esac
+printf 'the phone registered from %s, with the proxy on %s; header taken from %s\n' \
+  "$logged_address" "$caddy_address" "$allowed"
 
 # Ring it: a caller dials 201 at the SIP domain and the auto-ring path rings the registered phone. The
 # caller's own outcome is informational; the assertion is that the phone received the INVITE, since that
