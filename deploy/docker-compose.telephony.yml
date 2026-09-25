@@ -129,8 +129,9 @@ services:
       # 1.9.0 takes calls with no script (control.inbound). Only REGISTER needs one: this handles it
       # and pushes registration state back to siphon-pbx. See the file.
       - ./siphon-sip/pbx_register.py:/etc/siphon/scripts/pbx_register.py:ro
-      # Minimal http-extension config: its presence makes siphon-sip inject the `http` namespace the
-      # register script pushes through (siphon.yaml points extensions.http here).
+      # The http-extension config: its presence makes siphon-sip inject the `http` namespace the script
+      # pushes registration state through, and it binds the loopback listener siphon-pbx pushes a changed
+      # mailbox to (siphon.yaml points extensions.http here).
       - ./siphon-sip/http.yaml:/etc/siphon/http.yaml:ro
       # The self-signed certificate for the internal TLS hop from the proxy (siphon.yaml points
       # tls.certificate / tls.private_key here). Read-only; init-sip-tls fills the volume.
@@ -206,6 +207,16 @@ services:
       # Serves the internal registration-ingest routes siphon-sip's REGISTER script pushes to, requiring
       # this shared token. Without it those routes are not served.
       SIPHON_PBX_REGISTRATION_TOKEN_FILE: /secrets/registration_token
+      # The other direction of that hop: where siphon-sip's script serves the route a changed mailbox is
+      # pushed to, so a phone's message-waiting light follows it. Same shared token, same namespace.
+      #
+      # The port is written twice on purpose, here and in ./siphon-sip/http.yaml, because the siphon-http
+      # in siphon-sip 1.10.0 expands no variables in its own config. That is fixed upstream and ships with
+      # a later image: **when the `siphon-sip:` image above is bumped, take the duplication out** — give
+      # http.yaml back its `${SIPHON_PBX_SIP_HTTP_LISTEN:-127.0.0.1:8090}`, set that variable here, and
+      # build this URL from it. The step-by-step is in http.yaml's header, which is the other end of the
+      # pair; either end leads to it.
+      SIPHON_PBX_SIP_NOTIFY_URL: http://127.0.0.1:8090
     depends_on:
       telephony-net:
         condition: service_started
