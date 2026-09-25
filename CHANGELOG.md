@@ -6,6 +6,30 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The media engine moves to siphon-rtp 0.8.1, which fixes the SDES answer naming the first offered
+  crypto tag rather than the accepted one. A phone offering several suites encrypted under a context
+  the relay could not decrypt, so a call out carried the caller's audio no further than the relay:
+  every packet in, none forwarded. Reported as R3.
+
+### Fixed
+
+- The port the TLS proxy re-encrypts onto is configurable, and a stack on the host's own network
+  namespace moves it, because there the proxy holds the port a phone dials and siphon-sip would win it
+  — answering phones with the internal self-signed certificate instead of the organisation's, so none
+  could register. On the compose network it stays on that same port, deliberately: siphon-sip writes the
+  port it *bound* into the Contact and Record-Route it hands a phone, so a hop with a port of its own
+  names one the proxy does not serve, and the phone can then reach it only by reusing the connection its
+  ring arrived on. Separate namespaces make the number free on both sides, so nothing has to be traded
+  there; only the host shape pays that cost, and both ends are overridden together.
+- The TLS end-to-end test proves a proxied phone can **end** the call it answered, not just receive it.
+  It sends its own BYE up the connection the ring arrived on and requires siphon-sip to answer it, which
+  is the half a ring cannot show: a phone that can answer but never hang up leaves the leg up with
+  nothing driving it. The test phone also answers the media it is actually offered, SRTP included —
+  answering an anchored ring's SAVP offer with plain RTP made the relay reject the answer and the call
+  conclude 500, which is the relay being right and the test phone being wrong.
+
 ### Added
 
 - **A host-network deployment shape**, `deploy/docker-compose.host.yml` (with
@@ -19,8 +43,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   stack resolves are mapped to loopback with `extra_hosts` — which keeps siphon-sip's rendered
   configuration, the Caddyfile and the Prometheus scrape config identical in both shapes instead of
   forking each of them. Because it takes the machine's real ports, one stack fits per machine, and the
-  end-to-end test grows a `HOST_NETWORK=1` mode plus a CI job that runs alone to prove that shape
-  rather than only the published one.
+  end-to-end test grows a `HOST_NETWORK=1` mode plus a CI job that runs alone to prove that shape rather
+  than only the published one. That job covers the telephony suite; **the proxy's path in this shape is
+  not covered yet**, because two host-mode stacks in one job take the same real ports and the second
+  cannot start, so each run needs a loopback address of its own first.
 
 ### Changed
 
