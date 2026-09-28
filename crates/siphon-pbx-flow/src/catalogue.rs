@@ -165,6 +165,23 @@ pub const fn info(kind: BlockKind) -> BlockInfo {
                 then: &[port::NO_INPUT, port::INVALID],
             },
         ),
+        BlockKind::VoiceBot => (
+            "Voice bot",
+            Family::VoiceAi,
+            "Let the caller talk to a voice bot.",
+            PortRule::Fixed {
+                ports: &[port::COMPLETED, port::UNAVAILABLE],
+            },
+        ),
+        BlockKind::VoiceMenu => (
+            "Spoken menu",
+            Family::VoiceAi,
+            "Ask what the caller wants in words, and route on one of the options you list.",
+            PortRule::PerEntry {
+                field: "options",
+                then: &[port::NO_MATCH, port::UNAVAILABLE],
+            },
+        ),
         BlockKind::RingExtension => (
             "Ring extension",
             Family::People,

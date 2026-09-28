@@ -2,7 +2,9 @@
 
 use siphon_control_client::proto::sip::SipEvent;
 use siphon_control_client::{Call, ControlError, ControlErrorCode, PlayOptions, PlaySource};
-use siphon_pbx_core::siphon_sip::{ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE};
+use siphon_pbx_core::siphon_sip::{
+    ANCHOR_PROFILE, PHONE_ANCHOR_PROFILE, PHONE_VOICE_BOT_PROFILE, VOICE_BOT_PROFILE,
+};
 use tokio::sync::mpsc;
 
 use crate::actor::CallInput;
@@ -135,6 +137,28 @@ impl CallControl for LiveCall {
                 .map_err(verb_error)
         })
     }
+
+    fn answer_with_bot(&self, caller: CallerOrigin, ws_uri: String) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .answer_anchored(Some(bot_profile(caller)), Some(&ws_uri))
+                .await
+                .map_err(verb_error)
+        })
+    }
+
+    fn repoint_bot(&self, ws_uri: String) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .command(
+                    "stream_start",
+                    serde_json::json!({ "ws_uri": ws_uri, "mode": "bridge" }),
+                )
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
 }
 
 /// The three events that name a branch of a dial, and which of them carries an outcome.
@@ -248,6 +272,38 @@ fn dial_failed(payload: &serde_json::Value) -> CallInput {
 /// would turn a gone call into a live one on every verb, not just `dial`.
 const NO_REGISTERED_CONTACT: &str = "no registered contact";
 
+/// What the end of a bot's bridge means for the flow.
+///
+/// Branching on the reason rather than on the event's own `unexpected` flag, which is
+/// `reason != detached` and so covers two cases the flow must not act on:
+///
+///   * **`call_ended`** — the bridge went with the call. The call's own end is already on its way and is
+///     what the flow acts on; taking the bot's unavailable port here would race it and record a call the
+///     caller hung up on as one whose bot failed.
+///   * **`detached`** — this side asked for it.
+///
+/// What is left is the bot going away on a call that is still up, which is the case worth acting on: a
+/// takeover bridge is the caller's **only** far side, so a bot that has gone leaves a live call with
+/// nobody on it. It reaches the flow as the block's unavailable port rather than as a hang-up, so a flow
+/// that drew somewhere to go when the bot fails goes there.
+///
+/// A bot that reports its decision and then closes its socket arrives here too, a moment after the
+/// report — by which time the flow has left the block, and this is ignored. That ordering is the bot's
+/// to keep: report first, then close.
+fn bridge_ended(reason: &str) -> Option<CallInput> {
+    match reason {
+        "detached" | "call_ended" => None,
+        other => Some(CallInput::VoiceBotGone {
+            reason: match other {
+                "server_closed" => "the bot closed its connection".to_owned(),
+                "server_stopped" => "the bot stopped the stream".to_owned(),
+                "transport_error" => "the connection to the bot failed".to_owned(),
+                unknown => format!("the bot's connection ended ({unknown})"),
+            },
+        }),
+    }
+}
+
 /// What a control-plane error means for the call.
 fn verb_error(error: ControlError) -> VerbError {
     match error {
@@ -321,6 +377,25 @@ pub async fn pump_events(call: Call, sender: mpsc::Sender<CallInput>) {
             // A dial's failure or timeout: the caller stays parked, so the flow takes the ring's
             // busy / unreachable / no-answer port.
             SipEvent::Other(name) if name == "DialFailed" => Some(dial_failed(&event.payload)),
+            // The bot's socket is open and the engine is streaming the caller's audio to it. Worth a
+            // line of its own because everything that can go wrong above the media path looks identical
+            // from outside — a socket that connects, a bot that reports healthy, and silence — so this
+            // is the one line that says which side of that boundary to look at.
+            //
+            // Both of these are typed variants of the SDK's own, not `Other`: reaching for `Other` here
+            // looked right, compiled, and matched nothing — the events arrived and were logged as needing
+            // no action. Only a live call found it.
+            SipEvent::WsBridgeStarted => {
+                event
+                    .ws_bridge_started()
+                    .map(|bridge| CallInput::VoiceBotAttached {
+                        stream_id: bridge.stream_id,
+                        sample_rate: bridge.sample_rate,
+                    })
+            }
+            SipEvent::WsBridgeEnded => event
+                .ws_bridge_ended()
+                .and_then(|bridge| bridge_ended(&bridge.reason)),
             SipEvent::Other(name) if name == "RecordingFinished" => {
                 Some(CallInput::RecordingFinished {
                     recording_id: event
@@ -390,6 +465,16 @@ fn anchor_profile(caller: CallerOrigin) -> &'static str {
     match caller {
         CallerOrigin::RegisteredPhone => PHONE_ANCHOR_PROFILE,
         CallerOrigin::Elsewhere => ANCHOR_PROFILE,
+    }
+}
+
+/// Which bot profile a leg handed to a voice bot is answered with — the same split, for the same reason:
+/// one of our phones signals a LAN address and needs the hint, a carrier signals one its media really
+/// leaves and hinting it would be a guess.
+fn bot_profile(caller: CallerOrigin) -> &'static str {
+    match caller {
+        CallerOrigin::RegisteredPhone => PHONE_VOICE_BOT_PROFILE,
+        CallerOrigin::Elsewhere => VOICE_BOT_PROFILE,
     }
 }
 
@@ -701,6 +786,75 @@ mod tests {
                 message: "already answered".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn a_bot_leg_is_answered_with_the_profile_that_matches_who_is_calling() {
+        // The same split an anchored prompt leg makes, and it has to be made here too: one of our own
+        // phones signals a LAN address in `c=` and needs the source hint, while a carrier signals an
+        // address its media really leaves, so hinting that one would be a guess rather than a fix.
+        // Hardcoding the hinted profile would have silently mis-aimed every inbound carrier call.
+        assert_eq!(
+            bot_profile(CallerOrigin::RegisteredPhone),
+            PHONE_VOICE_BOT_PROFILE
+        );
+        assert_eq!(bot_profile(CallerOrigin::Elsewhere), VOICE_BOT_PROFILE);
+        // And a bot leg is never answered with a prompt anchor: those set none of the WebSocket or DSP
+        // knobs, so the bot would get a leg with no detector, no canceller and the codec's own rate.
+        for caller in [CallerOrigin::RegisteredPhone, CallerOrigin::Elsewhere] {
+            assert_ne!(bot_profile(caller), ANCHOR_PROFILE);
+            assert_ne!(bot_profile(caller), PHONE_ANCHOR_PROFILE);
+        }
+    }
+
+    #[test]
+    fn the_bridge_events_the_engine_sends_are_the_sdks_typed_ones_and_not_opaque_names() {
+        // The regression test for a bug a live call had to find. `pump_events` matched
+        // `SipEvent::Other("WsBridgeStarted")` because that is how `DialFailed` arrives, it compiled, and
+        // it matched nothing: the events reached the adapter and were logged as needing no action, so a
+        // bot that never opened its socket and one that opened it looked identical from the call log.
+        //
+        // Asserting the mapping rather than the handler, because it is the mapping that was wrong. A name
+        // that gains a typed variant in a later SDK silently stops matching an `Other` arm, and a name
+        // that loses one silently stops matching a typed arm, so this pins both directions.
+        for (name, expected) in [
+            ("WsBridgeStarted", SipEvent::WsBridgeStarted),
+            ("WsBridgeEnded", SipEvent::WsBridgeEnded),
+        ] {
+            let kind = SipEvent::from(name);
+            assert_eq!(kind, expected, "{name} is a typed event");
+            assert!(
+                !matches!(kind, SipEvent::Other(_)),
+                "{name} must not be reached for as an opaque name"
+            );
+        }
+        // The control: a name the SDK has no variant for really is opaque, which is what made the wrong
+        // arm look reasonable.
+        assert!(matches!(SipEvent::from("DialFailed"), SipEvent::Other(_)));
+    }
+
+    #[test]
+    fn only_a_bridge_that_died_on_a_live_call_reaches_the_flow() {
+        // `unexpected` on the event is `reason != detached`, so it is true for `call_ended` as well — and
+        // acting on that would race the call's own end and record a caller's hang-up as a bot failure.
+        assert_eq!(bridge_ended("detached"), None, "this side asked for it");
+        assert_eq!(
+            bridge_ended("call_ended"),
+            None,
+            "the call's own end is already on its way"
+        );
+        for reason in ["server_closed", "server_stopped", "transport_error"] {
+            let input = bridge_ended(reason).unwrap_or_else(|| panic!("{reason} reaches the flow"));
+            let CallInput::VoiceBotGone { reason: said } = input else {
+                panic!("{reason} is the bot going away");
+            };
+            assert!(!said.is_empty(), "{reason} says what happened");
+        }
+        // A reason this build has never heard of still ends the call's audio, so it still reaches the
+        // flow rather than being swallowed.
+        let unknown =
+            bridge_ended("something_new").expect("an unknown reason still reaches the flow");
+        assert!(matches!(unknown, CallInput::VoiceBotGone { .. }));
     }
 
     #[test]
