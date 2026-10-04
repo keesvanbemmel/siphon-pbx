@@ -190,6 +190,28 @@ impl CallControl for LiveCall {
                 .map_err(verb_error)
         })
     }
+
+    fn attach_tee(&self, ws_uri: String) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                .command("stream_start", tee_arguments(&ws_uri))
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
+
+    fn detach_tee(&self) -> VerbFuture<'_> {
+        Box::pin(async move {
+            self.call
+                // `mode` again: the same verb serves a bridge, and leaving it out would take the bot off
+                // a call that has one. Not the same frame as `detach_bot` for exactly that reason.
+                .command("stream_stop", serde_json::json!({ "mode": "tee" }))
+                .await
+                .map(|_reply| ())
+                .map_err(verb_error)
+        })
+    }
 }
 
 /// The three events that name a branch of a dial, and which of them carries an outcome.
@@ -545,6 +567,27 @@ fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
                 }))
             }
         },
+        // The tee's socket is open and the engine has settled the wire shape. Carried rather than
+        // only logged because the shape is the one thing about a tee this side cannot work out: the
+        // engine degrades `direction: both` to caller-only on a call with one party, and then forces
+        // mono — so whether this tee can tell the two speakers apart at all is in `channels` here and
+        // nowhere else. A typed variant, not `Other`: the same mistake the bridge events record.
+        SipEvent::WsTeeStarted => event.ws_tee_started().map(|tee| CallInput::TeeAttached {
+            stream_id: tee.stream_id,
+            direction: tee.direction,
+            channels: tee.channels,
+            sample_rate: tee.sample_rate,
+        }),
+        // The engine's own count of the audio it handed over, which is the only independent evidence
+        // that the copy carried anything. A tee that attaches and streams nothing is the failure this
+        // feature is most likely to have — socket open, verb accepted, transcript empty — and it
+        // looks identical from here to one that worked.
+        SipEvent::WsTeeEnded => event.ws_tee_ended().map(|tee| CallInput::TeeEnded {
+            reason: tee.reason,
+            unexpected: tee.unexpected,
+            frames_sent: tee.frames_sent.unwrap_or_default(),
+            frames_dropped: tee.frames_dropped.unwrap_or_default(),
+        }),
         SipEvent::Other(name) if name == "RecordingFinished" => {
             Some(CallInput::RecordingFinished {
                 recording_id: event
@@ -646,6 +689,33 @@ fn bot_bridge_arguments(caller: CallerOrigin, ws_uri: &str) -> serde_json::Value
         // neither mode.
         "mode": "bridge",
         "profile": bot_profile(caller),
+    })
+}
+
+/// The `stream_start` arguments that copy both parties' audio to the transcriber at `ws_uri`.
+///
+/// **Every field here is load-bearing and none of them is a default worth leaning on.**
+///
+/// `mode` because the same verb serves a takeover and siphon-sip refuses one that names neither; it
+/// happens to default to `tee`, which is exactly the kind of default that makes a bug invisible when the
+/// other mode is the one that answers the caller.
+///
+/// `direction: both` because a transcript of a conversation is a transcript of two people. It also
+/// happens to be the engine's default, and is named for the same reason.
+///
+/// `channels: 2` because that is what makes a segment's speaker structural rather than a guess: the engine
+/// interleaves the caller into the even samples and the callee into the odd ones, which
+/// `siphon_pbx_core::ai::transcript::Speaker` reads as channel 0 and channel 1. Asking for 1 would mix
+/// them to a saturating sum and throw that away.
+///
+/// No `profile` (refused on a tee by siphon-sip — it belongs to a takeover) and no `sample_rate` (the
+/// call's own rate is what the audio actually contains; the engine announces whatever it settles on).
+fn tee_arguments(ws_uri: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ws_uri": ws_uri,
+        "mode": "tee",
+        "direction": "both",
+        "channels": 2,
     })
 }
 
@@ -1493,6 +1563,94 @@ mod tests {
                 from_tag: None,
             })),
             "an unreadable transfer request must still be answered"
+        );
+    }
+
+    #[test]
+    fn the_tee_events_reach_the_flow_through_the_mapping_and_not_only_as_typed_variants() {
+        // **The third instance of the same trap, pinned before it bites rather than after.** The bridge
+        // events were reached for as opaque names and matched nothing; the dial events were reached for
+        // that way and stopped matching when 0.7.0 typed them. These two are typed today, and the arms
+        // for them are driven here through `input_for` rather than asserted as name parses — because the
+        // actor tests script `CallInput::TeeAttached` / `TeeEnded` straight into the mailbox and would
+        // pass with both arms deleted.
+        //
+        // What it would cost: the attach line carries `channels`, which is the only thing that says
+        // whether a copy can tell the two speakers apart, and the end line carries `frames_sent`, which
+        // is the only independent evidence anywhere that the copy carried audio. Lose the arms and a tee
+        // that streamed nothing reads exactly like one that worked.
+        for (name, expected) in [
+            ("WsTeeStarted", SipEvent::WsTeeStarted),
+            ("WsTeeEnded", SipEvent::WsTeeEnded),
+        ] {
+            let kind = SipEvent::from(name);
+            assert_eq!(kind, expected, "{name} is a typed event");
+            assert!(
+                !matches!(kind, SipEvent::Other(_)),
+                "{name} must not be reached for as an opaque name"
+            );
+        }
+
+        // The shape the engine reports for a copy of the conversation: both legs, interleaved. The field
+        // names are upstream's own `WsTeeStartedPayload`.
+        let started = event(
+            "WsTeeStarted",
+            serde_json::json!({
+                "from_tag": "1SIPpTag001",
+                "stream_id": "tee-b2b-1@siphon",
+                "ws_uri": "ws://127.0.0.1:9200/calls",
+                "direction": "both",
+                "channels": 2,
+                "sample_rate": 8000,
+            }),
+        );
+        assert_eq!(
+            input_for(&started, "channel-1"),
+            Some(CallInput::TeeAttached {
+                stream_id: "tee-b2b-1@siphon".to_owned(),
+                direction: "both".to_owned(),
+                channels: 2,
+                sample_rate: 8_000,
+            }),
+            "a WsTeeStarted must reach the adapter with the shape the engine settled on"
+        );
+
+        // And the end, with the counters. `frames_sent` is an `Option` upstream, so a frame that omits it
+        // must read as zero rather than as "unknown": an absent count is not evidence of audio.
+        let ended = event(
+            "WsTeeEnded",
+            serde_json::json!({
+                "from_tag": "1SIPpTag001",
+                "stream_id": "tee-b2b-1@siphon",
+                "reason": "detached",
+                "unexpected": false,
+                "frames_sent": 349,
+                "frames_dropped": 0,
+            }),
+        );
+        assert_eq!(
+            input_for(&ended, "channel-1"),
+            Some(CallInput::TeeEnded {
+                reason: "detached".to_owned(),
+                unexpected: false,
+                frames_sent: 349,
+                frames_dropped: 0,
+            })
+        );
+        let silent = event(
+            "WsTeeEnded",
+            serde_json::json!({"stream_id": "tee-b2b-1@siphon", "reason": "transport_error",
+                               "unexpected": true}),
+        );
+        assert_eq!(
+            input_for(&silent, "channel-1"),
+            Some(CallInput::TeeEnded {
+                reason: "transport_error".to_owned(),
+                unexpected: true,
+                frames_sent: 0,
+                frames_dropped: 0,
+            }),
+            "a copy that ended unexpectedly with no counts reads as zero frames, not as unknown"
         );
     }
 
