@@ -3031,6 +3031,20 @@ for _ in $(seq 40); do
   sleep 0.5
 done
 [ -n "$trace" ] || fail "extension 201's SIP trace does not hold its REGISTER"
+
+step "a registering phone is challenged with the algorithms its credential can be checked against, and no other"
+# Read from the 401s siphon-sip really sent, not from the rendered file. The credential view holds an MD5
+# and a SHA-256 hash, so a third challenge is one a phone can answer correctly and still be refused for,
+# and a client that cannot take it may abandon the whole 401. 201 registered above with the right
+# password, which is the control: these are challenges a phone answered, not ones nobody could.
+challenges="$(jq -r '.[] | select(.method == "REGISTER") | .call_id' <<<"$trace" |
+  while read -r registration; do
+    api_call GET "/captures/exchange?id=$(uri_encoded "$registration")" |
+      jq -c '.packets[] | (.text // empty) | select(startswith("SIP/2.0 401"))
+        | [scan("algorithm=([A-Za-z0-9-]+)")[0]]'
+  done | sort -u)"
+[ "$challenges" = '["MD5","SHA-256"]' ] ||
+  fail "a 401 should offer MD5 then SHA-256 and nothing else, and these were offered: ${challenges:-no 401 was captured}"
 # An extension of this organisation that nothing registered has an empty trace rather than someone
 # else's, and a number it does not have is not found at all.
 api_call GET '/captures/extension?number=203&kind=registration' | jq -e 'length == 0' >/dev/null ||

@@ -233,6 +233,13 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A phone is challenged only with digest algorithms its credential can be checked against.** A 401
+  offered MD5, SHA-256 and SHA-512-256, and the credential view holds a hash for the first two only, so a
+  phone that answered the strongest challenge was refused with the right password. It also cost a client
+  that does not implement SHA-512-256 and gives up on the whole 401 rather than skipping that one header:
+  it stayed unregistered until its own retry timer fired, most of a minute later, and a call to it in that
+  window went to voicemail. The challenge now offers MD5 and SHA-256, in that order.
+
 - The README named siphon-sip 1.11.1 and siphon-rtp 0.9.1 while the stack had moved to 1.11.3 and
   0.10.0.
 

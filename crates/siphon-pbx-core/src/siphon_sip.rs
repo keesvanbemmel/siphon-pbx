@@ -24,6 +24,17 @@ use std::collections::BTreeMap;
 pub const CREDENTIAL_QUERY: &str =
     "SELECT ha1_md5, ha1_sha256 FROM sip_credentials WHERE username = $1 AND realm = $2";
 
+/// The digest algorithms a 401 offers, one `WWW-Authenticate` each, in this order: exactly the ones
+/// [`CREDENTIAL_QUERY`] returns a hash for.
+///
+/// siphon-sip's own default adds `SHA-512-256`, which the view holds no hash for, so a phone that took
+/// the strongest challenge it was offered would be refused with the right password. And a client that
+/// does not implement that algorithm may give up on the whole 401 instead of skipping the one header:
+/// it then sits unregistered until its own retry timer fires, most of a minute later, and a call placed
+/// to it in between finds nobody. Weakest first, so a client that only reads the first challenge finds
+/// one it can answer.
+pub const DIGEST_ALGORITHMS: [&str; 2] = ["MD5", "SHA-256"];
+
 /// The media profile the control application answers a plain prompt leg with — an announcement, an IVR
 /// menu or a voicemail greeting. `answer_anchored(profile = ANCHOR_PROFILE, ws_uri = None)` anchors the
 /// single leg's audio at siphon-rtp so the app can play prompts, collect DTMF and record; it is the
@@ -937,6 +948,7 @@ struct Script<'a> {
 #[derive(Serialize)]
 struct Auth<'a> {
     backend: &'static str,
+    algorithms: [&'static str; 2],
     database: Database<'a>,
 }
 
@@ -1621,6 +1633,7 @@ pub fn render(telephony: &Telephony) -> Result<String, RenderError> {
         },
         auth: Auth {
             backend: "database",
+            algorithms: DIGEST_ALGORITHMS,
             database: Database {
                 url: &telephony.credentials_url,
                 query: CREDENTIAL_QUERY,
@@ -2104,6 +2117,23 @@ mod tests {
         );
         assert_eq!(text(&config["auth"]["database"]["query"]), CREDENTIAL_QUERY);
         assert_eq!(config["auth"]["database"]["ha1"].as_bool(), Some(true));
+        // The challenge offers the algorithms the view holds a hash for and no other, weakest first.
+        // Written against literals: the query and the list have to agree, and a constant compared
+        // with itself would agree with anything.
+        let offered: Vec<&str> = config["auth"]["algorithms"]
+            .as_sequence()
+            .expect("auth.algorithms is a list")
+            .iter()
+            .map(text)
+            .collect();
+        assert_eq!(offered, ["MD5", "SHA-256"]);
+        for column in ["ha1_md5", "ha1_sha256"] {
+            assert!(
+                CREDENTIAL_QUERY.contains(column),
+                "{column} is not selected"
+            );
+        }
+        assert!(!CREDENTIAL_QUERY.contains("ha1_sha512_256"));
         assert_eq!(text(&config["registrar"]["backend"]), "memory");
         assert_eq!(text(&config["control"]["listen"]), "127.0.0.1:9092");
         let app = &config["control"]["apps"][0];
