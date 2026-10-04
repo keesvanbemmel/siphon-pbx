@@ -1,6 +1,6 @@
 //! The one place that talks to the control-plane client: a handed-over call's verbs and events.
 
-use siphon_control_client::proto::sip::SipEvent;
+use siphon_control_client::proto::sip::{BridgeRole, SipEvent};
 use siphon_control_client::{
     Call, CallEvent, ControlError, ControlErrorCode, PlayOptions, PlaySource,
 };
@@ -613,6 +613,48 @@ fn input_for(event: &CallEvent, channel: &str) -> Option<CallInput> {
                     .unwrap_or_default(),
             })
         }
+        // **The bridge has formed, so the media engine's session for this call has been replaced** and
+        // everything attached to its audio is gone. See `crate::media_intent` for the whole of why, and
+        // in particular for why this event and not `DialAnswered`: siphon-sip adopts the pair's fresh
+        // engine session in `bridge_complete` BEFORE it publishes this, so this is the first moment at
+        // which asking again lands on the new session rather than on the one about to be deleted.
+        //
+        // **Only the anchor's own copy is acted on.** siphon-sip pushes this on both bridged channels,
+        // each naming the other leg; the peer's copy describes a leg nothing of ours is attached to, and
+        // acting on it would aim an attachment at the wrong party.
+        //
+        // Note that the SDK's own doc on `BridgeRole::Anchor` says the anchor "keeps its media session —
+        // its ports and everything attached to them survive the bridge". That is true of a bridge between
+        // two legs already relaying and **false** of a bridge onto a caller the flow answered and
+        // anchored, which is the shape every recorded call takes. The payload does not distinguish the
+        // two — `anchored` means "the pair lives on the engine", true either way — so nothing here tries
+        // to, and `media_session_replaced` is written to be correct on both.
+        SipEvent::ChannelBridged => match event.channel_bridged() {
+            Some(bridged) if bridged.role == BridgeRole::Anchor => {
+                Some(CallInput::MediaSessionReplaced {
+                    anchored: bridged.anchored,
+                })
+            }
+            Some(bridged) => {
+                tracing::debug!(
+                    channel,
+                    role = ?bridged.role,
+                    "a bridge formed on a leg this call holds nothing against"
+                );
+                None
+            }
+            // Loud rather than quiet: this is the one event that says what is attached to the call's
+            // audio has to be asked for again, and a payload that cannot be read means a recording
+            // silently stops at the bridge.
+            None => {
+                tracing::error!(
+                    channel,
+                    "a bridge formed and its payload could not be read, so anything attached to this \
+                     call's audio cannot be asked for again"
+                );
+                None
+            }
+        },
         // The caller's own leg went to answered. A dial's answer arrives as `DialAnswered` above,
         // which names the branch that took it; this stays because the caller leg can be answered
         // without a dial — and because the actor ignores whichever of the two arrives second.
@@ -1443,6 +1485,63 @@ mod tests {
             // to the wrong arm of `branch` while still matching here.
             assert_eq!(kind.as_str(), name);
         }
+    }
+
+    /// A bridge forming on the anchor's own channel becomes the input that re-attaches everything
+    /// riding the call's audio — and the peer's copy of the same event becomes nothing.
+    ///
+    /// **Driven through `input_for`, deliberately.** An actor-level test scripts a `CallInput` straight
+    /// into the mailbox and so passes with this arm deleted; the mapping is the part that has twice been
+    /// silently wrong across an SDK bump. `ChannelBridged` is a typed variant at both 0.5.0 and 0.7.0, so
+    /// an `Other` arm here would compile and match nothing.
+    #[test]
+    fn a_bridge_on_the_anchors_channel_is_what_asks_for_the_attachments_again() {
+        let kind = SipEvent::from("ChannelBridged");
+        assert_eq!(kind, SipEvent::ChannelBridged, "it is a typed variant");
+        assert!(!matches!(kind, SipEvent::Other(_)));
+
+        let anchor = event(
+            "ChannelBridged",
+            serde_json::json!({
+                "peer_call_id": "peer-1",
+                "peer_sip_call_id": "sip-peer-1",
+                "role": "anchor",
+                "anchored": true,
+            }),
+        );
+        assert_eq!(
+            input_for(&anchor, "channel-1"),
+            Some(CallInput::MediaSessionReplaced { anchored: true })
+        );
+
+        // The same event on the peer's channel describes a leg this call holds nothing against. Acting
+        // on it would aim an attachment at the wrong party, so it maps to nothing at all.
+        let peer = event(
+            "ChannelBridged",
+            serde_json::json!({
+                "peer_call_id": "anchor-1",
+                "peer_sip_call_id": "sip-anchor-1",
+                "role": "peer",
+                "anchored": true,
+            }),
+        );
+        assert_eq!(input_for(&peer, "channel-1"), None);
+
+        // And `anchored` is carried through rather than assumed: it is false for a pair that was already
+        // relaying, which is the shape whose attachment a bridge does NOT take down.
+        let relaying = event(
+            "ChannelBridged",
+            serde_json::json!({
+                "peer_call_id": "peer-1",
+                "peer_sip_call_id": "sip-peer-1",
+                "role": "anchor",
+                "anchored": false,
+            }),
+        );
+        assert_eq!(
+            input_for(&relaying, "channel-1"),
+            Some(CallInput::MediaSessionReplaced { anchored: false })
+        );
     }
 
     /// One event of a handed-over call, as it arrives off the rail.
