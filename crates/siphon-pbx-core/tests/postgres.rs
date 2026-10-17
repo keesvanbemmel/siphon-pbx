@@ -1336,12 +1336,12 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
     // is sent to be transcribed, the parts a recorded call's audio is kept in, whether that
     // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
     // may be set up for, the deployment's brand, its dark accent and its files, and the language each
-    // person sees. No mailbox reads any of them.
+    // person sees, and the IMS lines an extension is reached through. No mailbox reads any of them.
     assert_eq!(
         report.applied,
         vec![
             23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
-            45, 46, 47, 48, 49, 50, 51, 52,
+            45, 46, 47, 48, 49, 50, 51, 52, 53,
         ]
     );
     drop(connection);
@@ -3390,12 +3390,12 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
         // sent to be transcribed, the parts a recorded call's audio is kept in, whether that
         // transcriber is somebody else's endpoint or one this deployment runs, the third thing a model
         // may be set up for, the deployment's brand, its dark accent and its files, and the language each
-        // person sees, none of which a capture reads.
+        // person sees, and the IMS lines an extension is reached through, none of which a capture reads.
         assert_eq!(
             report.applied,
             vec![
                 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-                48, 49, 50, 51, 52,
+                48, 49, 50, 51, 52, 53,
             ]
         );
     }
@@ -13941,16 +13941,24 @@ async fn a_provisioning_link_hands_a_phone_its_configuration_once_and_then_never
         .await
         .expect("redeem");
     assert_eq!(profile.number, "201");
-    assert_eq!(profile.sip_domain, "office.test");
-    assert_eq!(profile.realm, "office.test");
+    let provisioning::Account::Pbx {
+        sip_domain,
+        realm,
+        ha1_md5,
+    } = &profile.account
+    else {
+        panic!("an extension with no IMS line registers here");
+    };
+    assert_eq!(sip_domain, "office.test");
+    assert_eq!(realm, "office.test");
     assert_eq!(
-        profile.ha1_md5,
+        *ha1_md5,
         sip_credentials::ha1_md5("201", "office.test", &credential.password)
     );
     assert_eq!(
         what_siphon_sip_reads(&test, "201", "office.test").await,
         vec![(
-            profile.ha1_md5.clone(),
+            ha1_md5.clone(),
             sip_credentials::ha1_sha256("201", "office.test", &credential.password)
         )]
     );
@@ -14066,8 +14074,11 @@ async fn a_provisioning_link_stops_working_when_the_organisations_sip_domain_mov
     let profile = provisioning::redeem(database, &tenant, &link.token)
         .await
         .expect("redeem");
-    assert_eq!(profile.sip_domain, "new.office.test");
-    assert_eq!(profile.realm, "new.office.test");
+    assert!(matches!(
+        &profile.account,
+        provisioning::Account::Pbx { sip_domain, realm, .. }
+            if sip_domain == "new.office.test" && realm == "new.office.test"
+    ));
 
     test.finish().await.expect("cleanup");
 }
@@ -21687,5 +21698,360 @@ async fn checking_a_brand_reports_what_would_change_and_writes_nothing() {
     assert_eq!(applied.changed, checked.changed);
     assert!(applied.written);
     let _ = std::fs::remove_dir_all(&directory);
+    test.finish().await.expect("cleanup");
+}
+
+/// **An IMS public identity is one organisation's at most, and is found by either of its spellings.**
+///
+/// The positive control and the refusal sit together: the first organisation binds the identity and a
+/// served-user lookup by the SIP URI and by the `tel:` number both find that extension; the second
+/// organisation's attempt at the same identity, or at its number, is refused, so no lookup can ever have two
+/// answers to choose between.
+#[tokio::test]
+async fn an_ims_identity_binds_to_one_extension_of_one_organisation_and_is_found_by_either_spelling()
+ {
+    use siphon_pbx_core::ims_lines::{self, NewImsLine, ServedIdentity};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let other = tenants::create(database, &operator, &amsterdam("Other Office"))
+        .await
+        .expect("second organisation");
+    for organisation in [&tenant, &other] {
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            organisation,
+            &NewExtension {
+                number: ExtensionId::from("251"),
+                name: "Sam Carter".to_owned(),
+                voicemail: true,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+
+    let bound = ims_lines::bind(
+        database,
+        &operator,
+        &tenant,
+        "251",
+        &NewImsLine {
+            impu: "<sip:+15550102@IMS.example.test;user=phone>".to_owned(),
+            msisdn: None,
+            desk_impi: None,
+        },
+    )
+    .await
+    .expect("bind");
+    assert_eq!(bound.impu, "sip:+15550102@ims.example.test");
+    assert_eq!(bound.msisdn.as_deref(), Some("+15550102"));
+    assert_eq!(
+        ims_lines::list(database, &tenant).await.expect("list"),
+        std::slice::from_ref(&bound)
+    );
+
+    for spelling in [
+        "sip:+15550102@ims.example.test;user=phone",
+        "tel:+1-555-0102",
+    ] {
+        let served = ims_lines::served(
+            database,
+            &ServedIdentity::parse(spelling).expect("an identity"),
+        )
+        .await
+        .expect("lookup")
+        .unwrap_or_else(|| panic!("{spelling} found nobody"));
+        assert_eq!(served.tenant, tenant, "{spelling}");
+        assert_eq!(served.extension.as_str(), "251", "{spelling}");
+    }
+
+    for claim in [
+        NewImsLine {
+            impu: "sip:+15550102@ims.example.test".to_owned(),
+            msisdn: None,
+            desk_impi: None,
+        },
+        NewImsLine {
+            impu: "sip:sam@ims.example.test".to_owned(),
+            msisdn: Some("+15550102".to_owned()),
+            desk_impi: None,
+        },
+    ] {
+        let refused = ims_lines::bind(database, &operator, &other, "251", &claim).await;
+        assert!(
+            matches!(refused, Err(Error::Conflict(_))),
+            "{claim:?}: {refused:?}"
+        );
+    }
+    // An extension the organisation does not have cannot be bound at all.
+    assert!(matches!(
+        ims_lines::bind(
+            database,
+            &operator,
+            &tenant,
+            "299",
+            &NewImsLine {
+                impu: "sip:+15550109@ims.example.test".to_owned(),
+                msisdn: None,
+                desk_impi: None,
+            },
+        )
+        .await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Unbinding takes the identity off the organisation; the other may then have it.
+    ims_lines::unbind(database, &operator, &tenant, "251")
+        .await
+        .expect("unbind");
+    assert!(
+        ims_lines::served(
+            database,
+            &ServedIdentity::parse("tel:+15550102").expect("an identity")
+        )
+        .await
+        .expect("lookup")
+        .is_none()
+    );
+    ims_lines::bind(
+        database,
+        &operator,
+        &other,
+        "251",
+        &NewImsLine {
+            impu: "sip:+15550102@ims.example.test".to_owned(),
+            msisdn: None,
+            desk_impi: None,
+        },
+    )
+    .await
+    .expect("free again");
+
+    // Deleting an extension takes its binding with it.
+    extensions::delete(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &ExtensionId::from("251"),
+    )
+    .await
+    .expect("delete");
+    assert!(
+        ims_lines::list(database, &other)
+            .await
+            .expect("list")
+            .is_empty()
+    );
+
+    // The organisation's IMS domain is the operator's to set, may be shared, and is not an address.
+    let domain = Hostname::parse("ims.example.test").unwrap();
+    for organisation in [&tenant, &other] {
+        tenants::set_ims_domain(database, &operator, organisation, Some(&domain))
+            .await
+            .expect("an IMS domain may be shared");
+    }
+    assert_eq!(
+        tenants::ims_domain(database, &tenant)
+            .await
+            .expect("read")
+            .as_deref(),
+        Some("ims.example.test")
+    );
+    assert!(matches!(
+        tenants::set_ims_domain(
+            database,
+            &operator,
+            &tenant,
+            Some(&Hostname::parse("192.0.2.1").unwrap())
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    test.finish().await.expect("cleanup");
+}
+
+/// **A mailbox's change reaches an IMS phone in the domain it subscribed in, with no SIP domain at all.**
+///
+/// An organisation served only through an IMS core has no SIP domain: nothing registers here. Its phones
+/// subscribe through the S-CSCF in their IMS domain, and the summary they are told names that domain's
+/// account. Reading the organisation's SIP domain instead, as the push did before IMS lines, sends such an
+/// organisation's phones nothing at all.
+#[tokio::test]
+async fn a_changed_mailbox_reaches_an_ims_subscription_in_its_own_domain_without_a_sip_domain() {
+    use siphon_pbx_core::message_waiting::{self, Notifier};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    assert_eq!(
+        tenants::sip_domain(database, &tenant).await.expect("read"),
+        None,
+        "the organisation has to have no SIP domain for this to mean anything"
+    );
+    let mailbox = mailboxes::list(database, &everything(&tenant))
+        .await
+        .expect("mailboxes")
+        .into_iter()
+        .find(|mailbox| {
+            mailbox
+                .extension
+                .as_ref()
+                .is_some_and(|owner| owner.as_str() == "201")
+        })
+        .expect("extension 201 owns a mailbox");
+    assert!(
+        message_waiting::subscribed(
+            database,
+            &tenant,
+            "201",
+            "ims.example.test",
+            "ims-dialog",
+            300
+        )
+        .await
+        .expect("recorded")
+    );
+    let (address, mut pushed) = a_script_answering("HTTP/1.1 204 No Content").await;
+    let notifier = Notifier::new(&format!("http://{address}"), "t0ken").expect("a notifier");
+    voicemail::save(
+        database,
+        Some(&notifier),
+        &voicemail::Recording {
+            tenant: &tenant,
+            mailbox: &mailbox.id,
+            key: "ims-recording",
+            sip_call_id: "ims@example.invalid",
+            caller_number: Some("+15550142"),
+            caller_name: None,
+        },
+        &wav(1500),
+    )
+    .await
+    .expect("a saved message");
+    let request = pushed.recv().await.expect("a push");
+    assert!(
+        request.starts_with("POST /message-waiting/ims-dialog "),
+        "{request}"
+    );
+    assert!(
+        request.contains("Message-Account: sip:201@ims.example.test"),
+        "{request}"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// **A desk phone that is an IMS subscriber is provisioned through the internet P-CSCF, as its own
+/// private identity, with no credential from this PBX.** Refused until the organisation names its
+/// P-CSCF, and the extension without a desk identity beside it still needs its own password — the
+/// positive control that the IMS path did not simply switch the check off.
+#[tokio::test]
+async fn an_ims_desk_phone_is_provisioned_through_the_p_cscf_as_its_private_identity() {
+    use siphon_pbx_core::ims_lines::{self, NewImsLine};
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let number = ExtensionId::from("201");
+    ims_lines::bind(
+        database,
+        &operator,
+        &tenant,
+        "201",
+        &NewImsLine {
+            impu: "sip:+15550101@ims.example.test".to_owned(),
+            msisdn: None,
+            // Left out: the desk identity is the one the S-CSCF derives from the public identity.
+            desk_impi: None,
+        },
+    )
+    .await
+    .expect("bind");
+    let bound = ims_lines::for_extension(database, &tenant, "201")
+        .await
+        .expect("read")
+        .expect("bound");
+    assert_eq!(
+        bound.desk_impi.as_deref(),
+        Some("+15550101@ims.example.test")
+    );
+    assert!(bound.desk_impi_derived);
+    tenants::set_ims_domain(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("ims.example.test").unwrap()),
+    )
+    .await
+    .expect("IMS domain");
+
+    // No P-CSCF named yet: nothing for the phone to register through.
+    assert!(matches!(
+        provisioning::issue(database, &administrator, &tenant, &number).await,
+        Err(Error::Conflict(_))
+    ));
+    tenants::set_ims_pcscf(
+        database,
+        &operator,
+        &tenant,
+        Some(&Hostname::parse("pcscf.ims.example.test").unwrap()),
+    )
+    .await
+    .expect("P-CSCF");
+    // An address is refused: the phone checks the P-CSCF's certificate against its name.
+    assert!(matches!(
+        tenants::set_ims_pcscf(
+            database,
+            &operator,
+            &tenant,
+            Some(&Hostname::parse("192.0.2.40").unwrap())
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+
+    // Issued with no password on the extension at all: the credential is the HSS's.
+    let link = provisioning::issue(database, &administrator, &tenant, &number)
+        .await
+        .expect("an IMS desk phone is provisioned without a PBX credential");
+    let profile = provisioning::redeem(database, &tenant, &link.token)
+        .await
+        .expect("redeem");
+    assert!(
+        matches!(
+            &profile.account,
+            provisioning::Account::Ims { impu, impi, home_domain, pcscf }
+                if impu == "sip:+15550101@ims.example.test"
+                    && impi == "+15550101@ims.example.test"
+                    && home_domain == "ims.example.test"
+                    && pcscf == "pcscf.ims.example.test"
+        ),
+        "the profile is not the IMS subscriber's"
+    );
+
+    // A desk identity the S-CSCF would not derive needs a client that sends Authorization in its first
+    // REGISTER, which Linphone does not: refused for a Linphone link, saying why.
+    ims_lines::bind(
+        database,
+        &operator,
+        &tenant,
+        "201",
+        &NewImsLine {
+            impu: "sip:+15550101@ims.example.test".to_owned(),
+            msisdn: None,
+            desk_impi: Some("15550101-desk@ims.example.test".to_owned()),
+        },
+    )
+    .await
+    .expect("an operator may still name another one");
+    assert!(matches!(
+        provisioning::issue(database, &administrator, &tenant, &number).await,
+        Err(Error::Conflict(message)) if message.contains("Authorization")
+    ));
+
+    // The positive control: 202 has no IMS line, so it still needs a password of its own.
+    assert!(matches!(
+        provisioning::issue(database, &administrator, &tenant, &ExtensionId::from("202")).await,
+        Err(Error::Conflict(_))
+    ));
     test.finish().await.expect("cleanup");
 }
