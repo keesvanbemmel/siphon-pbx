@@ -228,6 +228,11 @@ pub trait CallControl: Send + Sync + 'static {
     /// A target is a phone registered here ([`RingTarget::Aor`]) or an extension's IMS line, rung back
     /// through the S-CSCF that handed the call over ([`RingTarget::Ims`]). The media profile the dial
     /// names follows from the mix: see `live.rs`'s `ring_profile`.
+    ///
+    /// `caller` is where the caller is, for the one ring whose media profile depends on it: a ring of
+    /// Microsoft Teams users, whose profile hints the caller's half when the caller is one of our phones
+    /// behind NAT (see [`siphon_pbx_core::siphon_sip::PHONE_TO_TEAMS_PROFILE`]).
+    #[allow(clippy::too_many_arguments)]
     fn dial(
         &self,
         targets: Vec<RingTarget>,
@@ -235,7 +240,17 @@ pub trait CallControl: Send + Sync + 'static {
         headers: Vec<(String, String)>,
         presented: Option<PresentedCaller>,
         when_answered: WhenAnswered,
+        caller: CallerOrigin,
     ) -> VerbFuture<'_>;
+    /// Say that this call came in through Microsoft Teams, so every Contact the caller is shown from here
+    /// on names the organisation's derived trunk ([`TeamsCaller`]), and a call out it places is answered
+    /// back to Teams in SRTP.
+    ///
+    /// Said once, right after the call is resolved and before anything answers or rings for it: the host
+    /// is fixed for the dialog by the first 18x or 2xx the caller is sent (siphon-sip 1.15.0), so it has to
+    /// be known before either. Nothing is sent to siphon-sip by this call itself; every verb that answers
+    /// or dials for the caller carries it.
+    fn caller_through_teams(&self, caller: TeamsCaller);
     /// Give up on the dial still ringing for this caller, **leaving the caller alone**: every phone is
     /// CANCELled (RFC 3261 §9.1), each reported as a branch that failed `cancelled`, and the dial ends
     /// `DialFailed {code: 487}` carrying `reason` as its cause. The caller is exactly as the dial found
@@ -452,24 +467,117 @@ pub trait CallControl: Send + Sync + 'static {
     fn continue_session(&self, onward: ImsLeg) -> VerbFuture<'_>;
 }
 
-/// One target of a ring: a phone registered at this PBX, or an extension's IMS line.
+/// One target of a ring: a phone registered at this PBX, an extension's IMS line, or an extension's
+/// Microsoft Teams user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RingTarget {
     /// The address-of-record a phone of the organisation registered here under.
     Aor(String),
     /// An IMS public identity, rung back through the S-CSCF that handed the call over.
     Ims(ImsLeg),
+    /// A Microsoft Teams user, rung through Microsoft's SIP proxy.
+    Teams(TeamsLeg),
 }
 
 impl RingTarget {
-    /// What the control plane will name the branch by: the address-of-record for a registered phone, the
-    /// Request-URI for an IMS line. How an answering branch is traced back to the extension it rang.
+    /// What the control plane will name the branch by: the address-of-record for a registered phone, and
+    /// the Request-URI for an IMS line or a Teams user. How an answering branch is traced back to the
+    /// extension it rang.
     pub fn key(&self) -> &str {
         match self {
             Self::Aor(aor) => aor,
             Self::Ims(leg) => &leg.uri,
+            Self::Teams(leg) => &leg.hop.uri,
         }
     }
+}
+
+/// One Microsoft Teams user to ring: their number, the way to them through Microsoft's proxy, the Contact
+/// host Microsoft finds the organisation by, and who the Teams user is shown as calling.
+///
+/// **One proxy, and that is the type's job to say.** Direct Routing names three proxies, `sip`, `sip2` and
+/// `sip3.pstnhub.microsoft.com`, and a ring that hunted down them would ring the same person again each
+/// time one ended unanswered: siphon-sip's sequential `dial` moves on whenever a target ends without an
+/// answer, a Teams user who did not pick up or was busy included, and a `dial` target has no
+/// `reroute_after_progress` to stop it once someone has been alerted (a `route` target has). So a ring
+/// goes through the first configured proxy alone, which Microsoft routes to its nearest healthy region and
+/// redirects on a regional failure. Failover beyond Microsoft's own DNS waits on siphon-sip taking that
+/// field on a `dial` target, which has been asked for upstream. All three stay the probed `teams` gateway
+/// group, which keeps the carrier trunk healthy on Microsoft's side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamsLeg {
+    number: String,
+    hop: TeamsHop,
+    contact_host: String,
+    presented: Option<PresentedCaller>,
+}
+
+/// The way to a Teams user: through Microsoft's proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamsHop {
+    /// `sip:<E.164>@<proxy host>;user=phone`: a telephone number, at the proxy, which is the Request-URI
+    /// Microsoft's Direct Routing interface takes.
+    pub uri: String,
+    /// `sip:<proxy host>:<port>;transport=tls`: where the INVITE actually goes.
+    pub next_hop: String,
+}
+
+impl TeamsLeg {
+    /// The Teams user `number` (E.164) of the organisation whose derived-trunk FQDN is `contact_host`,
+    /// through the proxy at `proxy_host`:`proxy_port`.
+    ///
+    /// `presented` is who the Teams user sees calling; see [`PresentedCaller`]. For Teams it is named at the
+    /// organisation's derived-trunk FQDN rather than its SIP domain, which Microsoft knows nothing about.
+    pub fn new(
+        number: &str,
+        proxy_host: &str,
+        proxy_port: u16,
+        contact_host: &str,
+        presented: Option<PresentedCaller>,
+    ) -> Self {
+        Self {
+            number: number.to_owned(),
+            hop: TeamsHop {
+                uri: format!("sip:{number}@{proxy_host};user=phone"),
+                next_hop: format!("sip:{proxy_host}:{proxy_port};transport=tls"),
+            },
+            contact_host: contact_host.to_owned(),
+            presented,
+        }
+    }
+
+    /// The Teams user's number, E.164.
+    pub fn number(&self) -> &str {
+        &self.number
+    }
+
+    /// The way to the Teams user.
+    pub fn hop(&self) -> &TeamsHop {
+        &self.hop
+    }
+
+    /// The host this PBX presents in its Contact on the leg: `<label>.<base>`, the organisation's derived
+    /// trunk, which is how Microsoft finds the customer tenant the call is for.
+    pub fn contact_host(&self) -> &str {
+        &self.contact_host
+    }
+
+    /// Who the Teams user sees calling.
+    pub fn presented(&self) -> Option<&PresentedCaller> {
+        self.presented.as_ref()
+    }
+}
+
+/// A caller that came in through Microsoft Teams Direct Routing: what this PBX presents back to it.
+///
+/// Microsoft finds the customer tenant a dialog belongs to by the host of the SBC's Contact, so every
+/// Contact the caller is shown — the 18x and 2xx this PBX answers it with, and the ones a dial relays to it —
+/// has to name the organisation's derived trunk, `<label>.<base>`, rather than the address siphon-sip
+/// advertises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TeamsCaller {
+    /// `<label>.<base>`.
+    pub contact_host: String,
 }
 
 /// One leg sent back into an IMS core through the S-CSCF: the request the PBX places as a routing B2BUA
