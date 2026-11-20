@@ -24,7 +24,13 @@ import unittest
 import remote_announcement_endpoint as endpoint
 
 SECRET = "e2e-endpoint-signing-secret"
+# Each endpoint the PBX holds has a signing secret of its own, so the Ogg Opus path may be keyed apart.
+OPUS_SECRET = "e2e-opus-endpoint-signing-secret"
 WAV = b"RIFF\x24\x00\x00\x00WAVEfmt "
+# The Ogg Opus file the end-to-end run serves, as ffmpeg (libopus) wrote it: about 4 s, see fixtures/ogg_opus/README.md.
+OPUS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "ogg_opus", "announcement_4s.opus")
+with open(OPUS_FILE, "rb") as handle:
+    OPUS = handle.read()
 JSON_HEADERS = {"Content-Type": "application/json"}
 BODY = json.dumps({"call_id": "call-1@example.invalid", "context": {"organisation": {"id": "org-1"}}}).encode()
 NOW = 1_700_000_000.0
@@ -35,6 +41,33 @@ def signed(body=BODY, secret=SECRET, timestamp=None):
     stamp = str(int(NOW if timestamp is None else timestamp))
     digest = hmac.new(secret.encode(), stamp.encode() + b"." + body, hashlib.sha256).hexdigest()
     return {**JSON_HEADERS, "X-Siphon-Timestamp": stamp, "X-Siphon-Signature": digest}
+
+
+class OpusFixture(unittest.TestCase):
+    """The step's packet arithmetic assumes about 4 s of audio (200 packets at 20 ms, floor 150 above the baseline),
+    so the file is held to that by ffprobe, an independent reader, beside a control that the check can fail."""
+
+    @staticmethod
+    def seconds(path):
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        return float(out)
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe measures the fixture")
+    def test_the_served_file_plays_for_about_four_seconds(self):
+        self.assertEqual(OPUS[:4], b"OggS")
+        self.assertAlmostEqual(self.seconds(OPUS_FILE), 4.0, delta=0.1)
+        # The control: a shorter file measures shorter, so the delta above is able to fail.
+        shorter = os.path.join(tempfile.mkdtemp(), "short.opus")
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5:sample_rate=48000",
+             "-c:a", "libopus", "-b:a", "24k", "-ac", "1", shorter],
+            check=True, capture_output=True,
+        )
+        self.assertGreater(abs(self.seconds(shorter) - 4.0), 1.0)
+        shutil.rmtree(os.path.dirname(shorter), ignore_errors=True)
 
 
 class KnownAnswer(unittest.TestCase):
@@ -48,13 +81,26 @@ class KnownAnswer(unittest.TestCase):
 
 class Answers(unittest.TestCase):
     def ask(self, path, headers, body=BODY, now=NOW):
-        return endpoint.answer(path, headers, body, SECRET, WAV, now)
+        return endpoint.answer(path, headers, body, SECRET, WAV, now, opus=OPUS)
 
     def test_audio_is_served_to_a_request_signed_over_its_exact_body_and_naming_a_call(self):
         status, kind, payload, record = self.ask("/audio", signed())
         self.assertEqual((status, kind, payload), (200, "audio/wav", WAV))
         self.assertEqual(record["body"]["context"]["organisation"]["id"], "org-1")
         self.assertTrue(record["signature_ok"] and record["timestamp_ok"] and record["json_ok"])
+
+    def test_ogg_opus_is_served_on_its_own_path_to_a_signed_request_and_refused_to_an_unsigned_one(self):
+        status, kind, payload, record = self.ask("/opus", signed())
+        self.assertEqual((status, kind, payload), (200, "audio/ogg", OPUS))
+        self.assertEqual(payload[:4], b"OggS")
+        self.assertTrue(record["signature_ok"] and record["timestamp_ok"] and record["json_ok"])
+        # The refusals beside it: unsigned, and a body naming no call, are not served the file.
+        status, _, payload, _ = self.ask("/opus", JSON_HEADERS)
+        self.assertEqual(status, 401)
+        self.assertNotEqual(payload, OPUS)
+        self.assertEqual(self.ask("/opus", signed(b"{}"), b"{}")[0], 400)
+        # And the WAV path still serves the WAV, not the Ogg file.
+        self.assertEqual(self.ask("/audio", signed())[2], WAV)
 
     def test_a_missing_wrong_or_tampered_signature_is_refused_beside_the_request_that_is_served(self):
         tampered = signed()
@@ -105,7 +151,7 @@ class OverTls(unittest.TestCase):
              "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", cls.key, "-out", cls.certificate],
             check=True, capture_output=True,
         )
-        cls.server = endpoint.serve("127.0.0.1", 0, cls.certificate, cls.key, WAV, SECRET, cls.directory)
+        cls.server = endpoint.serve("127.0.0.1", 0, cls.certificate, cls.key, WAV, SECRET, cls.directory, OPUS, OPUS_SECRET)
         cls.port = cls.server.server_port
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
@@ -124,6 +170,12 @@ class OverTls(unittest.TestCase):
     def test_it_serves_the_wav_and_writes_the_body_it_was_sent_down(self):
         status, payload = self.post("/audio", signed(timestamp=time.time()))
         self.assertEqual((status, payload), (200, WAV))
+        status, payload = self.post("/opus", signed(secret=OPUS_SECRET, timestamp=time.time()))
+        self.assertEqual((status, payload), (200, OPUS))
+        # The opus path is keyed apart: the other endpoint's secret does not open it, and its own secret
+        # does not open the WAV path.
+        self.assertEqual(self.post("/opus", signed(timestamp=time.time()))[0], 401)
+        self.assertEqual(self.post("/audio", signed(secret=OPUS_SECRET, timestamp=time.time()))[0], 401)
         # Unsigned over the wire: refused, beside the signed request just served.
         self.assertEqual(self.post("/audio", JSON_HEADERS)[0], 401)
         self.assertEqual(self.post("/broken", JSON_HEADERS)[0], 500)
