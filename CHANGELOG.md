@@ -97,6 +97,14 @@ All notable changes to siphon-pbx are documented here. The format follows
     through that node.
   - Unset renders exactly what it did before.
   - A phone registered over TCP or TLS still has to register again after a restart.
+- **siphon-pbx records the calls another PBX sends it (SIPREC, RFC 7866).** A recording session sent to an
+  organisation's SIP domain, from a network it lists and with SIPREC switched on, is recorded as one stereo Ogg Opus
+  file and kept as a call: listed in the history as recorded from another PBX with its participants, playable, and
+  sent to the organisation's receiver like any recorded call, with `source: "siprec"` and the participants and
+  their side of the recording added to the upload's metadata. Migration 0108 (expanding). Anything else is refused 404 or 403 before it is
+  answered. A session survives a restart of siphon-pbx, and an abandoned session's files are swept after a day.
+  Needs a siphon-sip with `srs.backend: none`; the stack mounts the recordings volume into siphon-sip read-only.
+
 - **Which organisations take SIPREC recording sessions, and from where.** Each organisation has a switch and a list of
   networks a recording client may send from (`/api/v1/siprec`; the operator at
   `/api/v1/operator/organisations/{id}/siprec`, with `organisations:read` / `organisations:write` tokens too). A
@@ -1015,6 +1023,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **The telephony stack runs siphon-sip 1.17.0** (was 1.16.0), pinned by digest. It adds `srs.backend: none`, which
+  the rendered configuration uses so SIPREC recordings are stored by siphon-pbx alone.
 - **Every table now lives in its own Postgres schema, `siphon_pbx`, so the database can be shared.** Migration
   106 moves every table, the `sip_credentials` view, the capture partitions and the migration bookkeeping out of
   `public` (metadata only, no row is rewritten); a database made from scratch is created in the schema from the
