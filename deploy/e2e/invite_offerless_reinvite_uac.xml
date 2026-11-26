@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier's INVITE with no SDP (a delayed offer, RFC 3261 section 13.2.1), answered, streamed on, then
+  re-INVITEd with no SDP again (RFC 3261 section 14.2: the 200 carries the offer, the ACK the answer).
+
+    INVITE (no body) -> 100/180 -> 200 (our offer) -> ACK (this carrier's answer) -> [audio]
+    re-INVITE (no body) -> 200 (our offer again) -> ACK (this carrier's answer) -> [audio]
+    BYE -> 200
+
+  **Everything the PBX said is checked on this side, not read back from a log.** The 200 has to carry an
+  `m=audio` line over plain RTP and a connection address; `check_it="true"` fails the call when it does
+  not, and the call's exit status is what the step reads. The ACK is built from what that 200 offered
+  (the same payload type), so it can only be an answer to what was actually offered. The re-INVITE's 200
+  is checked the same way, so a refresh answered with an empty 200 fails here.
+
+  **Audio is sent after each ACK**, from this carrier's own media socket (`-mi` / `-mp`), toward the
+  address the last SDP it received names; what comes back is counted by the media engine and asserted by
+  the step that runs this, since SIPp has no way to count received RTP.
+
+  `-s <number>`    the dialled number, the Request-URI's user part
+  `-cid_str <id>`  the Call-ID, so the step can look the call and its legs up afterwards
+-->
+<scenario name="A carrier's offerless INVITE and offerless re-INVITE, each answered in the ACK">
+
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e-carrier
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+  <recv response="180" optional="true" />
+
+  <!-- A 200 with our own offer, over plain RTP, naming a connection address. `check_it` fails the call
+       (and so the step) when any of the three is missing: an answer with no SDP is the fault this exists
+       to catch, because the carrier then has nothing to answer in its ACK. -->
+  <recv response="200" rtd="true" rrs="true">
+    <action>
+      <ereg regexp="m=audio ([0-9]+) RTP/AVP" search_in="body" check_it="true" assign_to="offered,offered_port" />
+      <ereg regexp="c=IN IP4 ([0-9.]+)" search_in="body" check_it="true" assign_to="connection,connection_address" />
+      <log message="the 200 offered [$offered] on port [$offered_port], at [$connection] [$connection_address]" />
+    </action>
+  </recv>
+
+  <!-- The answer rides the ACK (RFC 3261 section 13.2.1). -->
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 53655765 2353687637 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <!-- **The pause after each burst is the length of the capture** (600 packets, 12 seconds). A second
+       `play_pcap_audio` while the first is still playing would restart it, and the packets of the two
+       bursts could not then be told apart: the step asserts the engine counted MORE than one burst from
+       this carrier, which is only a statement about the second burst if the first ended before it. -->
+  <pause milliseconds="1000" />
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+  <pause milliseconds="13000" />
+
+  <!-- The mid-call refresh with no SDP. -->
+  <send retrans="500">
+    <![CDATA[
+
+INVITE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 INVITE
+Contact: <sip:+15550142@[local_ip]:[local_port];transport=[transport]>
+Max-Forwards: 70
+User-Agent: siphon-pbx-e2e-carrier
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="100" optional="true" />
+
+  <recv response="200" rtd="true">
+    <action>
+      <ereg regexp="m=audio ([0-9]+) RTP/AVP" search_in="body" check_it="true" assign_to="reoffered,reoffered_port" />
+      <ereg regexp="c=IN IP4 ([0-9.]+)" search_in="body" check_it="true" assign_to="reconnection,reconnection_address" />
+      <log message="the re-INVITE's 200 offered [$reoffered] on port [$reoffered_port], at [$reconnection] [$reconnection_address]" />
+    </action>
+  </recv>
+
+  <send>
+    <![CDATA[
+
+ACK sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+[last_Via:]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 2 ACK
+Max-Forwards: 70
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=carrier 53655765 2353687638 IN IP[local_ip_type] [local_ip]
+s=-
+c=IN IP[media_ip_type] [media_ip]
+t=0 0
+m=audio [media_port] RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]>
+  </send>
+
+  <!-- Audio after the refresh: the media the second exchange set up carries it, which is the half of
+       "media continues" a stale or dropped session would fail. -->
+  <pause milliseconds="1000" />
+  <nop><action><exec play_pcap_audio="/scenarios/voicemail.pcap" /></action></nop>
+  <pause milliseconds="13000" />
+
+  <send retrans="500">
+    <![CDATA[
+
+BYE sip:[service]@[remote_ip]:[remote_port] SIP/2.0
+Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
+From: "Test Caller" <sip:+15550142@[local_ip]>;tag=[pid]SIPpTag00[call_number]
+To: <sip:[service]@[remote_ip]>[peer_tag_param]
+Call-ID: [call_id]
+CSeq: 3 BYE
+Max-Forwards: 70
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv response="200" />
+
+</scenario>

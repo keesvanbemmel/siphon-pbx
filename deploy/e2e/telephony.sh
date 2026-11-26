@@ -206,6 +206,14 @@
 #                                      quietly negotiated plain RTP. The callee's own direction is NOT
 #                                      proven here — SIPp cannot encrypt, so this phone sends no media and
 #                                      the second part is the caller mixed against its silence
+#   a carrier's INVITE with no SDP    200 with the PBX's own offer over plain RTP, and the carrier's ACK
+#                                      answers it (no 488, no BYE), for a flow that rings an extension, one
+#                                      that hands the call to a voice bot, and one that records it and dials a
+#                                      second carrier. The ring is then refreshed by a re-INVITE with no SDP,
+#                                      answered with an offer the ACK answers, and the engine counts more
+#                                      than one burst of the carrier's audio. Each call's media is read from
+#                                      the engine's per-leg counters, and the recording's two parts have
+#                                      sound on both channels
 #   a call picked up at another desk  a caller is rung at one extension and a second phone dials the
 #                                      pickup code while it is still alerting. Three things have to come
 #                                      out of that at once, and any two of them without the third is a
@@ -10201,6 +10209,210 @@ $refusals_before before the call"
 compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
   'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
   fail "the recorded call left engine files on the volume"
+
+fi
+if step 3 "a carrier's INVITE with no SDP, answered with our own offer: rung through to a phone and refreshed mid-call with no SDP, handed to a voice bot, and recorded"; then
+# **A delayed offer from a carrier, RFC 3261 section 13.2.1.** The INVITE carries no SDP, so the offer is the
+# 200's and the carrier answers it in its ACK. Every other scenario in this script sends an offer in its
+# INVITE; the only offerless INVITEs it has seen are the ones siphon-sip places toward a phone or a carrier,
+# so nothing here proved the PBX can ANSWER one. The four cases are one number each, from the loopback
+# carrier's own address like every other call in this stack:
+#
+#   a  a flow that rings an extension: a connecting dial, the caller is answered by whoever answers;
+#   d  the same call, refreshed mid-call by a re-INVITE with no SDP (RFC 3261 section 14.2: the 200 offers,
+#      the ACK answers), with the carrier's media sent again afterwards;
+#   b  a voice bot, which answers the call itself on the media engine;
+#   c  a Record step, which answers the call itself too, then a carrier dialled and bridged on.
+#
+# **What each one asserts on the wire, from the carrier's own side**, in the scenarios (SIPp's exit status is
+# what is read): the 200 carries an `m=audio` line over plain RTP and a connection address, the carrier's
+# ACK answers it and is not refused (no 488, no BYE), and the PBX's own BYE is the only thing that ends the
+# bot's call. **What the media engine's own per-leg counters add**, which is the only place a received packet
+# is counted: audio from the carrier reached the engine and audio from the engine reached the carrier.
+#
+# The phone in (a) is SRTP (every ring is offered the `phone` profile) and SIPp cannot encrypt, so that
+# call proves the carrier's audio reaching the phone and not the phone's reaching the carrier; the bot and
+# the recorded carrier are the two that speak back over plain RTP, and between them every direction is
+# covered.
+cp "$here/invite_offerless_reinvite_uac.xml" "$work/scenarios/invite_offerless_reinvite_uac.xml"
+cp "$here/invite_offerless_uac.xml" "$work/scenarios/invite_offerless_uac.xml"
+cp "$here/invite_offerless_recorded_uac.xml" "$work/scenarios/invite_offerless_recorded_uac.xml"
+cp "$here/phone_answers_refreshed_uas.xml" "$work/scenarios/phone_answers_refreshed_uas.xml"
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+
+# offerless_legs_since <engine log line> <legs>: the engine's per-leg summaries written after that line, once
+# it has reported that many. The engine writes a leg's counters when its call is deleted, which is after the
+# call has ended.
+offerless_legs_since() {
+  local legs=""
+  for _ in $(seq 40); do
+    legs="$(engine_log | tail -n +"$(($1 + 1))" | grep -E 'leg="(near|far)"' || true)"
+    if [ "$(printf '%s\n' "$legs" | grep -c -E 'leg="(near|far)"' || true)" -ge "$2" ]; then
+      break
+    fi
+    sleep 1
+  done
+  printf '%s' "$legs"
+}
+# counted <what> <value> <minimum> <legs>: fails unless the counter is a number above the minimum.
+counted() {
+  [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -gt "$3" ] || fail "$1: counted '$2', wanted more than $3: $4"
+}
+
+# ── a, d. Rung through to an extension, and refreshed mid-call with no SDP.
+offerless_ring_flow="$(publish_flow '{
+  "name": "Offerless carrier ring",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550200"]}},
+    {"id": "desk", "position": {"x": 200, "y": 0}, "block": {"type": "ring_extension", "extension": "202", "timeout_secs": 20}},
+    {"id": "bye", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [
+    {"from": "inbound", "port": "next", "to": "desk"},
+    {"from": "desk", "port": "no_answer", "to": "bye"},
+    {"from": "desk", "port": "busy", "to": "bye"},
+    {"from": "desk", "port": "unavailable", "to": "bye"}
+  ]
+}')"
+offerless_phone="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_refreshed_uas.xml \
+  -i "$stack_address" -p 5081 -mi "$stack_address" -mp 6320 \
+  -m 1 -timeout 120s)"
+call_id="e2e-offerless-ring-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_offerless_reinvite_uac.xml \
+  -i "$stack_address" -p 5320 -mi "$stack_address" -mp 6324 \
+  -s +15550200 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$offerless_phone" 2>&1 | tail -n 40 >&2
+  docker rm --force "$offerless_phone" >/dev/null 2>&1 || true
+  fail "a carrier's INVITE with no SDP, rung through to a phone and refreshed with no SDP, was not answered with an offer and then with a second one"
+fi
+phone_passed "$offerless_phone" "rung for a carrier's offerless INVITE"
+docker rm --force "$offerless_phone" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg flow "$offerless_ring_flow" '.flow_id == $flow and .final_code == 200
+  and .outcome.outcome == "answered" and .outcome.by == "202"' <<<"$record" >/dev/null ||
+  fail "the offerless carrier call to an extension was kept as $record"
+# The engine's own word on the audio. The carrier sent two bursts of one capture (600 packets each), the
+# first ended before the refresh and the second began after it, so more than one burst arriving at the
+# relay is the second burst arriving: media carried on through the refresh and not only before it.
+offerless_legs="$(offerless_legs_since "$engine_lines_before" 2)"
+carrier_in="$(engine_leg_field "$offerless_legs" 6324 packets_in)"
+phone_out="$(engine_leg_field "$offerless_legs" 6320 packets_out)"
+counted "the relay counted no audio from the carrier after the refresh as well as before it (packets_in)" \
+  "$carrier_in" 900 "$offerless_legs"
+counted "the relay carried too little of the carrier's audio on to the phone (packets_out)" \
+  "$phone_out" 900 "$offerless_legs"
+printf '   (offerless INVITE and offerless re-INVITE: the relay took %s packets from the carrier and sent the phone %s)\n' \
+  "$carrier_in" "$phone_out"
+
+# ── b. A voice bot. The same number and flow as the spoken menu above, which is the positive control: that
+# step is this call from a caller that offers first, and passes on the same stack.
+call_id="e2e-offerless-bot-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+opened_before="$(logged siphon-pbx "the media engine opened the voice bot's socket")"
+seen="$(serve_one_bot_call sales "$call_id" "" invite_offerless_uac.xml)"
+[ -n "$seen" ] || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "the stub bot said nothing about the offerless call it should have served"
+}
+jq -e '.brief_status == 200 and .report_status == 204 and .audio_frames_in > 25 and .audio_frames_out > 25' \
+  <<<"$seen" >/dev/null || fail "the bot's socket carried no audio on a carrier's offerless call: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg flow "$voice_flow" '.final_code == 200 and .flow_id == $flow
+  and .outcome.outcome == "hung_up" and .outcome.node == "chose-sales"
+  and (.trace | any(.node == "ask" and .step == "left" and .port == "sales"))' <<<"$record" >/dev/null ||
+  fail "the offerless carrier call to the spoken menu was kept as $record"
+wait_for_logged siphon-pbx "the media engine opened the voice bot's socket" $((opened_before + 1))
+offerless_legs="$(offerless_legs_since "$engine_lines_before" 1)"
+bot_carrier_in="$(engine_leg_field "$offerless_legs" 6083 packets_in)"
+bot_carrier_out="$(engine_leg_field "$offerless_legs" 6083 packets_out)"
+counted "the engine counted no audio from the carrier on the bot's call (packets_in)" \
+  "$bot_carrier_in" 25 "$offerless_legs"
+counted "the engine sent the carrier none of the bot's audio (packets_out)" \
+  "$bot_carrier_out" 25 "$offerless_legs"
+printf '   (offerless INVITE to a voice bot: the bot heard %s frames and spoke %s; the engine took %s packets from the carrier and sent it %s)\n' \
+  "$(jq -r .audio_frames_in <<<"$seen")" "$(jq -r .audio_frames_out <<<"$seen")" "$bot_carrier_in" "$bot_carrier_out"
+
+# ── c. A Record step, then a carrier dialled and bridged on: the same flow as the recorded call out above,
+# which is the positive control for it (that step is this call from a caller that offers first).
+offerless_recorded_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" --arg prompt "$prompt_id" '{
+  name: "Offerless recorded line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550202"]}},
+    {id: "tape", position: {x: 200, y: 0}, block: {type: "record_call", announcement: null, max_secs: 600}},
+    {id: "hold", position: {x: 400, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "carrier", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 20}},
+    {id: "bye", position: {x: 800, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "tape"},
+    {from: "tape", port: "next", to: "hold"},
+    {from: "tape", port: "failed", to: "bye"},
+    {from: "hold", port: "next", to: "carrier"}
+  ]
+}')")"
+offerless_recording_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6328 \
+  -m 10 -timeout 120s)"
+call_id="e2e-offerless-recorded-$run@example.invalid"
+engine_lines_before="$(engine_log | wc -l)"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_offerless_recorded_uac.xml \
+  -i "$stack_address" -p 5321 -mi "$stack_address" -mp 6326 \
+  -s +15550202 -cid_str "$call_id" \
+  -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$offerless_recording_carrier" 2>&1 | tail -n 40 >&2
+  docker rm --force "$offerless_recording_carrier" >/dev/null 2>&1 || true
+  fail "a carrier's offerless INVITE to a recorded call was not answered with an offer and bridged"
+fi
+docker rm --force "$offerless_recording_carrier" >/dev/null 2>&1 || true
+record="$(call_record "$call_id")"
+jq -e --arg flow "$offerless_recorded_flow" '.flow_id == $flow and .final_code == 200
+  and (.trace | any(.node == "carrier"))' <<<"$record" >/dev/null ||
+  fail "the offerless recorded call was kept as $record"
+# Left by `next`, asserted positively, as the recorded call out asserts it: a Record step the engine refused
+# would leave by `failed` to the hang-up and this call would assert nothing about a recording.
+[ "$(jq -r '[.trace[] | select(.node == "tape" and .step == "left")][0].port' <<<"$record")" = next ] ||
+  fail "the Record step did not leave by next on an offerless call: $(jq -c '[.trace[] | select(.node == "tape")]' <<<"$record")"
+recorded_call="$(jq -r .id <<<"$record")"
+parts="$(api_call GET "/calls/$recorded_call/recording")"
+[ "$(jq length <<<"$parts")" = 2 ] ||
+  fail "an offerless recorded call must be kept in two parts, not $(jq length <<<"$parts"): $parts"
+jq -e '[.[].position] == [1, 2] and all(.[]; .duration_ms > 500 and .bytes > 44 and .format == "ogg_opus" and .channels == 2)' \
+  <<<"$parts" >/dev/null || fail "a part holds no audio worth the name, or is not stereo Ogg Opus, or the parts are not numbered one and two: $parts"
+# Both channels carry sound in both parts, decoded by ffmpeg and not by the code that wrote them.
+for position in 1 2; do
+  api_call GET "/calls/$recorded_call/recording/$position" >"$work/offerless-recorded-part-$position.opus"
+  assert_recorded_part "$work/offerless-recorded-part-$position.opus" \
+    "$(jq -r --argjson position "$position" '.[] | select(.position == $position) | .duration_ms' <<<"$parts")" 2 every
+done
+offerless_legs="$(offerless_legs_since "$engine_lines_before" 2)"
+recorded_carrier_in="$(engine_leg_field "$offerless_legs" 6326 packets_in)"
+recorded_carrier_out="$(engine_leg_field "$offerless_legs" 6326 packets_out)"
+far_carrier_in="$(engine_leg_field "$offerless_legs" 6328 packets_in)"
+far_carrier_out="$(engine_leg_field "$offerless_legs" 6328 packets_out)"
+counted "the engine counted no audio from the offerless carrier (packets_in)" "$recorded_carrier_in" 25 "$offerless_legs"
+counted "the engine sent the offerless carrier no audio (packets_out)" "$recorded_carrier_out" 25 "$offerless_legs"
+counted "the engine counted no audio from the carrier the call was bridged to (packets_in)" "$far_carrier_in" 25 "$offerless_legs"
+counted "the engine sent the carrier the call was bridged to no audio (packets_out)" "$far_carrier_out" 25 "$offerless_legs"
+api_call DELETE "/calls/$recorded_call/recording" >/dev/null
+compose run --rm --no-deps --entrypoint /bin/sh init-recordings -ec \
+  'test -z "$(find /recordings -type f \( -name "*.wav" -o -name "*.opus" \) -print)"' ||
+  fail "the offerless recorded call left engine files on the volume"
+printf '   (offerless INVITE to a recorded call: two stereo parts with sound on both channels; carrier in %s out %s, far carrier in %s out %s)\n' \
+  "$recorded_carrier_in" "$recorded_carrier_out" "$far_carrier_in" "$far_carrier_out"
 
 fi
 if step 1 "a trunk that registers, created through the API: it registers at once, with no restart and no re-render, and stops when it is deleted"; then
