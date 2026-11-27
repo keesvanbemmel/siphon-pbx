@@ -714,6 +714,24 @@ pub async fn provision(
     Ok(Provisioned::Created { tenant, invite })
 }
 
+/// The organisation with external reference `reference` (read as [`check_external_ref`] reads it) and whether
+/// it is disabled, in one lookup: what every request to a deployment in single-organisation mode needs to know
+/// before it is served. `None` once the organisation is gone.
+pub async fn id_and_state_with_external_ref(
+    database: &Database,
+    reference: &str,
+) -> Result<Option<(TenantId, bool)>> {
+    let reference = check_external_ref(reference)?;
+    let connection = database.get().await?;
+    let row = connection
+        .query_opt(
+            "SELECT id::text, disabled_at IS NOT NULL FROM tenants WHERE external_ref = $1",
+            &[&reference],
+        )
+        .await?;
+    Ok(row.map(|row| (TenantId::new(row.get::<_, String>(0)), row.get(1))))
+}
+
 /// The id of the organisation with external reference `reference`, already checked.
 async fn existing_with(database: &Database, reference: &str) -> Result<Option<TenantId>> {
     let connection = database.get().await?;
