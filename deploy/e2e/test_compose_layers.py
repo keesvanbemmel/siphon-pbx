@@ -32,6 +32,15 @@ DEPLOY = Path(__file__).resolve().parent.parent
 
 BASE = ["docker-compose.yml", "docker-compose.telephony.yml"]
 TLS = ["docker-compose.tls.yml"]
+# The layers that build the image from this checkout. The base files name the published image and carry no
+# build section; every end-to-end run adds these, so what it starts is what it built.
+BUILD = ["docker-compose.build.yml", "docker-compose.telephony.build.yml"]
+TLS_BUILD = ["docker-compose.tls.build.yml"]
+
+
+def with_builds(files):
+    """The layers plus the build layer of each that has one."""
+    return files + BUILD + (TLS_BUILD if "docker-compose.tls.yml" in files else [])
 VOICE = ["docker-compose.voice.yml"]
 HOST = ["docker-compose.host.yml"]
 TLS_HOST = ["docker-compose.tls-host.yml"]
@@ -135,6 +144,42 @@ class Layers(unittest.TestCase):
         for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
             with self.subTest(layers=label):
                 self.load(label, files)
+
+    def test_without_the_build_layers_the_pbx_image_is_the_published_one_and_nothing_builds_it(self):
+        # A plain `docker compose up -d` must pull. A service with both `build:` and `image:` is built by
+        # default, so the base files carry no build section for the image; docker-compose.build.yml adds it.
+        published = "ghcr.io/siphon-project/siphon-pbx:"
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            project = self.load(label, files)
+            ours = {
+                name: service
+                for name, service in project["services"].items()
+                if (service.get("image") or "").startswith(published)
+            }
+            with self.subTest(layers=label):
+                self.assertIn("siphon-pbx", ours)
+                for name, service in ours.items():
+                    self.assertNotIn("build", service, f"{name} builds instead of pulling")
+
+    def test_the_build_layers_build_every_service_that_runs_the_pbx_image_and_nothing_else(self):
+        # The positive control for the test above: the same services, with the build layers, do build, and
+        # to the local tag; a service on another image is left alone.
+        for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            pulled = self.load(label, files)
+            built = self.load(label, with_builds(files))
+            names = {
+                name
+                for name, service in pulled["services"].items()
+                if (service.get("image") or "").startswith("ghcr.io/siphon-project/siphon-pbx:")
+            }
+            with self.subTest(layers=label):
+                self.assertEqual(set(pulled["services"]), set(built["services"]))
+                for name, service in built["services"].items():
+                    if name in names:
+                        self.assertEqual(service["image"], "siphon-pbx:local")
+                        self.assertIn("build", service)
+                    elif name != "voice-runtime":
+                        self.assertEqual(service.get("image"), pulled["services"][name].get("image"))
 
     def test_the_host_namespace_layer_loads_without_the_voice_layer(self):
         project = self.load("telephony+host", BASE + HOST)
@@ -248,6 +293,7 @@ class Layers(unittest.TestCase):
         # actually runs.
         run = "layers-check"
         for label, files in {**PUBLISHED, **HOST_NAMESPACE}.items():
+            files = with_builds(files)
             project = self.load(label, files)
             # The generator's own resolve(), exactly as the runs call it, so a generator that stopped
             # asking for every profile would fail here and not only in a run.
@@ -273,9 +319,13 @@ class Layers(unittest.TestCase):
                         f"{name} still runs {image}: the run's override does not cover it",
                     )
                     original = project["services"][name].get("image") or ""
-                    if original in image_override.BUILT_HERE:
+                    self.assertFalse(
+                        image.startswith(image_override.PUBLISHED_PBX_REPOSITORY),
+                        f"{name} would pull the published image {image} in an end-to-end run",
+                    )
+                    if image_override.built_here(original):
                         self.assertEqual(
-                            image, f"{image_override.BUILT_HERE[original]}:{run}"
+                            image, f"{image_override.built_here(original)}:{run}"
                         )
             # The services that slipped a hand-written list before, named so a check that saw none of them
             # cannot pass: init-prompts (the flake this exists for) and the one-shots profiled out of `up`.
@@ -444,6 +494,21 @@ class Override(unittest.TestCase):
         project = {"services": {"something-new": {"image": "something-new:local"}}}
         with self.assertRaises(image_override.UnknownLocalImage):
             image_override.override(project, "run")
+
+    def test_the_published_image_a_compose_file_defaults_to_is_overridden_by_the_run(self):
+        # The compose files default to the published release image. A run must still start from its own
+        # build, so that default is overridden like the shared local tag; a pinned third-party image beside
+        # it is the positive control that the override is not simply covering everything.
+        project = {
+            "services": {
+                "postgres": {"image": "postgres:17-alpine"},
+                "siphon-pbx": {"image": "ghcr.io/siphon-project/siphon-pbx:1.0.0"},
+            }
+        }
+        self.assertEqual(
+            image_override.override(project, "run"),
+            {"services": {"siphon-pbx": {"image": "siphon-pbx:run"}}},
+        )
 
     def test_only_images_built_here_are_overridden(self):
         # The positive control for the refusal above: a pinned third-party image passes through untouched,
