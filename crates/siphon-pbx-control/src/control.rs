@@ -694,6 +694,7 @@ pub struct TeamsLeg {
     contact_host: String,
     presented: Option<PresentedCaller>,
     verify_server: bool,
+    caller_withheld: bool,
 }
 
 /// The way to a Teams user through one of Microsoft's proxies.
@@ -744,7 +745,21 @@ impl TeamsLeg {
             contact_host: contact_host.to_owned(),
             presented,
             verify_server,
+            caller_withheld: false,
         })
+    }
+
+    /// The caller asked to be withheld: the leg is anonymous in From and carries `Privacy: id`, while the
+    /// real number stays in `P-Asserted-Identity`, which is how Direct Routing takes an anonymous call.
+    #[must_use]
+    pub fn withholding_the_caller(mut self, withheld: bool) -> Self {
+        self.caller_withheld = withheld;
+        self
+    }
+
+    /// Whether the caller asked to be withheld.
+    pub fn caller_withheld(&self) -> bool {
+        self.caller_withheld
     }
 
     /// The Teams user's number, E.164.
@@ -863,6 +878,15 @@ pub struct PresentedCaller {
 }
 
 impl PresentedCaller {
+    /// The caller of a call that asked to be withheld, as a phone of the organisation is shown it: the
+    /// anonymous identity of RFC 3323 §4.1.1.3, never the number the caller sent.
+    pub fn withheld() -> Self {
+        Self {
+            uri: "sip:anonymous@anonymous.invalid".to_owned(),
+            display: "Anonymous".to_owned(),
+        }
+    }
+
     /// The caller `number`, named `name`, as a phone of the organisation at `domain` is shown it.
     ///
     /// `None` when the number is empty or holds anything beyond what a telephone number or an
