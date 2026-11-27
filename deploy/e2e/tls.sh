@@ -573,23 +573,32 @@ listen_from() {
     in_from && /^      - / { print $2; next }
     in_from { in_from = 0 }' <<<"$rendered"
 }
+proxy_only="$caddy_address/32"
 allowed="$(listen_from tls)"
-[ "$allowed" = "$stack_subnet" ] ||
-  fail "siphon-sip takes a PROXY header from \"$allowed\", not from the network the proxy is on ($stack_subnet)"
-# The WebSocket listener is the same hop and takes the header from the same network and no other.
+[ "$allowed" = "$proxy_only" ] ||
+  fail "siphon-sip takes a PROXY header from \"$allowed\", not from the proxy alone ($proxy_only)"
+# The WebSocket listener is the same hop and takes the header from the same address and no other.
 allowed_websocket="$(listen_from ws)"
-[ "$allowed_websocket" = "$stack_subnet" ] ||
-  fail "siphon-sip's WebSocket listener takes a PROXY header from \"$allowed_websocket\", not from the network the proxy is on ($stack_subnet)"
+[ "$allowed_websocket" = "$proxy_only" ] ||
+  fail "siphon-sip's WebSocket listener takes a PROXY header from \"$allowed_websocket\", not from the proxy alone ($proxy_only)"
 exempt="$(awk '/^security:/ { in_security = 1; next }
   in_security && /^[^ ]/ { in_security = 0 }
   in_security && /^  - / { print $2 }' <<<"$rendered")"
-expected_exempt="$stack_subnet"
+expected_exempt="$proxy_only"
 if [ "$teams" = 1 ]; then
-  # An SBC exempts Microsoft's published ranges too, after the proxy's network, and nothing else.
-  expected_exempt="$(printf '%s\n' "$stack_subnet" 52.112.0.0/14 52.120.0.0/14 2603:1063:400::/40)"
+  # An SBC exempts Microsoft's published ranges too, after the proxy, and nothing else.
+  expected_exempt="$(printf '%s\n' "$proxy_only" 52.112.0.0/14 52.120.0.0/14 2603:1063:400::/40)"
 fi
 [ "$exempt" = "$expected_exempt" ] ||
-  fail "siphon-sip exempts \"$exempt\", not the network the proxy is on ($stack_subnet) and no more"
+  fail "siphon-sip exempts \"$exempt\", not the proxy ($proxy_only) and no more"
+# The negative controls, each beside the positive one above: neither the bridge's subnet nor its gateway is in
+# either list. The gateway is what every connection docker-proxy relays, and every host-local one, arrives from; a
+# phone on this machine registering through the proxy (above) is the control that the proxy's /32 alone is enough.
+for list in "$allowed" "$allowed_websocket" "$exempt"; do
+  if grep -Fxq -e "$stack_subnet" -e "$phone_address/32" <<<"$list"; then
+    fail "siphon-sip trusts the bridge's subnet ($stack_subnet) or its gateway ($phone_address): $list"
+  fi
+done
 case "$exempt" in
   10.0.0.0/8 | 172.16.0.0/12 | 192.168.0.0/16)
     fail "siphon-sip still exempts a whole private address family ($exempt)"
@@ -602,6 +611,13 @@ printf 'the phone registered from %s, with the proxy on %s; header taken from %s
 # caller's own outcome is informational; the assertion is that the phone received the INVITE, since that
 # is what the re-encrypted hop makes possible. The SIPp run may not tear the call down cleanly, so its
 # exit status is not the gate.
+#
+# The caller stands in for the organisation's carrier delivering the call: an extension is rung directly only by
+# the organisation's own registered phones and by a trunk of that organisation, and a source nobody configured is
+# a stranger however the Request-URI is written. So the carrier is configured, for the length of this call.
+caller_trunk="$(api_call POST /trunks '{"name": "Direct-dial carrier", "direction": "inbound", "host": "127.0.0.1",
+  "port": 5090, "transport": "udp", "authentication": "ip", "source_networks": ["127.0.0.1"]}' | jq -r .id)"
+[ -n "$caller_trunk" ] && [ "$caller_trunk" != null ] || fail "the direct-dial carrier trunk was not created"
 call_id="e2e-ring-tls-$(date +%s)@example.invalid"
 cp "$here/invite_ring_uac.xml" "$work/scenarios/invite_ring_uac.xml"
 docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
@@ -611,6 +627,7 @@ docker run --rm --network "container:$(compose ps --quiet telephony-net)" \
 
 wait "$phone_pid" || true
 phone_pid=""
+api_call DELETE "/trunks/$caller_trunk" >/dev/null
 result="$(cat "$phone_result" 2>/dev/null || true)"
 case "$result" in
   INVITE_RECEIVED | ANSWERED | HUNGUP) ;;
