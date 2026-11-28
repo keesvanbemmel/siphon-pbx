@@ -54,6 +54,10 @@ export SIPHON_PBX_HTTPS_PORT=127.0.0.1:
 export SIPHON_PBX_SIPS_PORT=127.0.0.1:
 export SIPHON_PBX_PUBLIC_URL=https://pbx.test
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
+# JsSIP keeps only the last WWW-Authenticate of a 401 (SIPMessage.setHeader replaces it) and answers MD5 alone,
+# so the default's second challenge (SHA-256) is the one it reads and gives up on. Offer MD5 only, as
+# SIPHON_PBX_SIP_DIGEST_ALGORITHMS is for.
+export SIPHON_PBX_SIP_DIGEST_ALGORITHMS=MD5
 
 work="$(mktemp -d)"
 mkdir "$work/scenarios" "$work/out"
@@ -63,8 +67,12 @@ office_cookies="$work/office-cookies"
 https_port=""
 
 layers=(-f "$deploy/docker-compose.yml" -f "$deploy/docker-compose.telephony.yml"
-  -f "$deploy/docker-compose.tls.yml")
+  -f "$deploy/docker-compose.build.yml" -f "$deploy/docker-compose.telephony.build.yml"
+  -f "$deploy/docker-compose.tls.yml" -f "$deploy/docker-compose.tls.build.yml")
+# The images go by the project's name, for every service the layers build (see telephony.sh).
 image="siphon-pbx:$project"
+python3 "$here/image_override.py" --run "$project" --out "$work/image.yml" -- \
+  --project-name "$project" "${layers[@]}" || exit 1
 
 compose() {
   docker compose --project-name "$project" "${layers[@]}" -f "$work/image.yml" "$@"
@@ -101,6 +109,11 @@ dump_failure() {
 finish() {
   local status=$?
   for container in ${helpers:-}; do
+    # A browser or desk phone that never finished left its own account in its container: keep it where the dump
+    # below reads it, before the container goes.
+    if [ "$status" -ne 0 ]; then
+      docker logs "$container" >"$work/helper-${container:0:12}.log" 2>&1 || true
+    fi
     docker rm --force "$container" >/dev/null 2>&1 || true
   done
   if [ "$status" -ne 0 ]; then
@@ -332,7 +345,7 @@ jq -e '.done.final.local.transport == "UDP/TLS/RTP/SAVPF" and .done.final.local.
   fail "the browser's offer was not a WebRTC one with Opus first: $(jq -c '.done.final.local' "$work/a.json")"
 jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remote.iceLite
   and .done.final.remote.fingerprint and .done.final.remote.rtcpMux
-  and (.done.final.remote.codecs | map(startswith("opus/")) | any)' "$work/a.json" >/dev/null ||
+  and (.done.final.remote.codecs | map(ascii_downcase | startswith("opus/")) | any)' "$work/a.json" >/dev/null ||
   fail "the engine's answer to the browser was not ICE-lite DTLS-SRTP with Opus: $(jq -c '.done.final.remote' "$work/a.json")"
 # The browser's own view of the media: DTLS up, a pair nominated, audio both ways in Opus, and sound in it.
 jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
@@ -376,9 +389,20 @@ api_call GET /extensions/registrations |
   jq -e '[.[] | select(.number == "203") | .contacts[].source // ""] | any(test("transport=wss?"))' >/dev/null ||
   fail "extension 203 is not registered over WebSocket: $(api_call GET /extensions/registrations)"
 
+# SIPp stands in for the organisation's carrier delivering the call, so the carrier is configured: an extension is
+# rung directly only by its organisation's own phones and trunks, and a source nobody configured is a stranger
+# (see direct_dial_carrier in telephony.sh).
+direct_trunk="$(api_call POST /trunks '{"name": "Direct-dial carrier", "direction": "inbound", "host": "127.0.0.1",
+  "port": 5090, "transport": "udp", "authentication": "ip", "source_networks": ["127.0.0.1"]}' | jq -r .id)"
+[ -n "$direct_trunk" ] && [ "$direct_trunk" != null ] || fail "the direct-dial carrier trunk was not created"
+# The carrier addresses the extension at the organisation's SIP domain, which is how a call is told to be for it.
+sed -e 's/@\[remote_ip\]:\[remote_port\]/@sip.office.test/' -e 's/@\[remote_ip\]/@sip.office.test/' \
+  "$here/invite_answered_media_uac.xml" >"$work/scenarios/invite_answered_media_domain_uac.xml"
+grep -q 'sip:\[service\]@sip.office.test SIP/2.0' "$work/scenarios/invite_answered_media_domain_uac.xml" ||
+  fail "the caller's scenario was not addressed to the organisation's SIP domain"
 b_call_id="e2e-browser-callee-$run@example.invalid"
 docker run --rm --network "container:$netns" --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
-  -sf /scenarios/invite_answered_media_uac.xml -i 127.0.0.1 -p 5091 -mi 127.0.0.1 -mp 6091 -s 203 \
+  -sf /scenarios/invite_answered_media_domain_uac.xml -i 127.0.0.1 -p 5091 -mi 127.0.0.1 -mp 6091 -s 203 \
   -cid_str "$b_call_id" -m 1 -timeout 60s -timeout_error 127.0.0.1:5060 >"$work/b-sipp.log" 2>&1 ||
   fail "the SIP caller's call to the browser did not complete"
 for _ in $(seq 60); do
@@ -398,7 +422,7 @@ jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/b.json" >
 jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remote.iceLite
   and .done.final.remote.fingerprint and .done.final.remote.rtcpMux' "$work/b.json" >/dev/null ||
   fail "the browser was not offered an ICE-lite DTLS-SRTP leg: $(jq -c '.done.final.remote' "$work/b.json")"
-jq -e '.done.final.remote.codecs[0] | startswith("opus/")' "$work/b.json" >/dev/null ||
+jq -e '.done.final.remote.codecs[0] | ascii_downcase | startswith("opus/")' "$work/b.json" >/dev/null ||
   fail "the browser was not offered Opus first: $(jq -c '.done.final.remote.codecs' "$work/b.json")"
 jq -e '.done.final.stats.dtlsState == "connected" and .done.final.stats.pairSucceeded
   and .done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
@@ -419,6 +443,7 @@ record="$(call_record "$b_call_id")"
 jq -e '.direction == "inbound" and .final_code == 200' <<<"$record" >/dev/null ||
   fail "the call to the browser was kept as $record"
 docker rm --force "$browser_b" >/dev/null 2>&1 || true
+api_call DELETE "/trunks/$direct_trunk" >/dev/null
 printf 'b: the SIP caller rang the browser, which answered over WebRTC while the caller stayed on plain RTP\n'
 
 # ── c: a browser calls a voice bot ──────────────────────────────────────────────────────────────────────────
@@ -476,7 +501,7 @@ jq -e '.audio_frames_in > 25 and .audio_frames_out > 25 and .start.media.sampleR
   and .report_status == 204' "$work/c-bot.json" >/dev/null ||
   fail "the bot's socket did not carry the browser's audio both ways: $(cat "$work/c-bot.json")"
 jq -e '.done.final.remote.transport == "UDP/TLS/RTP/SAVPF" and .done.final.remote.iceLite
-  and (.done.final.remote.codecs | map(startswith("opus/")) | any)
+  and (.done.final.remote.codecs | map(ascii_downcase | startswith("opus/")) | any)
   and .done.final.stats.dtlsState == "connected" and .done.final.stats.inbound.packets > 25
   and .done.final.stats.inbound.energy > 0' "$work/c.json" >/dev/null ||
   fail "the browser did not hear the bot over a WebRTC leg: $(jq -c '.done.final' "$work/c.json")"

@@ -177,6 +177,13 @@ fail() {
 finish() {
   local status=$?
   if [ -n "${scscf_container:-}" ]; then
+    # A leg that failed the S-CSCF stand-in's checks leaves the call unanswered, so the stand-in's own account of
+    # what it received is the only place the mismatch is written down.
+    if [ "$status" -ne 0 ]; then
+      docker logs "$scscf_container" >"$work/scscf-unfinished.log" 2>&1 || true
+      printf '\n===== the S-CSCF stand-in that never finished (last 60 lines)\n' >&2
+      tail -n 60 "$work/scscf-unfinished.log" >&2 || true
+    fi
     docker rm --force "$scscf_container" >/dev/null 2>&1 || true
   fi
   if [ -n "${brief_bot_container:-}" ]; then
@@ -230,12 +237,26 @@ request() {
 api_call() { request office.test "$office_cookies" "$@"; }
 operator_call() { request pbx.test "$operator_cookies" "$@"; }
 
+# own_flow_numbers <flow document>: adds the numbers the flow's inbound blocks claim to the organisation's own,
+# which a flow may claim only from (the validator says number_not_owned otherwise). One already held is left as it is.
+own_flow_numbers() {
+  local claim
+  while IFS= read -r claim; do
+    api_call POST /trunks/numbers "$claim" >/dev/null 2>&1 || true
+  done < <(jq -c '.nodes[].block | select(.type == "inbound") |
+    ((.numbers // [])[] | select(test("^\\+?[1-9][0-9]{6,14}$")) | {from: .}),
+    ((.ranges // [])[] | {from: .from, to: .to})' <<<"$1")
+}
+
 publish_flow() {
   local document="$1" name id
   name="$(jq -r .name <<<"$document")"
+  own_flow_numbers "$document"
   id="$(api_call POST /flows "$(jq -cn --arg name "$name" '{name: $name}')" | jq -r .id)"
-  api_call PUT "/flows/$id/draft" "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')" |
-    jq -e '.validation.issues == []' >/dev/null || fail "the flow \"$name\" does not validate"
+  local saved
+  saved="$(api_call PUT "/flows/$id/draft" "$(jq -cn --argjson flow "$document" '{revision: 1, flow: $flow}')")"
+  jq -e '.validation.issues == []' <<<"$saved" >/dev/null ||
+    fail "the flow \"$name\" does not validate: $(jq -c '.validation.issues' <<<"$saved")"
   api_call POST "/flows/$id/publish" '{"revision": 2}' |
     jq -e '.result == "published"' >/dev/null || fail "the flow \"$name\" was not published"
   printf '%s' "$id"
@@ -254,8 +275,8 @@ wait_until_connected() {
 # The S-CSCF's receiving side, detached and listening on 5096 before the call that reaches it is placed.
 # expect_leg <request line> <odi> <asserted> <icid> [from] [scenario]: each a regular expression; the From
 # is the asserted identity unless named, and the scenario isc_scscf_uas.xml unless named. A seventh argument
-# says what the leg must carry for Privacy: `asked` (Privacy: id arrived) or `absent` (no Privacy header
-# did); left out, it is not looked at.
+# says what the leg must carry for Privacy: `asked` (Privacy: id arrived) or `absent` (no Privacy: id did; the
+# caller's own `Privacy: none` is relayed to the leg and is not a request to withhold); left out, it is not looked at.
 expect_leg() {
   local template="${6:-isc_scscf_uas.xml}" scenario="$work/scenarios/isc_scscf_uas-$2.xml" from="${5:-$3}"
   local privacy_check=""
@@ -264,16 +285,16 @@ expect_leg() {
   # diverting party being the served user in the IMS domain.
   local diversion_check=""
   case "${8:-}" in
-    none) diversion_check='<ereg regexp="." search_in="hdr" header="Diversion:" check_it_inverse="true" assign_to="diversion" /> <ereg regexp="." search_in="hdr" header="History-Info:" check_it_inverse="true" assign_to="history" />' ;;
+    none) diversion_check='<ereg regexp="." search_in="hdr" header="Diversion:" check_it_inverse="true" assign_to="diversion" /> <ereg regexp="." search_in="hdr" header="History-Info:" check_it_inverse="true" assign_to="history" /> <log message="no diversion [$diversion] [$history]" />' ;;
     ?*:?*:?*)
       local reason cause diverting
       IFS=: read -r reason cause diverting <<<"$8"
-      diversion_check="<ereg regexp=\"sip:$diverting@ims\\.example\\.test>;reason=$reason\" search_in=\"hdr\" header=\"Diversion:\" check_it=\"true\" assign_to=\"diversion\" /> <ereg regexp=\"sip:$diverting@ims\\.example\\.test[^>]*cause%3D$cause\" search_in=\"hdr\" header=\"History-Info:\" check_it=\"true\" assign_to=\"history\" />"
+      diversion_check="<ereg regexp=\"sip:$diverting@ims\\.example\\.test>;reason=$reason\" search_in=\"hdr\" header=\"Diversion:\" check_it=\"true\" assign_to=\"diversion\" /> <ereg regexp=\"sip:$diverting@ims\\.example\\.test[^>]*cause%3D$cause\" search_in=\"hdr\" header=\"History-Info:\" check_it=\"true\" assign_to=\"history\" /> <log message=\"diversion [\$diversion] [\$history]\" />"
       ;;
   esac
   case "${7:-}" in
-    asked) privacy_check='<ereg regexp="^id" search_in="hdr" header="Privacy:" check_it="true" assign_to="privacy" />' ;;
-    absent) privacy_check='<ereg regexp="." search_in="hdr" header="Privacy:" check_it_inverse="true" assign_to="privacy" />' ;;
+    asked) privacy_check='<ereg regexp="id" search_in="hdr" header="Privacy:" check_it="true" assign_to="privacy" /> <log message="Privacy [$privacy]" />' ;;
+    absent) privacy_check='<ereg regexp="id" search_in="hdr" header="Privacy:" check_it_inverse="true" assign_to="privacy" /> <log message="no Privacy [$privacy]" />' ;;
   esac
   # sed reads a backslash in its replacement as an escape, so each is doubled to reach the scenario as
   # written: without it `\+` arrived as `+` and the request-line check matched nothing.
@@ -964,8 +985,7 @@ api_call GET /extensions | jq -e '.[] | select(.number == "209") | .withhold_cal
   fail "a line nobody restricted withholds its caller ID"
 xcap_expect 200 "the default behaviour written as restricted" "${front_end[@]}" --content-type "$simservs_type" \
   --body-file /scenarios/xcap-oir-restricted.xml PUT "$(xcap_uri "$xui_209")"
-jq -e '.body | contains("<default-behaviour>presentation-restricted</default-behaviour>")' <<<"$xcap_result" >/dev/null ||
-  fail "the answer to the write does not show the default it stored: $(jq -r .body <<<"$xcap_result")"
+# A PUT is answered 200 or 201 with no body (RFC 4825 section 7.8), so what it stored is read back below.
 api_call GET /extensions | jq -e '.[] | select(.number == "209") | .withhold_caller_id == true' >/dev/null ||
   fail "the organisation's API does not show the default the front-end wrote"
 api_call GET /extensions | jq -e '.[] | select(.number == "210") | .withhold_caller_id == false' >/dev/null ||
