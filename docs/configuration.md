@@ -472,11 +472,25 @@ and the only thing it exempts from its rate limit, scanner block and auto-ban on
 bridge's subnet, which contains the gateway (every docker-proxy relayed connection and every host-local one
 arrives from it) and every other container. A name that does not resolve within two minutes, or that resolves to
 the gateway, stops init-telephony with the reason and leaves siphon-sip's file as it was. Recreating the proxy
-through `compose up` re-resolves it; a host restart that hands the proxy another address is refused by siphon-sip
-until the next `compose up`.
-- Default: unset (the proxy is `caddy` with the TLS layer, and there is none without it, so nothing is waited
-  for and only the stack's own loopback may speak PROXY). Layers: telephony. Read by: init-telephony. On
-  change: siphon-sip re-render (a restart).
+through `compose up` re-resolves it. The TLS layer gives the proxy a fixed address (`SIPHON_PBX_TLS_PROXY_ADDRESS`)
+so a restart or a reboot cannot move it; one an operator moved anyway is refused by siphon-sip until the next
+`compose up`.
+
+### `SIPHON_PBX_NETWORK_SUBNET`
+The stack's bridge network under the TLS layer: its subnet. Move it, with the two below, only when the default
+overlaps a network this machine already uses.
+- Default: `172.29.250.0/24`. Layers: tls (not in `host`, where the proxy is on the machine's own namespace).
+  Read by: compose. On change: `compose up` recreates the network and the services on it.
+
+### `SIPHON_PBX_NETWORK_IP_RANGE`
+The part of `SIPHON_PBX_NETWORK_SUBNET` Docker hands other containers addresses from, which excludes the proxy's
+fixed address so nothing can take it first. The network's gateway is this range's first address.
+- Default: `172.29.250.128/25`. Layers: tls. Read by: compose. On change: as `SIPHON_PBX_NETWORK_SUBNET`.
+
+### `SIPHON_PBX_TLS_PROXY_ADDRESS`
+The TLS proxy's fixed address: inside the subnet, outside the range, never the gateway. It is what siphon-sip
+trusts, so a restart or a reboot cannot move it.
+- Default: `172.29.250.10`. Layers: tls. Read by: compose. On change: as `SIPHON_PBX_NETWORK_SUBNET`.
 
 ### `SIPHON_PBX_TLS_PROXY_LAYER`
 Not for operators: `docker-compose.tls.yml` sets it to `1` on the `init` one-shot, which keeps the marker file
