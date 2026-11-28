@@ -6651,3 +6651,455 @@ async fn a_hand_over_finds_the_live_version_of_the_calls_own_organisations_flow_
     );
     test.finish().await.expect("cleanup");
 }
+
+// ── a browser calling in on a web-call token ─────────────────────────────────────────────────────────────
+
+mod web_call_tokens {
+    use super::*;
+    use siphon_pbx_control::resolve::WebCallVerdict;
+    use siphon_pbx_core::access_rules::{self, AccessRules, NewAccessRule, RuleAction};
+    use siphon_pbx_core::live_calls::WebCallRefusal;
+    use siphon_pbx_core::web_calls::{self, Issuance, NewWebCall, Target};
+
+    const BROWSER: &str = "sip:192.0.2.50:41234;transport=wss";
+
+    fn a_resolver(database: &Database) -> DatabaseResolver {
+        resolver_for(database).with_access_rules(Arc::new(AccessRules::with_lifetime(
+            std::time::Duration::ZERO,
+        )))
+    }
+
+    async fn a_token(
+        database: &Database,
+        tenant: &TenantId,
+        flow: &siphon_pbx_core::FlowId,
+    ) -> String {
+        let new = NewWebCall {
+            target: Target::Flow(flow.clone()),
+            marker: Some("order-77".to_owned()),
+            caller_name: None,
+            ttl_secs: Some(120),
+        };
+        match web_calls::issue(database, tenant, &new, now())
+            .await
+            .expect("issue")
+        {
+            Issuance::Issued(issued) => issued.token,
+            other => panic!("expected a token, got {other:?}"),
+        }
+    }
+
+    async fn present(
+        resolver: &DatabaseResolver,
+        token: &str,
+        domain: Option<&str>,
+        source: &str,
+    ) -> WebCallVerdict {
+        let node = instances::NodeId::default();
+        resolver
+            .web_call(
+                token,
+                domain,
+                "web-call",
+                arriving_from(source),
+                &node,
+                "browser-call-id",
+                now(),
+            )
+            .await
+            .expect("a verdict")
+    }
+
+    fn admitted(verdict: &WebCallVerdict, tenant: &TenantId) -> String {
+        match verdict {
+            WebCallVerdict::Admitted(call) if &call.tenant == tenant => call.id.clone(),
+            other => panic!("expected the call to be admitted for the organisation, got {other:?}"),
+        }
+    }
+
+    async fn unspent(database: &Database, tenant: &TenantId, token: &str) -> bool {
+        let connection = database.get().await.expect("connection");
+        let state: String = connection
+            .query_one(
+                "SELECT state FROM web_call_tokens WHERE token_hash = $1 AND tenant_id = $2::text::uuid",
+                &[&siphon_pbx_core::password::token_hash(token), &tenant.as_str()],
+            )
+            .await
+            .expect("the token's row")
+            .get(0);
+        state == "issued"
+    }
+
+    /// **A token is spent into its flow for its own organisation's domain, and into nothing for any other.**
+    /// The other organisation's domain refuses it and leaves it unspent; the right domain then admits it, and a
+    /// second presentation is refused as used.
+    #[tokio::test]
+    async fn a_token_is_admitted_for_its_own_organisations_domain_and_refused_unspent_for_another()
+    {
+        let (test, tenant, operator) = set_up().await;
+        let database = &test.database;
+        let resolver = a_resolver(database);
+        let flow =
+            publish_claiming(database, &operator, &tenant, "Web line", Inbound::default()).await;
+        let other = tenants::create(
+            database,
+            &operator,
+            &Organisation {
+                name: "Other Office".to_owned(),
+                time_zone: ZoneName::new("Europe/Amsterdam").expect("zone"),
+            },
+            &a_plan(),
+        )
+        .await
+        .expect("organisation");
+        tenants::set_sip_domain(
+            database,
+            &operator,
+            &other,
+            Some(&Hostname::parse("other.test").unwrap()),
+        )
+        .await
+        .expect("SIP domain");
+        let token = a_token(database, &tenant, &flow).await;
+
+        let wrong = present(&resolver, &token, Some("other.test"), BROWSER).await;
+        assert!(
+            matches!(
+                wrong,
+                WebCallVerdict::Refused(WebCallRefusal::WrongOrganisation)
+            ),
+            "{wrong:?}"
+        );
+        let nowhere = present(&resolver, &token, Some("nobody.test"), BROWSER).await;
+        assert!(
+            matches!(
+                nowhere,
+                WebCallVerdict::Refused(WebCallRefusal::WrongOrganisation)
+            ),
+            "{nowhere:?}"
+        );
+        let host_less = present(&resolver, &token, None, BROWSER).await;
+        assert!(
+            matches!(
+                host_less,
+                WebCallVerdict::Refused(WebCallRefusal::WrongOrganisation)
+            ),
+            "{host_less:?}"
+        );
+        assert!(
+            unspent(database, &tenant, &token).await,
+            "a refusal spent the token"
+        );
+
+        let right = present(&resolver, &token, Some("office.test"), BROWSER).await;
+        admitted(&right, &tenant);
+        let WebCallVerdict::Admitted(call) = &right else {
+            unreachable!()
+        };
+        assert_eq!(
+            (
+                call.flow_id.clone(),
+                call.marker.as_deref(),
+                call.number.as_str()
+            ),
+            (flow, Some("order-77"), "web-call")
+        );
+        let again = present(&resolver, &token, Some("office.test"), BROWSER).await;
+        assert!(
+            matches!(again, WebCallVerdict::Refused(WebCallRefusal::Used)),
+            "{again:?}"
+        );
+        let unknown = present(&resolver, "swc_nothing", Some("office.test"), BROWSER).await;
+        assert!(
+            matches!(unknown, WebCallVerdict::Refused(WebCallRefusal::Unknown)),
+            "{unknown:?}"
+        );
+        test.finish().await.expect("cleanup");
+    }
+
+    /// **The organisation's gates apply to a web call before its token is spent**: a disabled organisation and
+    /// an address its own rules deny are refused with the token left alone, and the same token is admitted once
+    /// the organisation is enabled, and from an address the rule does not name.
+    #[tokio::test]
+    async fn a_disabled_organisation_or_a_denied_address_refuses_a_web_call_without_spending_its_token()
+     {
+        let (test, tenant, operator) = set_up().await;
+        let database = &test.database;
+        let resolver = a_resolver(database);
+        let flow =
+            publish_claiming(database, &operator, &tenant, "Web line", Inbound::default()).await;
+        let token = a_token(database, &tenant, &flow).await;
+
+        tenants::disable(database, &operator, &tenant)
+            .await
+            .expect("disable");
+        let disabled = present(&resolver, &token, Some("office.test"), BROWSER).await;
+        assert!(
+            matches!(&disabled, WebCallVerdict::Gated(gate) if matches!(gate.as_ref(), Resolution::OrganisationDisabled { tenant: refused } if refused == &tenant)),
+            "{disabled:?}"
+        );
+        assert!(unspent(database, &tenant, &token).await);
+        tenants::enable(database, &operator, &tenant)
+            .await
+            .expect("enable");
+
+        access_rules::add(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            &NewAccessRule {
+                action: RuleAction::Deny,
+                network: "192.0.2.0/24".to_owned(),
+                note: "a test".to_owned(),
+            },
+            "203.0.113.9".parse().expect("address"),
+        )
+        .await
+        .expect("rule");
+        let denied = present(&resolver, &token, Some("office.test"), BROWSER).await;
+        assert!(
+            matches!(&denied, WebCallVerdict::Gated(gate) if matches!(gate.as_ref(), Resolution::AccessRefused { tenant: refused, .. } if refused == &tenant)),
+            "{denied:?}"
+        );
+        assert!(unspent(database, &tenant, &token).await);
+        // The positive control: the same token from an address the rule does not name.
+        let allowed = present(
+            &resolver,
+            &token,
+            Some("office.test"),
+            "sip:198.51.100.7:41234;transport=wss",
+        )
+        .await;
+        admitted(&allowed, &tenant);
+        test.finish().await.expect("cleanup");
+    }
+
+    /// The organisation's concurrency limit counts a web call from its admission to its release: the second
+    /// call over the limit is refused unspent, and is admitted once the first is released.
+    #[tokio::test]
+    async fn releasing_a_web_call_frees_its_slot_under_the_organisations_limit() {
+        let (test, tenant, operator) = set_up().await;
+        let database = &test.database;
+        let resolver = a_resolver(database);
+        let flow =
+            publish_claiming(database, &operator, &tenant, "Web line", Inbound::default()).await;
+        web_calls::set_limits(
+            database,
+            &tenant,
+            web_calls::Limits {
+                concurrent: 1,
+                per_minute: 20,
+            },
+        )
+        .await
+        .expect("limits");
+        let (first, second) = (
+            a_token(database, &tenant, &flow).await,
+            a_token(database, &tenant, &flow).await,
+        );
+        let up = admitted(
+            &present(&resolver, &first, Some("office.test"), BROWSER).await,
+            &tenant,
+        );
+        let over = present(&resolver, &second, Some("office.test"), BROWSER).await;
+        assert!(
+            matches!(over, WebCallVerdict::Refused(WebCallRefusal::OverLimit)),
+            "{over:?}"
+        );
+        assert!(unspent(database, &tenant, &second).await);
+        resolver
+            .release_web_call(&up, now())
+            .await
+            .expect("release");
+        admitted(
+            &present(&resolver, &second, Some("office.test"), BROWSER).await,
+            &tenant,
+        );
+        assert_eq!(
+            web_calls::live_count(database, &tenant)
+                .await
+                .expect("count"),
+            1
+        );
+        test.finish().await.expect("cleanup");
+    }
+}
+
+// ── a WebSocket stranger reaches no flow ───────────────────────────────────────────────────────────────────
+
+mod websocket_strangers {
+    use super::*;
+    use siphon_pbx_core::web_calls::{self, Issuance, NewWebCall, Target};
+
+    const DID: &str = "+15550100";
+
+    /// A published flow that claims [`DID`], and an extension 203 whose browser is registered over `ws`.
+    async fn an_office_with_a_line_and_a_registered_browser()
+    -> (TestDatabase, TenantId, siphon_pbx_core::FlowId) {
+        let (test, tenant, operator) = set_up().await;
+        let database = &test.database;
+        let flow = publish_claiming(
+            database,
+            &operator,
+            &tenant,
+            "Main line",
+            Inbound {
+                numbers: vec![DID.to_owned()],
+                ..Inbound::default()
+            },
+        )
+        .await;
+        extensions::create(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            &NewExtension {
+                number: ExtensionId::from("203"),
+                name: "Alex Morgan".to_owned(),
+                voicemail: true,
+            },
+        )
+        .await
+        .expect("extension");
+        registrations::record_extension(
+            database,
+            &instances::NodeId::default(),
+            &AorBindings {
+                aor: "sip:203@office.test".to_owned(),
+                bindings: vec![Binding {
+                    contact: "sip:k3j2h1g0@z9y8x7.invalid;transport=ws".to_owned(),
+                    source: Some("sip:198.51.100.7:47811;transport=ws".to_owned()),
+                    expires_secs: 120,
+                }],
+            },
+        )
+        .await
+        .expect("record");
+        (test, tenant, flow)
+    }
+
+    async fn dial(resolver: &DatabaseResolver, source: &str) -> Resolution {
+        resolver
+            .resolve(
+                DID,
+                Some("office.test"),
+                arriving_from(source),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve")
+    }
+
+    /// **A WebSocket source that has not registered is dropped at a number a flow claims; every other
+    /// way to that number still works.** The refusal is paired with each control: a carrier over UDP, TCP
+    /// and TLS reaches the DID exactly as it did, and so does the browser that registered, from the same
+    /// address family and port range as the stranger.
+    #[tokio::test]
+    async fn a_bare_websocket_stranger_is_dropped_at_a_claimed_number_and_every_other_way_in_still_reaches_it()
+     {
+        let (test, tenant, _flow) = an_office_with_a_line_and_a_registered_browser().await;
+        let resolver = resolver_for(&test.database);
+
+        // Positive controls first: a carrier over each of UDP, TCP and TLS reaches the DID.
+        for transport in ["udp", "tcp", "tls"] {
+            reaches(
+                &dial(
+                    &resolver,
+                    &format!("sip:203.0.113.9:5060;transport={transport}"),
+                )
+                .await,
+                &tenant,
+                &format!("a carrier over {transport}"),
+            );
+        }
+        // The browser that registered reaches it too, as a registered browser.
+        let registered = dial(&resolver, "sip:198.51.100.7:47811;transport=ws").await;
+        reaches(&registered, &tenant, "a registered browser");
+        assert!(
+            matches!(
+                registered,
+                Resolution::Live {
+                    caller: CallerOrigin::RegisteredBrowser,
+                    ..
+                }
+            ),
+            "{registered:?}"
+        );
+
+        // And the stranger, over both WebSocket spellings, from an address nobody registered: dropped.
+        for transport in ["ws", "wss", "WSS"] {
+            let stranger = dial(
+                &resolver,
+                &format!("sip:203.0.113.9:44123;transport={transport}"),
+            )
+            .await;
+            unknown_to_a_stranger(&stranger);
+        }
+        // The same stranger at a number nothing claims is dropped too, not told 404: it learns nothing about
+        // which numbers exist.
+        let unclaimed = resolver
+            .resolve(
+                "+15559999",
+                Some("office.test"),
+                arriving_from("sip:203.0.113.9:44123;transport=wss"),
+                None,
+                None,
+                now(),
+            )
+            .await
+            .expect("resolve");
+        unknown_to_a_stranger(&unclaimed);
+        test.finish().await.expect("cleanup");
+    }
+
+    /// A browser with a valid token reaches the flow it names from the same unregistered WebSocket address a
+    /// stranger is dropped from, and the token is the only difference.
+    #[tokio::test]
+    async fn a_websocket_browser_with_a_token_reaches_its_flow_where_one_without_is_dropped() {
+        let (test, tenant, flow) = an_office_with_a_line_and_a_registered_browser().await;
+        let database = &test.database;
+        let resolver = resolver_for(database);
+        let source = "sip:203.0.113.9:44123;transport=wss";
+        // Without a token: dropped.
+        unknown_to_a_stranger(&dial(&resolver, source).await);
+        // With one: the flow, for the organisation, from that very source.
+        let issued = match web_calls::issue(
+            database,
+            &tenant,
+            &NewWebCall {
+                target: Target::Flow(flow.clone()),
+                marker: None,
+                caller_name: None,
+                ttl_secs: Some(60),
+            },
+            now(),
+        )
+        .await
+        .expect("issue")
+        {
+            Issuance::Issued(issued) => issued,
+            other => panic!("expected a token, got {other:?}"),
+        };
+        let verdict = resolver
+            .web_call(
+                &issued.token,
+                Some("office.test"),
+                "web-call",
+                arriving_from(source),
+                &instances::NodeId::default(),
+                "browser-call-id",
+                now(),
+            )
+            .await
+            .expect("verdict");
+        assert!(
+            matches!(&verdict, siphon_pbx_control::resolve::WebCallVerdict::Admitted(call) if call.tenant == tenant && call.flow_id == flow),
+            "{verdict:?}"
+        );
+        // The token did not make the address a registered one: the number's call from it is still dropped.
+        unknown_to_a_stranger(&dial(&resolver, source).await);
+        test.finish().await.expect("cleanup");
+    }
+}
