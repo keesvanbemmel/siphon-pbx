@@ -326,6 +326,9 @@ mod tests {
             ("PUT", "/operator/organisations/{id}/trunks/by-name/{name}") => {
                 reads_as::<TrunkSettings>
             }
+            ("PUT", "/operator/organisations/{id}/voice-bots/by-name/{name}") => {
+                reads_as::<crate::routes::voice::OperatorVoiceBotSettings>
+            }
             ("PUT", "/operator/organisations/{id}/extensions/{number}") => {
                 reads_as::<extensions::PutBody>
             }

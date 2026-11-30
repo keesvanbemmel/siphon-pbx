@@ -589,6 +589,20 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/trunks/{trunk_id}",
             get(routes::trunks::operator_get).delete(routes::trunks::operator_delete),
         )
+        // An organisation's own voice bots, set by name from a provisioning system. The settings, the secret
+        // sealing and the audit entry are the organisation route's own, as the operator.
+        .route(
+            "/operator/organisations/{id}/voice-bots",
+            get(routes::voice::operator_list_bots),
+        )
+        .route(
+            "/operator/organisations/{id}/voice-bots/by-name/{name}",
+            put(routes::voice::operator_put_bot),
+        )
+        .route(
+            "/operator/organisations/{id}/voice-bots/{bot_id}",
+            delete(routes::voice::operator_delete_bot),
+        )
         // An organisation's extensions, which a provisioning system sets from its own records, by number, and the
         // SIP credential each phone registers with. Written into the organisation's own audit log as the operator.
         .route(

@@ -46,7 +46,7 @@ use tokio_postgres::{GenericClient, Row};
 use siphon_pbx_flow::model::Reference;
 
 use crate::ai::providers::{BaseUrl, ProviderKind, opened_api_key};
-use crate::audit::{self, Actor};
+use crate::audit::{self, Actor, SecretAuthority};
 use crate::call_context::BotContext;
 use crate::config::environment;
 use crate::db::Database;
@@ -1634,7 +1634,60 @@ pub async fn create(
     private_networks: &PrivateNetworks,
     settings: &VoiceBotSettings,
 ) -> Result<VoiceBot> {
+    create_with(
+        database,
+        by,
+        authority_of(by),
+        Only::NotRequired,
+        tenant,
+        key,
+        runs_bots,
+        private_networks,
+        settings,
+    )
+    .await
+}
+
+/// What an actor may do about a secret and a disclosure when nothing says otherwise: an organisation's own
+/// user may do both, an operator acting as the organisation in a console view neither.
+fn authority_of(by: Actor<'_>) -> SecretAuthority {
+    match by {
+        Actor::User(_) => SecretAuthority::Granted,
+        Actor::Operator(_) => SecretAuthority::ClosedInAView,
+    }
+}
+
+/// Whether a bot being added has to be the organisation's only one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Only {
+    /// An administrator adds a bot as the guard on live flows allows.
+    NotRequired,
+    /// A provisioning system adds the organisation's one bot, which is what keeps an unnamed voice block
+    /// meaning something: another bot already there is a conflict.
+    Required,
+}
+
+/// [`create`] with the authority over secrets and disclosures stated, for a caller that is neither the
+/// organisation's own user nor a console view: an operator token holding the scope for an organisation's bots.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_with(
+    database: &Database,
+    by: Actor<'_>,
+    authority: SecretAuthority,
+    only: Only,
+    tenant: &TenantId,
+    key: Option<&MasterKey>,
+    runs_bots: bool,
+    private_networks: &PrivateNetworks,
+    settings: &VoiceBotSettings,
+) -> Result<VoiceBot> {
     let checked = checked(settings, runs_bots, private_networks)?;
+    if only == Only::Required && matches!(&checked, Checked::Endpoint { secret: None, .. }) {
+        return Err(Error::Invalid(
+            "a voice bot set by name needs its secret the first time: it is what tells this bot's reports from a stranger's"
+                .to_owned(),
+        ));
+    }
     let context = settings.context.unwrap_or_default();
     let media = settings.media.unwrap_or_default();
     let audio = voice_bot_audio::requested(settings.audio.as_ref())?.unwrap_or_default();
@@ -1654,7 +1707,10 @@ pub async fn create(
         private_networks,
     )?;
     // The brief leaves the machine before the call is answered, which is a disclosure like `context`.
-    by.may_change_a_disclosure(context != BotContext::None || prepare_url.is_some())?;
+    may_change_a_disclosure(
+        authority,
+        context != BotContext::None || prepare_url.is_some(),
+    )?;
     let sealing = match &checked {
         Checked::Endpoint {
             secret: Some(secret),
@@ -1685,6 +1741,12 @@ pub async fn create(
         )
         .await?
         .get(0);
+    if only == Only::Required && existing > 0 {
+        return Err(Error::Conflict(
+            "this organisation already has a voice bot of another name; a second one would make every voice block that names none ambiguous, so remove that one first or set it by its own name"
+                .to_owned(),
+        ));
+    }
     if existing == 1 {
         refuse_a_second_bot_while_a_live_flow_names_none(&transaction, tenant).await?;
     }
@@ -1817,6 +1879,33 @@ pub async fn update(
     id: &VoiceBotId,
     settings: &VoiceBotSettings,
 ) -> Result<VoiceBot> {
+    update_with(
+        database,
+        by,
+        authority_of(by),
+        tenant,
+        key,
+        runs_bots,
+        private_networks,
+        id,
+        settings,
+    )
+    .await
+}
+
+/// [`update`] with the authority stated: see [`create_with`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_with(
+    database: &Database,
+    by: Actor<'_>,
+    authority: SecretAuthority,
+    tenant: &TenantId,
+    key: Option<&MasterKey>,
+    runs_bots: bool,
+    private_networks: &PrivateNetworks,
+    id: &VoiceBotId,
+    settings: &VoiceBotSettings,
+) -> Result<VoiceBot> {
     check_id(id)?;
     let checked = checked(settings, runs_bots, private_networks)?;
     let requested_audio = voice_bot_audio::requested(settings.audio.as_ref())?;
@@ -1854,7 +1943,12 @@ pub async fn update(
     // But the endpoint is where the audio of every call the bot serves is streamed, and one rule for every
     // record holding a secret is one rule nobody has to reason about per record: a bot holding one is the
     // organisation's alone to change.
-    by.may_change_what_holds_a_secret("the voice bot", has_secret)?;
+    authority.may_write(
+        "the voice bot",
+        has_secret,
+        settings.secret.is_some(),
+        false,
+    )?;
     // A secret submitted with this write signs the post as much as one already stored does.
     let signed = has_secret
         || matches!(
@@ -1874,7 +1968,10 @@ pub async fn update(
         signed,
         private_networks,
     )?;
-    by.may_change_a_disclosure(context != stored_context || prepare_url != stored_prepare_url)?;
+    may_change_a_disclosure(
+        authority,
+        context != stored_context || prepare_url != stored_prepare_url,
+    )?;
     let (endpoint, roles) = match &checked {
         Checked::Endpoint { endpoint, .. } => (Some(endpoint.as_str()), None),
         Checked::Hosted { roles, .. } => (None, Some(roles)),
@@ -1949,6 +2046,115 @@ pub async fn update(
     .await?;
     transaction.commit().await?;
     Ok(bot)
+}
+
+/// Refuse a change to what a bot is told about its calls unless `authority` is the organisation's own, or a
+/// token that holds the scope for an organisation's bots. Same rule as [`Actor`]'s, with the authority stated.
+fn may_change_a_disclosure(authority: SecretAuthority, changes: bool) -> Result<()> {
+    match (authority, changes) {
+        (SecretAuthority::Granted, _) | (_, false) => Ok(()),
+        (SecretAuthority::ClosedInAView | SecretAuthority::WithoutTheScope(_), true) => {
+            Err(Error::DisclosureInAView)
+        }
+    }
+}
+
+pub use crate::trunks::Written;
+
+/// The id of the organisation's bot named `name`, if it has one.
+async fn id_by_name(
+    client: &impl GenericClient,
+    tenant: &TenantId,
+    name: &str,
+) -> Result<Option<VoiceBotId>> {
+    Ok(client
+        .query_opt(
+            "SELECT id::text FROM voice_bots WHERE tenant_id = $1::text::uuid AND name = $2",
+            &[&tenant.as_str(), &name],
+        )
+        .await?
+        .map(|row| VoiceBotId::new(row.get::<_, String>(0))))
+}
+
+/// Set the organisation's bot named `name` to exactly `settings`: create it when there is none, change it
+/// when there is. Idempotent by the name, which is unique per organisation. Never renames: `settings.name`
+/// has to be `name`, or the request is [`Error::Invalid`].
+///
+/// `create_with` and `update_with` composed, with their checks, sealing and audit entries, not a second
+/// write. **A bot of another name already there is a conflict** (the one-bot rule): one provisioned bot per
+/// organisation keeps a voice block that names none meaning that bot.
+#[allow(clippy::too_many_arguments)]
+pub async fn put_by_name(
+    database: &Database,
+    by: Actor<'_>,
+    authority: SecretAuthority,
+    tenant: &TenantId,
+    key: Option<&MasterKey>,
+    runs_bots: bool,
+    private_networks: &PrivateNetworks,
+    name: &str,
+    settings: &VoiceBotSettings,
+) -> Result<(VoiceBot, Written)> {
+    let name = clean_name("voice bot", name)?;
+    if clean_name("voice bot", &settings.name)? != name {
+        return Err(Error::Invalid(format!(
+            "the voice bot in the body is named {:?}, not {name:?} as the address says: this address sets the bot it names and never renames one",
+            settings.name.trim()
+        )));
+    }
+    for _ in 0..2 {
+        let existing = {
+            let connection = database.get().await?;
+            id_by_name(&*connection, tenant, &name).await?
+        };
+        if let Some(id) = existing {
+            match update_with(
+                database,
+                by,
+                authority,
+                tenant,
+                key,
+                runs_bots,
+                private_networks,
+                &id,
+                settings,
+            )
+            .await
+            {
+                Ok(bot) => return Ok((bot, Written::Updated)),
+                Err(Error::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        match create_with(
+            database,
+            by,
+            authority,
+            Only::Required,
+            tenant,
+            key,
+            runs_bots,
+            private_networks,
+            settings,
+        )
+        .await
+        {
+            Ok(bot) => return Ok((bot, Written::Created)),
+            Err(Error::Conflict(message)) => {
+                let taken = {
+                    let connection = database.get().await?;
+                    id_by_name(&*connection, tenant, &name).await?
+                };
+                if taken.is_none() {
+                    return Err(Error::Conflict(message));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::Conflict(format!(
+        "a voice bot named {name:?} was being created and deleted at the same time; send the request again"
+    )))
 }
 
 /// Remove a bot and its secret.

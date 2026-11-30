@@ -24205,10 +24205,11 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 13] = [
+const EVERY_OPERATOR_SCOPE: [&str; 14] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
+    "organisations:bots",
     "trunks:read",
     "trunks:write",
     "trunks:secrets",
@@ -24658,6 +24659,7 @@ async fn every_operator_route_answers_a_token_as_its_entry_in_the_table_says() {
             .replace("{external_ref}", "WALK-REF")
             .replace("{kind}", "logo")
             .replace("{trunk_id}", "00000000-0000-4000-8000-0000000000aa")
+            .replace("{bot_id}", "00000000-0000-4000-8000-0000000000cc")
             .replace("{call_id}", "00000000-0000-4000-8000-0000000000bb")
             .replace("{name}", "calls")
             .replace("{address}", "192.0.2.1")
@@ -33356,6 +33358,595 @@ async fn every_trunk_write_by_a_token_is_audited_with_the_token_and_so_is_a_refu
     test.finish().await.expect("cleanup");
 }
 
+// ---- An operator token provisions an organisation's own voice bots ----
+
+fn bots_path(organisation: &str) -> String {
+    format!("/api/v1/operator/organisations/{organisation}/voice-bots")
+}
+
+fn bot_by_name(organisation: &str, name: &str) -> String {
+    format!("{}/by-name/{name}", bots_path(organisation))
+}
+
+fn assistant(secret: Option<&str>) -> Value {
+    let mut body = json!({ "name": "Assistant", "endpoint": "wss://bot.example.com/stream" });
+    if let Some(secret) = secret {
+        body["secret"] = json!(secret);
+    }
+    body
+}
+
+#[tokio::test]
+async fn an_operator_token_sets_an_organisations_bot_by_name_twice_and_lists_and_deletes_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) =
+        operator_token(&mut operator, "Bot provisioning", &["organisations:bots"]).await;
+    let secret = "the-assistants-own-secret";
+    let by_name = bot_by_name(&id, "Assistant");
+
+    let none = operator
+        .as_a_program("GET", &bots_path(&id), &token, None)
+        .await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+    assert_eq!(none.body, json!([]));
+
+    let created = operator
+        .as_a_program("PUT", &by_name, &token, Some(assistant(Some(secret))))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(created.body["has_secret"], true);
+    assert_eq!(created.body["context"], "none");
+    assert_eq!(created.body["media"], "engine_turns");
+    assert!(!created.body.to_string().contains(secret));
+    let bot_id = created.body["id"].as_str().expect("id").to_owned();
+    // Exactly what the organisation's own route answers for the same bot.
+    assert_eq!(
+        office
+            .get(&format!("/api/v1/voice-bots/{bot_id}"))
+            .await
+            .body,
+        created.body
+    );
+
+    // The same body again, without the secret: one bot, the secret kept, the answer a plain 200.
+    let again = operator
+        .as_a_program("PUT", &by_name, &token, Some(assistant(None)))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["id"], created.body["id"]);
+    assert_eq!(again.body["has_secret"], true);
+    let empty_secret = operator
+        .as_a_program("PUT", &by_name, &token, Some(assistant(Some(""))))
+        .await;
+    assert_eq!(empty_secret.status, StatusCode::OK, "{}", empty_secret.body);
+    assert_eq!(empty_secret.body["has_secret"], true);
+
+    // A changed field updates it, in place.
+    let mut moved = assistant(None);
+    moved["endpoint"] = json!("wss://bot.example.com/other");
+    moved["context"] = json!("organisation");
+    moved["media"] = json!("bot_turns");
+    let changed = operator
+        .as_a_program("PUT", &by_name, &token, Some(moved))
+        .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.body);
+    assert_eq!(changed.body["id"], created.body["id"]);
+    assert_eq!(changed.body["endpoint"], "wss://bot.example.com/other");
+    assert_eq!(changed.body["context"], "organisation");
+    assert_eq!(changed.body["media"], "bot_turns");
+    assert_ne!(changed.body["updated_at"], json!(null));
+
+    // The list shows it, as the organisation's own list does, and never the secret.
+    let listed = operator
+        .as_a_program("GET", &bots_path(&id), &token, None)
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(listed.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(listed.body.as_array().expect("bots").len(), 1);
+    assert_eq!(listed.body, office.get("/api/v1/voice-bots").await.body);
+    assert!(!listed.body.to_string().contains(secret));
+
+    // Validation is the organisation route's: a name that differs, plain ws:// off the loopback, an unknown
+    // field and a hosted bot are each refused, and nothing is created or renamed.
+    let mut renamed = assistant(None);
+    renamed["name"] = json!("Another");
+    let mismatched = operator
+        .as_a_program("PUT", &by_name, &token, Some(renamed))
+        .await;
+    assert_eq!(
+        mismatched.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        mismatched.body
+    );
+    assert_eq!(error_code(&mismatched), "invalid");
+    let mut plain = assistant(None);
+    plain["endpoint"] = json!("ws://203.0.113.9/stream");
+    assert_eq!(
+        operator
+            .as_a_program("PUT", &by_name, &token, Some(plain))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut hosted = assistant(None);
+    hosted["kind"] = json!("hosted");
+    assert_eq!(
+        operator
+            .as_a_program("PUT", &by_name, &token, Some(hosted))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let mut too_short = assistant(Some("short"));
+    too_short["name"] = json!("Assistant");
+    assert_eq!(
+        operator
+            .as_a_program("PUT", &by_name, &token, Some(too_short))
+            .await
+            .status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        operator
+            .as_a_program("GET", &bots_path(&id), &token, None)
+            .await
+            .body
+            .as_array()
+            .expect("bots")
+            .len(),
+        1
+    );
+
+    // A bot of another name is a conflict, as a second one would make an unnamed voice block ambiguous.
+    let mut second = assistant(Some(secret));
+    second["name"] = json!("After hours");
+    let refused = operator
+        .as_a_program(
+            "PUT",
+            &bot_by_name(&id, "After%20hours"),
+            &token,
+            Some(second),
+        )
+        .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+
+    // An organisation that does not exist is a 404 on every route.
+    for organisation in ["00000000-0000-4000-8000-0000000000bb", "not-an-id"] {
+        for (method, path, body) in [
+            ("GET", bots_path(organisation), None),
+            (
+                "PUT",
+                bot_by_name(organisation, "Assistant"),
+                Some(assistant(Some(secret))),
+            ),
+            (
+                "DELETE",
+                format!("{}/{bot_id}", bots_path(organisation)),
+                None,
+            ),
+        ] {
+            let answer = operator.as_a_program(method, &path, &token, body).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::NOT_FOUND,
+                "{method} {path}: {}",
+                answer.body
+            );
+        }
+    }
+
+    // Delete: 204, gone from the organisation's own view, and a second delete is a 404.
+    let deleted = operator
+        .as_a_program(
+            "DELETE",
+            &format!("{}/{bot_id}", bots_path(&id)),
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(office.get("/api/v1/voice-bots").await.body, json!([]));
+    let twice = operator
+        .as_a_program(
+            "DELETE",
+            &format!("{}/{bot_id}", bots_path(&id)),
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(twice.status, StatusCode::NOT_FOUND, "{}", twice.body);
+    // The secret is required the first time.
+    let without = operator
+        .as_a_program("PUT", &by_name, &token, Some(assistant(None)))
+        .await;
+    assert_eq!(
+        without.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        without.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_bot_a_flow_names_is_not_deleted_and_the_refusal_has_a_control() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) =
+        operator_token(&mut operator, "Bot provisioning", &["organisations:bots"]).await;
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &bot_by_name(&id, "Assistant"),
+            &token,
+            Some(assistant(Some("the-assistants-own-secret"))),
+        )
+        .await;
+    let bot_id = created.body["id"].as_str().expect("id").to_owned();
+    let path = format!("{}/{bot_id}", bots_path(&id));
+
+    let flow = office
+        .json("POST", "/api/v1/flows", json!({ "name": "Assistant line" }))
+        .await;
+    let flow_id = flow.body["id"].as_str().expect("id").to_owned();
+    let draft = json!({
+        "name": "Assistant line",
+        "nodes": [
+            { "id": "inbound", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550109"] } },
+            { "id": "bot", "position": { "x": 200, "y": 0 }, "block": { "type": "voice_bot",
+                "bot": bot_id, "instructions": "Help the caller.", "max_secs": 300 } },
+            { "id": "bye", "position": { "x": 400, "y": 0 }, "block": { "type": "hang_up" } }
+        ],
+        "edges": [
+            { "from": "inbound", "port": "next", "to": "bot" },
+            { "from": "bot", "port": "completed", "to": "bye" },
+            { "from": "bot", "port": "unavailable", "to": "bye" }
+        ]
+    });
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow_id}/draft"),
+            json!({ "revision": 1, "flow": draft }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+
+    let refused = operator.as_a_program("DELETE", &path, &token, None).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert!(
+        refused.body.to_string().contains("Assistant line"),
+        "{}",
+        refused.body
+    );
+    // The organisation's own route refuses the same way, and the bot is still there.
+    assert_eq!(
+        office
+            .delete(&format!("/api/v1/voice-bots/{bot_id}"))
+            .await
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        office
+            .get("/api/v1/voice-bots")
+            .await
+            .body
+            .as_array()
+            .expect("bots")
+            .len(),
+        1
+    );
+
+    // The control: with the flow gone the same request deletes it.
+    let removed = office.delete(&format!("/api/v1/flows/{flow_id}")).await;
+    assert!(removed.status.is_success(), "{}", removed.body);
+    let deleted = operator.as_a_program("DELETE", &path, &token, None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_bots_scope_is_its_own_and_a_session_and_an_organisations_administrator_are_told_apart()
+{
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (bots, _) = operator_token(&mut operator, "Bots", &["organisations:bots"]).await;
+    let (others, _) = operator_token(
+        &mut operator,
+        "Everything but bots",
+        &[
+            "organisations:read",
+            "organisations:write",
+            "voice-bot:write",
+            "trunks:read",
+            "trunks:write",
+            "trunks:secrets",
+            "extensions:read",
+            "extensions:write",
+            "extensions:credentials",
+            "numbers:read",
+            "numbers:write",
+            "flows:write",
+            "calls:web",
+        ],
+    )
+    .await;
+    let by_name = bot_by_name(&id, "Assistant");
+    let body = assistant(Some("the-assistants-own-secret"));
+
+    // The same call, without the scope and with it. `voice-bot:write` is the deployment's own bot and does
+    // not stand in for it.
+    for (method, path, body) in [
+        ("GET", bots_path(&id), None),
+        ("PUT", by_name.clone(), Some(body.clone())),
+    ] {
+        let refused = operator
+            .as_a_program(method, &path, &others, body.clone())
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{method}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "missing_scope");
+        let allowed = operator.as_a_program(method, &path, &bots, body).await;
+        assert!(allowed.status.is_success(), "{method}: {}", allowed.body);
+    }
+    // Nothing was written by the refused ones: one bot, made by the call that held the scope.
+    assert_eq!(
+        office
+            .get("/api/v1/voice-bots")
+            .await
+            .body
+            .as_array()
+            .expect("bots")
+            .len(),
+        1
+    );
+
+    // An organisation's administrator is on the organisation's hostname and the route is not there; the
+    // operator's own list, in the console, is the control.
+    let route = bots_path(&id);
+    assert_eq!(office.get(&route).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        office.json("PUT", &by_name, body.clone()).await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(operator.get(&route).await.status, StatusCode::OK);
+
+    // A console session reaches the route too, but may not set a secret, like a trunk's.
+    let mut fresh = assistant(Some("the-assistants-own-secret"));
+    fresh["name"] = json!("Assistant");
+    let session = operator.json("PUT", &by_name, fresh).await;
+    assert_eq!(session.status, StatusCode::FORBIDDEN, "{}", session.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn one_organisations_bot_is_invisible_to_another_and_its_writes_are_audited_as_the_token() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, other_id) =
+        onboard_other(&mut operator, "other.test", "them@example.com").await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (token, _) =
+        operator_token(&mut operator, "Bot provisioning", &["organisations:bots"]).await;
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &bot_by_name(&id, "Assistant"),
+            &token,
+            Some(assistant(Some("the-assistants-own-secret"))),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let bot_id = created.body["id"].as_str().expect("id").to_owned();
+
+    // The other organisation lists none, cannot read it by id, and deleting it through the other's address
+    // finds nothing; the same list for the first organisation is the control.
+    assert_eq!(
+        operator
+            .as_a_program("GET", &bots_path(&other_id), &token, None)
+            .await
+            .body,
+        json!([])
+    );
+    assert_eq!(
+        operator
+            .as_a_program("GET", &bots_path(&id), &token, None)
+            .await
+            .body
+            .as_array()
+            .expect("bots")
+            .len(),
+        1
+    );
+    assert_eq!(other.get("/api/v1/voice-bots").await.body, json!([]));
+    let foreign = operator
+        .as_a_program(
+            "DELETE",
+            &format!("{}/{bot_id}", bots_path(&other_id)),
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+    // The same name in the other organisation is its own bot.
+    let theirs = operator
+        .as_a_program(
+            "PUT",
+            &bot_by_name(&other_id, "Assistant"),
+            &token,
+            Some(assistant(Some("the-others-own-secret"))),
+        )
+        .await;
+    assert_eq!(theirs.status, StatusCode::CREATED, "{}", theirs.body);
+    assert_ne!(theirs.body["id"], created.body["id"]);
+
+    // Every write is in the organisation's own log, as the operator, with the token's name.
+    let mut changed = assistant(None);
+    changed["context"] = json!("organisation");
+    assert_eq!(
+        operator
+            .as_a_program("PUT", &bot_by_name(&id, "Assistant"), &token, Some(changed))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        operator
+            .as_a_program(
+                "DELETE",
+                &format!("{}/{bot_id}", bots_path(&id)),
+                &token,
+                None
+            )
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let log = office.get("/api/v1/audit?limit=50").await;
+    let entries: Vec<(String, String, String)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| {
+            entry["action"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("voice_bot."))
+        })
+        .map(|entry| {
+            (
+                entry["action"].as_str().unwrap_or_default().to_owned(),
+                entry["actor_kind"].as_str().unwrap_or_default().to_owned(),
+                entry["token"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            (
+                "voice_bot.deleted".to_owned(),
+                "operator".to_owned(),
+                "Bot provisioning".to_owned()
+            ),
+            (
+                "voice_bot.updated".to_owned(),
+                "operator".to_owned(),
+                "Bot provisioning".to_owned()
+            ),
+            (
+                "voice_bot.created".to_owned(),
+                "operator".to_owned(),
+                "Bot provisioning".to_owned()
+            ),
+        ]
+    );
+    assert!(!log.body.to_string().contains("the-assistants-own-secret"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn setting_or_deleting_a_bot_changes_where_the_next_unnamed_voice_block_goes_with_no_restart()
+{
+    use siphon_pbx_flow::directory::{VoiceBotChoice, choose_voice_bot};
+    use siphon_pbx_flow::ids::VoiceBotId as FlowBotId;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, _office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let tenant = siphon_pbx_core::TenantId::new(id.clone());
+    let (token, _) =
+        operator_token(&mut operator, "Bot provisioning", &["organisations:bots"]).await;
+    let provided = operator
+        .json(
+            "PUT",
+            "/api/v1/operator/voice-bot",
+            json!({ "name": "Receptionist", "endpoint": "wss://bot.example.com/stream",
+                    "secret": "the-operators-own-secret", "organisations_may_add_bots": true }),
+        )
+        .await;
+    assert_eq!(provided.status, StatusCode::OK, "{}", provided.body);
+    let provided_id = FlowBotId::from(provided.body["id"].as_str().expect("id"));
+    // The resolver the executor calls for every call, over the directory it builds for every call: the
+    // resolver level, not a whole call.
+    let choose = || async {
+        let directory =
+            siphon_pbx_core::directory::load(&test.database, &tenant, jiff::Timestamp::now())
+                .await
+                .expect("directory");
+        choose_voice_bot(None, &directory)
+    };
+    // A call in progress holds the choice it made.
+    let in_progress = choose().await;
+    assert_eq!(
+        in_progress,
+        VoiceBotChoice::ProvidedByOperator(provided_id.clone())
+    );
+
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &bot_by_name(&id, "Assistant"),
+            &token,
+            Some(assistant(Some("the-assistants-own-secret"))),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let own = FlowBotId::from(created.body["id"].as_str().expect("id"));
+    assert_eq!(choose().await, VoiceBotChoice::This(own.clone()));
+    // The call that began before keeps the bot it was handed, and that bot still resolves.
+    assert_eq!(
+        in_progress,
+        VoiceBotChoice::ProvidedByOperator(provided_id.clone())
+    );
+    assert!(
+        siphon_pbx_core::voice_bots::reach(
+            &test.database,
+            &tenant,
+            &siphon_pbx_core::VoiceBotId::new(provided_id.to_string())
+        )
+        .await
+        .expect("reach")
+        .is_some()
+    );
+    // A change keeps the id, so a call holding it keeps its bot through the change.
+    let mut moved = assistant(None);
+    moved["endpoint"] = json!("wss://bot.example.com/other");
+    assert_eq!(
+        operator
+            .as_a_program("PUT", &bot_by_name(&id, "Assistant"), &token, Some(moved))
+            .await
+            .body["id"],
+        created.body["id"]
+    );
+    assert_eq!(choose().await, VoiceBotChoice::This(own.clone()));
+
+    let deleted = operator
+        .as_a_program(
+            "DELETE",
+            &format!("{}/{}", bots_path(&id), own),
+            &token,
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(
+        choose().await,
+        VoiceBotChoice::ProvidedByOperator(provided_id)
+    );
+    test.finish().await.expect("cleanup");
+}
+
 // ---- An operator token provisions an organisation's extensions and their credentials ----
 
 fn extensions_path(organisation: &str) -> String {
@@ -37111,6 +37702,41 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
     )
     .await;
     api.call(&mut operator, "PUT", &format!("{trunks}/by-name/{{name}}"), &[("id", &id), ("name", "Digest")], Some(json!({ "name": "Digest", "direction": "outbound", "host": "digest.example.com", "transport": "tls", "authentication": "digest", "username": "office", "password": "a-carrier-password", "registers": true, "realm": "digest.example.com", "diversion_headers": "none", "media": "srtp" })), 201).await;
+
+    // An organisation's own voice bots.
+    let bots = "/operator/organisations/{id}/voice-bots";
+    let bot = json!({ "name": "Assistant", "endpoint": "wss://bot.example.com/stream",
+                      "secret": "the-assistants-own-secret", "context": "none", "media": "engine_turns" });
+    api.call(&mut operator, "GET", bots, &me, None, 200).await;
+    let made_bot = api
+        .call(
+            &mut operator,
+            "PUT",
+            &format!("{bots}/by-name/{{name}}"),
+            &[("id", &id), ("name", "Assistant")],
+            Some(bot.clone()),
+            201,
+        )
+        .await;
+    let bot_id = made_bot.body["id"].as_str().expect("id").to_owned();
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{bots}/by-name/{{name}}"),
+        &[("id", &id), ("name", "Assistant")],
+        Some(bot),
+        200,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "DELETE",
+        &format!("{bots}/{{bot_id}}"),
+        &[("id", &id), ("bot_id", &bot_id)],
+        None,
+        204,
+    )
+    .await;
 
     // Extensions, their IMS lines, mailbox and credential.
     let extensions = "/operator/organisations/{id}/extensions";

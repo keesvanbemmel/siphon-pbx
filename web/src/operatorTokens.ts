@@ -21,6 +21,12 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
     opens: "Read, set and remove the voice bot and the translator this deployment provides for every organisation.",
   },
   {
+    scope: "organisations:bots",
+    label: "Organisations' own voice bots",
+    opens:
+      "List, set and delete an organisation's own voice bots by name, including the address its calls' audio is sent to, the bot's secret (write-only) and what the bot is told about each call. A token that holds it can point any organisation's calls at a bot of its choosing, so issue it only to a system you trust with that. It does not reach the bot this deployment provides, and no flow.",
+  },
+  {
     scope: "trunks:read",
     label: "Read trunks",
     opens: "List an organisation's trunks and read one: its host, transport and settings, never a password.",

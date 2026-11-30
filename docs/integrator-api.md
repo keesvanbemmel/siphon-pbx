@@ -70,6 +70,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 
 | Scope | Opens |
 | --- | --- |
+| `organisations:bots` | `GET` of an organisation's **own** voice bots, `PUT` of one by name and `DELETE` of one by id. A secret-bearing scope with no separate secrets scope: it sets the bot's secret, the address the call's audio is streamed to and what the bot is told about each call. It reaches neither the bot the deployment provides (`voice-bot:write`) nor any flow. |
 | `trunks:read` | `GET` of an organisation's trunks. |
 | `trunks:write` | Creating, changing and deleting an organisation's trunks, **except** what moves or sets a password. |
 | `trunks:secrets` | Setting, replacing or clearing a trunk's password, and moving a trunk that holds one. It opens no route of its own: it is used **beside** `trunks:write`. |
@@ -85,8 +86,8 @@ The scopes for organisations and the voice bot (`organisations:read`, `organisat
 are described in [architecture.md](architecture.md). **No scope reads a flow's blocks**: an operator token has no
 `flows:read`, and `flows:write` and `numbers:write` write only what their section says.
 
-A token reaches an organisation's secrets never, unless it carries a secret scope. There are two:
-`trunks:secrets` and `extensions:credentials`. Issue `trunks:secrets` only to a system you trust with the carrier
+A token reaches an organisation's secrets never, unless it carries a secret scope. There are two (plus `organisations:bots`, below):
+`trunks:secrets` and `extensions:credentials`; `organisations:bots` is a third that opens its own routes. Issue `trunks:secrets` only to a system you trust with the carrier
 credentials of every organisation: a token that holds it can send any organisation's trunk password to a host it
 names. Issue `extensions:credentials` only to a system you trust to register phones: a token that holds it can
 issue a password for any extension of any organisation, and register a phone of its own as that extension.
@@ -229,6 +230,27 @@ A write has the same effects as the same change made in the organisation's conso
 re-read the trunks and carriers siphon-pbx serves it, the trunk's DNS name is resolved again, and the node that
 registers the trunk decides again at once. A trunk that registers is therefore registering within seconds,
 without a restart of anything.
+
+## Voice bots
+
+An organisation's **own** voice bots, for a system that switches an organisation between the bot the deployment
+provides and one of its own. Scope `organisations:bots` for all three routes, which reaches neither the
+deployment's bot (`voice-bot:write`) nor any flow. A voice block that names no bot reaches the organisation's bot
+while it has exactly one, and the deployment's bot while it has none; so an organisation set up this way has one.
+
+- `GET /operator/organisations/{organisation}/voice-bots`: the organisation's bots, `[]` for none. Each is read as
+  the organisation's own route reads it (`id`, `name`, `endpoint`, `has_secret`, `context`, `media`, `audio`,
+  `prepare_url`, `instance_domain`, `created_at`, `updated_at`, ...). The secret is never returned.
+- `PUT /operator/organisations/{organisation}/voice-bots/by-name/{name}`: **set the bot of this name to exactly the
+  body**, 201 when created and 200 when set. The body: `name` (must equal the path, else 422 `invalid`),
+  `endpoint` (`wss://`, or `ws://` where the operator allows it, same screening as the organisation's route),
+  `secret` (write-only, needed the first time; absent or empty on a change keeps the stored one), and optionally
+  `context`, `media`, `audio`, `prepare_url` and `instance_domain`, which default as the organisation's route does.
+- `DELETE /operator/organisations/{organisation}/voice-bots/{bot_id}`: 204; 404 for none or one already gone.
+
+409 `organisation_bots_not_allowed` while the operator lets organisations use only its own bot; 409 `conflict` when
+the organisation already has a bot of another name, and on a delete while a draft or live flow names the bot. Every
+write is in the organisation's audit log as the operator, with the token's name.
 
 ## Extensions and their SIP credentials
 
