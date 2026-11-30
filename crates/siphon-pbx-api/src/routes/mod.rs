@@ -20,6 +20,7 @@ pub mod numbers;
 pub mod operator;
 pub mod operator_system;
 pub mod operator_tokens;
+pub mod operator_voice_bots;
 pub mod passkeys;
 pub mod permission_groups;
 pub mod placed_calls;

@@ -64,6 +64,7 @@ const fn route(method: &'static str, path: &'static str, access: Access) -> Rout
 const READ: Access = Access::Token(Scope::OrganisationsRead);
 const WRITE: Access = Access::Token(Scope::OrganisationsWrite);
 const VOICE_BOT: Access = Access::Token(Scope::VoiceBotWrite);
+const BOTS: Access = Access::Token(Scope::OrganisationsBots);
 const TRUNKS_READ: Access = Access::Token(Scope::TrunksRead);
 const TRUNKS_WRITE: Access = Access::Token(Scope::TrunksWrite);
 const EXTENSIONS_READ: Access = Access::Token(Scope::ExtensionsRead);
@@ -248,6 +249,20 @@ pub const ROUTES: &[Route] = &[
         "DELETE",
         "/operator/organisations/{id}/calls/{call_id}/legal-hold",
         SESSION,
+    ),
+    // Its own voice bots, from a provisioning system, by name. One scope for reading and writing, and the
+    // secret-bearing one: it sets a bot's secret and the address its audio goes to. It is not
+    // `voice-bot:write`, which is the deployment's own bot.
+    route("GET", "/operator/organisations/{id}/voice-bots", BOTS),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/voice-bots/by-name/{name}",
+        BOTS,
+    ),
+    route(
+        "DELETE",
+        "/operator/organisations/{id}/voice-bots/{bot_id}",
+        BOTS,
     ),
     // Its trunks, from a provisioning system. Reading and writing have scopes of their own, and a trunk's
     // password a third (`trunks:secrets`) that is checked beside `trunks:write` in the write itself: setting

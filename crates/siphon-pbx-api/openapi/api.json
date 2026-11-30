@@ -5941,6 +5941,222 @@
           }
         }
       }
+    },
+    "/operator/organisations/{id}/voice-bots": {
+      "get": {
+        "summary": "List the organisation's own voice bots",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_voice_bots",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:bots"
+            ]
+          }
+        ],
+        "description": "Only the bots the organisation owns, never the one the deployment provides. Never a secret.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "By name; empty for none. Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/OrganisationVoiceBot"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/voice-bots/by-name/{name}": {
+      "put": {
+        "summary": "Set the organisation's own voice bot of this name to exactly the body",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_voice_bots_by_name_name",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:bots"
+            ]
+          }
+        ],
+        "description": "`name` must equal the name in the path (422 otherwise). The secret is needed on create and write-only. 409 `organisation_bots_not_allowed` while the operator lets organisations use only its own bot; 409 while the organisation has another bot of a different name, as a second bot makes a voice block that names none ambiguous.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "description": "A voice bot's name, percent-encoded.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrganisationVoiceBotSettings"
+              },
+              "example": {
+                "name": "Assistant",
+                "endpoint": "wss://bot.example.com/stream",
+                "secret": "a-long-shared-secret",
+                "context": "none",
+                "media": "engine_turns"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "It existed and was set to the body.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganisationVoiceBot"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "It did not exist and was created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganisationVoiceBot"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/voice-bots/{bot_id}": {
+      "delete": {
+        "summary": "Delete an organisation's own voice bot",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "delete_operator_organisations_id_voice_bots_bot_id",
+        "security": [
+          {
+            "operatorToken": [
+              "organisations:bots"
+            ]
+          }
+        ],
+        "description": "409 while a draft or live flow names it. With none left, a voice block that names none reaches the deployment's own bot.",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "bot_id",
+            "in": "path",
+            "required": true,
+            "description": "A voice bot's id, as the list returns it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done; no body."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -5948,7 +6164,7 @@
       "operatorToken": {
         "type": "http",
         "scheme": "bearer",
-        "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write, calls:web (ask for web-call tokens, which cost the organisation calls)."
+        "description": "An operator token (`spbx_op_...`) sent as `Authorization: Bearer`, with no cookie, no `Origin` and no `X-Requested-With`. Each operation names the scope it needs. Scopes: organisations:read, organisations:write, voice-bot:write, organisations:bots (an organisation's own voice bots, secret included), trunks:read, trunks:write, trunks:secrets (used beside trunks:write, opens no route of its own), extensions:read, extensions:write, extensions:credentials, numbers:read, numbers:write, flows:write, calls:web (ask for web-call tokens, which cost the organisation calls)."
       },
       "apiToken": {
         "type": "http",
@@ -9087,6 +9303,180 @@
         },
         "required": [
           "origins"
+        ],
+        "additionalProperties": false
+      },
+      "OrganisationVoiceBot": {
+        "type": "object",
+        "description": "One of an organisation's own voice bots, as the organisation's own route reads it. The secret is never returned: only whether there is one.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "endpoint",
+              "hosted"
+            ]
+          },
+          "endpoint": {
+            "type": "string"
+          },
+          "endpoint_host": {
+            "type": "string"
+          },
+          "is_protected": {
+            "type": "boolean"
+          },
+          "has_secret": {
+            "type": "boolean"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Empty for a bot somebody else runs."
+          },
+          "context": {
+            "type": "string",
+            "enum": [
+              "none",
+              "organisation",
+              "full"
+            ]
+          },
+          "context_sends": {
+            "type": "string"
+          },
+          "media": {
+            "type": "string",
+            "enum": [
+              "engine_turns",
+              "bot_turns",
+              "raw"
+            ]
+          },
+          "media_describes": {
+            "type": "string"
+          },
+          "audio": {
+            "$ref": "#/components/schemas/VoiceBotAudioSettings"
+          },
+          "prepare_url": {
+            "type": "string"
+          },
+          "instance_domain": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "is_protected",
+          "has_secret",
+          "roles",
+          "context",
+          "context_sends",
+          "media",
+          "media_describes",
+          "audio",
+          "created_at",
+          "updated_at"
+        ]
+      },
+      "OrganisationVoiceBotSettings": {
+        "type": "object",
+        "description": "The whole state of an organisation's own voice bot, one somebody else runs. `name` must equal the name in the path.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string",
+            "description": "ws:// or wss://; the same screening as the organisation's own route (plain ws:// only on a network the operator named)."
+          },
+          "secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Write-only, never returned. Required the first time; none or empty keeps the stored one."
+          },
+          "context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "none",
+                  "organisation",
+                  "full"
+                ]
+              }
+            ],
+            "description": "Absent: none for a new bot, the stored setting for a change."
+          },
+          "media": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "enum": [
+                  "engine_turns",
+                  "bot_turns",
+                  "raw"
+                ]
+              }
+            ],
+            "description": "Absent: engine_turns for a new bot, the stored setting for a change."
+          },
+          "audio": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/VoiceBotAudioSettings"
+              }
+            ]
+          },
+          "prepare_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty clears it."
+          },
+          "instance_domain": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty clears it."
+          }
+        },
+        "required": [
+          "name",
+          "endpoint"
         ],
         "additionalProperties": false
       }

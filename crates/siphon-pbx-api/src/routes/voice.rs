@@ -76,7 +76,7 @@ const MAX_REPORTED_REASON: usize = 400;
 /// The largest body a session route accepts. A report is a few fields; anything larger is not one.
 pub const MAX_REPORT_BYTES: usize = 8 * 1024;
 
-fn no_store() -> [(HeaderName, HeaderValue); 1] {
+pub(super) fn no_store() -> [(HeaderName, HeaderValue); 1] {
     [(CACHE_CONTROL, HeaderValue::from_static("no-store"))]
 }
 

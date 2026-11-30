@@ -6,6 +6,16 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **An operator API for an organisation's own voice bots.** `GET /operator/organisations/{id}/voice-bots`,
+  `PUT .../voice-bots/by-name/{name}` (201 created, 200 set, idempotent by name) and `DELETE .../voice-bots/{bot_id}`,
+  under a new secret-bearing scope `organisations:bots` that reaches neither the deployment's own bot nor any flow. The
+  write is the organisation route's own (endpoint screening, write-only sealed secret, media and audio checks, the
+  flow-reference guard on delete) and is audited in the organisation's log as the operator. An organisation holds one
+  bot this way: a second of another name is a 409, because a second bot makes a voice block that names none ambiguous.
+  Writing a bot changes where the next call goes with no restart, since each call reads the organisation's bots afresh.
+
 ### Changed
 
 - **The telephony stack runs siphon-rtp 0.30.3 (was 0.30.1), so a browser that may use only the relay gets audio and the relay sees who it is.**

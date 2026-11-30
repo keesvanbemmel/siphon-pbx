@@ -1127,6 +1127,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 122,
         sql: include_str!("../migrations/0124_web_call_instance.sql"),
     },
+    Migration {
+        version: 125,
+        name: "operator bot scope",
+        // **Contracting.** It widens the operator token scopes CHECK, and the release before it reads a
+        // token's scopes into a closed enum that refuses one it does not know.
+        compatible_from: 125,
+        sql: include_str!("../migrations/0125_operator_bot_scope.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

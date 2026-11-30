@@ -46,6 +46,12 @@ pub enum Scope {
     /// Set, read and remove the voice bot and the translator the deployment provides for every organisation.
     #[serde(rename = "voice-bot:write")]
     VoiceBotWrite,
+    /// Read, set and remove an organisation's OWN voice bots, by name: their address, their secret (write-only)
+    /// and the settings that decide what a bot is told and how its audio is treated. A secret-bearing scope:
+    /// it sets the secret and the address the audio goes to, so there is no separate secrets scope beside it.
+    /// It reaches neither the bot the deployment provides ([`Self::VoiceBotWrite`]) nor any flow.
+    #[serde(rename = "organisations:bots")]
+    OrganisationsBots,
     /// Read an organisation's trunks: the list and one trunk, never a password.
     #[serde(rename = "trunks:read")]
     TrunksRead,
@@ -90,10 +96,11 @@ pub enum Scope {
 
 impl Scope {
     /// Every scope, in the order a list shows them.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::OrganisationsRead,
         Self::OrganisationsWrite,
         Self::VoiceBotWrite,
+        Self::OrganisationsBots,
         Self::TrunksRead,
         Self::TrunksWrite,
         Self::TrunksSecrets,
@@ -112,6 +119,7 @@ impl Scope {
             Self::OrganisationsRead => "organisations:read",
             Self::OrganisationsWrite => "organisations:write",
             Self::VoiceBotWrite => "voice-bot:write",
+            Self::OrganisationsBots => "organisations:bots",
             Self::TrunksRead => "trunks:read",
             Self::TrunksWrite => "trunks:write",
             Self::TrunksSecrets => "trunks:secrets",

@@ -20,6 +20,7 @@ describe("operator tokens", () => {
       "organisations:read",
       "organisations:write",
       "voice-bot:write",
+      "organisations:bots",
       "trunks:read",
       "trunks:write",
       "trunks:secrets",
