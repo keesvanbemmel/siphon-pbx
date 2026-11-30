@@ -24,12 +24,11 @@
 #   host's certificate (issued on demand, behind the same ask), sends a STUN/TURN stream to siphon-rtp and
 #   everything else, with the client's address in a PROXY header, to the HTTPS site on loopback. Console, WSS and
 #   HTTPS on the same host are served as before.
-# - siphon-rtp 0.30.1 reads no PROXY header on its TURN listener, so it sees the proxy as every browser's address.
-#   To turn it on once siphon-rtp reads one, two lines change together: `proxy_protocol v2` in the proxy block of
-#   the render's STUN route (siphon-pbx's caddy module) and `--turn-proxy-protocol-from` naming the proxy's address
-#   here, in the --turn-tcp part of the command below.
-# - Cross-node relay needs siphon-rtp's `--turn-cluster-peers`, which lands with its own setting
-#   when siphon-rtp 0.30.3 is pinned: not here.
+# - Caddy writes a PROXY protocol v2 header in front of the STUN stream it sends to siphon-rtp, so siphon-rtp
+#   (0.30.3) takes the browser's own address and not the proxy's. SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM below is the
+#   proxy's one address (a /32), the fixed one docker-compose.tls.yml gives it: a header from any other source is
+#   never honoured, so no client can choose the address it is accounted under.
+# - Cross-node relay is SIPHON_PBX_TURN_CLUSTER_PEERS (docs/configuration.md), set below.
 # - It never passes `--turn-permit-private-peers`; relayed media follows the media window, sized by
 #   SIPHON_PBX_MEDIA_PORT_MIN..MAX. `--turn-relay-ip` is SIPHON_PBX_SIP_ADDRESS.
 #
@@ -81,9 +80,16 @@ services:
       - /secrets/turn_secret
       # TCP only, and on the stack's own side of the namespace: nothing publishes this port, so only the proxy
       # (siphon-pbx:3478 on the stack's network) reaches it. No --turn-udp: nothing here answers UDP on 3478.
-      # To read a PROXY v2 header from the proxy (siphon-rtp 0.30.3), add --turn-proxy-protocol-from with the
-      # proxy's address, and `proxy_protocol v2` in the render's turn route (siphon-pbx's caddy module): both, together.
+      # The proxy writes a PROXY v2 header here; SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM below names it as the one source
+      # siphon-rtp reads it from.
       - --turn-tcp
       - 0.0.0.0:3478
       - --turn-relay-ip
       - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+    environment:
+      SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM: ${SIPHON_PBX_TLS_PROXY_ADDRESS:-172.29.250.10}/32
+      # The other nodes' media the relay may also reach, "<ip>:<port-min>-<port-max>,..." (each node's advertised
+      # media address and its window, this node's own included: that is harmless). Blank is unset, and siphon-rtp
+      # then relays to its own media only. A malformed entry stops siphon-rtp at start-up: see
+      # docs/configuration.md, SIPHON_PBX_TURN_CLUSTER_PEERS.
+      SIPHON_RTP_TURN_CLUSTER_PEERS: ${SIPHON_PBX_TURN_CLUSTER_PEERS:-}

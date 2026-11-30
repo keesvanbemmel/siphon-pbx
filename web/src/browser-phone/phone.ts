@@ -78,6 +78,9 @@ async function run(config: PhoneConfig): Promise<void> {
 
   const media = async (session: Session) => {
     state.current = session;
+    for (const name of ["accepted", "confirmed", "progress", "sending", "peerconnection", "sdp", "icecandidate"]) {
+      session.on(name, () => void report("session_" + name, {}));
+    }
     const player = document.getElementById("remote") as HTMLAudioElement | null;
     const play = (connection: RTCPeerConnection) => {
       // A TURN server that refuses the credential (401) or cannot be reached says so here and nowhere else:
@@ -86,6 +89,16 @@ async function run(config: PhoneConfig): Promise<void> {
       connection.addEventListener("icecandidateerror", (event) => {
         const failure = event as RTCPeerConnectionIceErrorEvent;
         void report("ice_candidate_error", { code: failure.errorCode, url: failure.url, text: failure.errorText });
+      });
+      connection.addEventListener("icegatheringstatechange", () => {
+        void report("ice_gathering", { state: connection.iceGatheringState });
+      });
+      connection.addEventListener("icecandidate", (event) => {
+        const found = (event as RTCPeerConnectionIceEvent).candidate;
+        void report("ice_candidate", {
+          candidate: found === null ? null : found.candidate,
+          url: found === null ? null : ((found as unknown as { url?: string }).url ?? null),
+        });
       });
       connection.addEventListener("track", (event) => {
         if (player !== null && event.streams[0] !== undefined) {

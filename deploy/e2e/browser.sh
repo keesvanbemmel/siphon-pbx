@@ -45,8 +45,8 @@
 #
 # siphon-rtp runs with --ice-full (the compose layers pass it): a browser leg gets a full RFC 8445 agent, so the
 # engine answers a browser's offer with its own credentials and no a=ice-lite. The sections run a, c, e, g, t and
-# then b. The one engine limit still open is section t's relayed media (siphon-rtp #552, fixed in 0.30.2, see its
-# KNOWN LIMIT line); it is detected from the engine's own refusal and printed, never skipped quietly.
+# then b. Section t asserts relayed media both ways: siphon-rtp 0.30.2 relays to the engine's own media endpoints,
+# so no engine limit is left open in this file.
 #
 # A browser stays registered by refreshing its registration inside siphon-sip's 300 second idle close of a
 # WebSocket: web/src/browser-phone/config.ts sets the expiry and its tests hold the arithmetic. A call here
@@ -411,14 +411,14 @@ jq -e '.authenticated > 50 and .rms > 300 and .payload_types == [8] and .sent > 
 # d: Wireshark's reading of the capture.
 jq -e '.wire.dtls.client_hello >= 1 and .wire.dtls.server_hello >= 1 and .wire.dtls.use_srtp >= 2
   and .wire.dtls.change_cipher_spec >= 2' "$work/a.json" >/dev/null ||
-  fail "Wireshark did not read a DTLS-SRTP handshake: $(jq -c '.wire.dtls' "$work/a.json")"
+  fail "Wireshark did not read a DTLS-SRTP handshake: $(jq -c '.wire | {dtls, stun, conversations, first_bytes}' "$work/a.json")"
 jq -e '.wire.stun.requests >= 2 and .wire.stun.successes >= 1
   and (.wire.stun.usernames | length) >= 1 and all(.wire.stun.usernames[]; contains(":"))' "$work/a.json" >/dev/null ||
   fail "Wireshark did not read the ICE connectivity checks: $(jq -c '.wire.stun' "$work/a.json")"
 jq -e '[.wire.rtp[] | select(.payload_type == "8" and .packets > 50)] | length >= 2' "$work/a.json" >/dev/null ||
-  fail "Wireshark did not read PCMA both ways on the desk phone's leg: $(jq -c '.wire.rtp' "$work/a.json")"
+  fail "Wireshark did not read PCMA both ways on the desk phone's leg: $(jq -c '.wire | {rtp, conversations, first_bytes, unread}' "$work/a.json")"
 jq -e '[.wire.rtp[] | select((.payload_type | tonumber) >= 96 and .packets > 50)] | length >= 2' "$work/a.json" >/dev/null ||
-  fail "Wireshark did not read dynamic-payload (Opus) RTP both ways on the browser's leg: $(jq -c '.wire.rtp' "$work/a.json")"
+  fail "Wireshark did not read dynamic-payload (Opus) RTP both ways on the browser's leg: $(jq -c '.wire | {rtp, conversations, first_bytes, unread}' "$work/a.json")"
 docker rm --force "$phone_a" >/dev/null 2>&1 || true
 printf 'a: the browser registered over WSS, called the desk phone and heard its tone; the desk phone heard the browser'"'"'s\n'
 
@@ -1187,59 +1187,67 @@ relay_call() {
   docker rm --force "$browser" "$watcher" >/dev/null 2>&1 || true
 }
 
-# assert_relay <name>: what a relay-only call of that name must show, in full once the engine relays media to its own
-# endpoints, and until then (KNOWN LIMIT below) that the credential was accepted by an allocation.
+# assert_relay <name>: what a relay-only call of that name must show: the browser selected a relay candidate, media
+# was up both ways in Opus through it, and siphon-rtp's own metrics account for the relayed bytes. siphon-rtp 0.30.2
+# relays to the engine's own media endpoints (`--turn-peers own-media`, its default), so a CreatePermission 403 for
+# that address is a failure here, never a known limit.
 assert_relay() {
-local name="$1" t_limited=0
-# KNOWN LIMIT (2026-11-28, siphon-rtp 0.30.1, upstream #552 / P18, fixed by `--turn-peers own-media` in 0.30.2): the relay answers 403 to the
-# browser's CreatePermission for the engine's own media address, here a loopback one, because 0.30.1 refuses
-# every loopback and private peer and has no allow-list of the node's own media. The allocation itself succeeds,
-# so the credential is accepted, but no relayed path can form and the call goes nowhere. Detected from the
-# refusal on the wire (Wireshark reads it), not assumed: when the engine permits its own media the 403 is gone
-# and every assertion below runs in full.
-t_limited=0
-# The call may end as `failed` or as `ended` (the caller hanging up first), so the outcome is not part of it: a
-# refused permission and no pair selected is the limit, whichever way the call then ended.
-if jq -e '(.wire.turn.permission_errors["403"] // 0) >= 1 and (.done.final.stats.selectedPair // null) == null' "$work/$name.json" >/dev/null; then
-  t_limited=1
-  printf 'KNOWN LIMIT (siphon-rtp 0.30.1, upstream #552 / P18, fixed in 0.30.2, 2026-11-28): relay call %s: the relay refused CreatePermission 403 for the engine'"'"'s own media address; it checks only that the credential was accepted\n' "$name"
-  printf 'browser: %s\n' "$(jq -c '.wire.turn' "$work/$name.json")"
-  jq -e '.wire.turn.allocate_successes >= 1 and ([.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length) == 0' \
-    "$work/$name.json" >/dev/null ||
-    fail "the TURN server did not accept the credential it issued: $(jq -c '[.wire.turn, .events]' "$work/$name.json")"
-else
-printf 'browser: %s\nturn metrics: %s\n' "$(jq -c '.done.final.stats' "$work/$name.json")" "$(jq -c 'del(.first, .last)' "$work/$name-metrics.json")"
-jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/$name.json" >/dev/null ||
-  fail "the relay-only browser's call did not finish: $(jq -c '.done' "$work/$name.json")"
-# The browser's own report of the path it took: the pair it selected has a relay candidate on its side.
-jq -e '.done.final.stats.selectedPair.local == "relay" and .done.final.stats.pairSucceeded
-  and .done.final.stats.dtlsState == "connected"' "$work/$name.json" >/dev/null ||
-  fail "the browser's selected candidate was not a relay one: $(jq -c '.done.final.stats' "$work/$name.json")"
-jq -e '.done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
-  and .done.final.stats.inbound.energy > 0 and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus"' "$work/$name.json" >/dev/null ||
-  fail "the media was not up both ways in Opus through the relay: $(jq -c '.done.final.stats' "$work/$name.json")"
-# The credential was accepted: no refusal from the TURN server reached the page, and Wireshark read the allocation.
-jq -e '[.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length == 0' "$work/$name.json" >/dev/null ||
-  fail "the TURN server refused the credential it issued: $(jq -c '.events' "$work/$name.json")"
-jq -e '.wire.turn.allocate_successes >= 1' "$work/$name.json" >/dev/null ||
-  fail "Wireshark read no successful TURN allocation: $(jq -c '.wire.turn' "$work/$name.json")"
-# siphon-rtp's own account of it, from its metrics: an allocation was alive while the call ran (the gauge is back
-# at zero after) and the bytes it relayed grew in both directions.
-jq -e '.peak_allocations >= 1 and (.relayed_bytes_after - .relayed_bytes_before) > 5000
-  and .last.relayed_bytes.client_to_peer > .first.relayed_bytes.client_to_peer
-  and .last.relayed_bytes.peer_to_client > .first.relayed_bytes.peer_to_client' "$work/$name-metrics.json" >/dev/null ||
-  fail "siphon-rtp's TURN metrics show no relayed media: $(cat "$work/$name-metrics.json")"
-fi
-if [ "$t_limited" = 0 ]; then
-  printf '%s: the relay-only browser selected a relay candidate and siphon-rtp relayed its media\n' "$name"
-else
-  printf '%s: the credential the API issued was accepted by the relay (an allocation); the relayed media is the known siphon-rtp #552 limit (0.30.2)\n' "$name"
-fi
-
+  local name="$1"
+  printf 'browser: %s\nturn metrics: %s\n' "$(jq -c '.done.final.stats' "$work/$name.json")" "$(jq -c 'del(.first, .last)' "$work/$name-metrics.json")"
+  jq -e '(.wire.turn.permission_errors["403"] // 0) == 0' "$work/$name.json" >/dev/null ||
+    fail "the relay refused CreatePermission for the engine's own media address: $(jq -c '.wire.turn' "$work/$name.json")"
+  jq -e '.done.outcome == "measured" or .done.outcome == "ended"' "$work/$name.json" >/dev/null ||
+    fail "the relay-only browser's call did not finish: $(jq -c '.done' "$work/$name.json")"
+  # The browser's own report of the path it took: the pair it selected has a relay candidate on its side.
+  jq -e '.done.final.stats.selectedPair.local == "relay" and .done.final.stats.pairSucceeded
+    and .done.final.stats.dtlsState == "connected"' "$work/$name.json" >/dev/null ||
+    fail "the browser's selected candidate was not a relay one: $(jq -c '.done.final.stats' "$work/$name.json")"
+  jq -e '.done.final.stats.inbound.packets > 50 and .done.final.stats.outbound.packets > 50
+    and .done.final.stats.inbound.energy > 0 and (.done.final.stats.inbound.codec | ascii_downcase) == "audio/opus"' "$work/$name.json" >/dev/null ||
+    fail "the media was not up both ways in Opus through the relay: $(jq -c '.done.final.stats' "$work/$name.json")"
+  # The credential was accepted: no refusal from the TURN server reached the page, and Wireshark read the allocation.
+  jq -e '[.events[] | select(.event == "ice_candidate_error" and .code == 401)] | length == 0' "$work/$name.json" >/dev/null ||
+    fail "the TURN server refused the credential it issued: $(jq -c '.events' "$work/$name.json")"
+  jq -e '.wire.turn.allocate_successes >= 1' "$work/$name.json" >/dev/null ||
+    fail "Wireshark read no successful TURN allocation: $(jq -c '.wire.turn' "$work/$name.json")"
+  # siphon-rtp's own account of it, from its metrics: an allocation was alive while the call ran and the bytes it
+  # relayed grew in both directions.
+  jq -e '.peak_allocations >= 1 and (.relayed_bytes_after - .relayed_bytes_before) > 5000
+    and .last.relayed_bytes.client_to_peer > .first.relayed_bytes.client_to_peer
+    and .last.relayed_bytes.peer_to_client > .first.relayed_bytes.peer_to_client' "$work/$name-metrics.json" >/dev/null ||
+    fail "siphon-rtp's TURN metrics show no relayed media: $(cat "$work/$name-metrics.json")"
+  printf '%s: the relay-only browser selected a relay candidate and siphon-rtp relayed its media both ways\n' "$name"
 }
+
+# assert_real_client_address: siphon-rtp's own log of the allocations made through the proxy names the browser's
+# address and not the proxy's. The browser's TLS reaches the proxy from this namespace's own address (the forwarder
+# of browser_run.py connects from here), so the address Caddy accepted the connection from, and wrote into its PROXY
+# v2 header, is $netns_address. Without the header siphon-rtp would see the proxy ($caddy_address) as the client of
+# every allocation, which is the negative control; the allocation seen from the namespace's address is the positive
+# one, and shows the header was read, from the proxy's address alone, and its address used (siphon-rtp 0.30.3 logs
+# `TURN allocation created` with `client=<address:port>`).
+assert_real_client_address() {
+  local allocations
+  allocations="$(compose logs --no-color --no-log-prefix siphon-rtp 2>&1 | sed 's/\x1b\[[0-9;]*m//g' |
+    grep 'TURN allocation created' || true)"
+  printf 'siphon-rtp allocations: %s\n' "$(tr '\n' ';' <<<"$allocations")"
+  grep -q "client=$netns_address:" <<<"$allocations" ||
+    fail "siphon-rtp did not record the browser's address ($netns_address) for an allocation made through the proxy: $allocations"
+  if grep -q "client=$caddy_address:" <<<"$allocations"; then
+    fail "siphon-rtp recorded the proxy ($caddy_address) as an allocation's client, so the PROXY header was not read: $allocations"
+  fi
+  printf 'the allocation through the proxy is recorded by siphon-rtp under the browser'"'"'s address %s, never the proxy'"'"'s %s\n' "$netns_address" "$caddy_address"
+}
+netns_address="$(docker inspect \
+  --format '{{range .NetworkSettings.Networks}}{{println .IPAddress}}{{end}}' "$netns" | grep -m 1 '\.')"
+[ -n "$netns_address" ] || fail "could not read the shared namespace's address"
+[ "$netns_address" != "$caddy_address" ] || fail "the browser and the proxy have the same address ($netns_address)"
 
 relay_call t "/out/ice-servers.json" 6
 assert_relay t
+if [ "$turn_mode" = tls ]; then
+  assert_real_client_address
+fi
 
 # u: a browser given the turns: URI alone (UDP and 3478 are not among what it may try), so its allocation can only
 # have gone through TLS on 443 by SNI, through Caddy, to siphon-rtp's TCP listener. In `tls` mode that is what t is
@@ -1250,6 +1258,7 @@ if [ "$turn_mode" = mixed ]; then
     fail "the turns-only servers file is not the one turns: URI: $(cat "$work/out/ice-servers-turns.json")"
   relay_call u "/out/ice-servers-turns.json" 6
   assert_relay u
+  assert_real_client_address
 fi
 # The negative control: the same browser and the same call with a credential that expired long ago. The server
 # answers 401, the browser gathers no relay candidate, and with nothing else allowed it has no path.
@@ -1333,10 +1342,10 @@ caller_dropped="$(sed -n 's/.* packets_dropped=\([0-9]*\).*/\1/p' <<<"$caller_le
 # The caller's leg: plain RTP, PCMU, to the port SIPp opened, and the engine sent it audio.
 jq -e '[.wire.rtp[] | select(.payload_type == "0" and (.dst | endswith(":6091")) and .packets > 50)] | length == 1' \
   "$work/b.json" >/dev/null ||
-  fail "Wireshark did not read PCMU from the engine to the SIP caller: $(jq -c '.wire.rtp' "$work/b.json")"
+  fail "Wireshark did not read PCMU from the engine to the SIP caller: $(jq -c '.wire | {rtp, conversations, first_bytes, unread}' "$work/b.json")"
 jq -e '[.wire.rtp[] | select(.payload_type == "0" and (.src | endswith(":6091")) and .packets > 50)] | length == 1' \
   "$work/b.json" >/dev/null ||
-  fail "Wireshark did not read PCMU from the SIP caller to the engine: $(jq -c '.wire.rtp' "$work/b.json")"
+  fail "Wireshark did not read PCMU from the SIP caller to the engine: $(jq -c '.wire | {rtp, conversations, first_bytes, unread}' "$work/b.json")"
 jq -e '.wire.dtls.client_hello >= 1 and .wire.dtls.server_hello >= 1 and .wire.dtls.use_srtp >= 2
   and .wire.stun.requests >= 2 and .wire.stun.successes >= 1' "$work/b.json" >/dev/null ||
   fail "Wireshark did not read the browser leg's DTLS handshake and ICE checks: $(jq -c '.wire' "$work/b.json")"

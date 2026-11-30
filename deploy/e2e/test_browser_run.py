@@ -237,6 +237,39 @@ class WireFacts(unittest.TestCase):
             },
         )
 
+    def test_one_pair_of_ports_carrying_stun_dtls_and_srtp_is_read_as_all_three(self):
+        # An ICE leg puts its checks, its DTLS handshake and its SRTP on one pair of ports, in that order. Each
+        # must be counted whatever comes first on the pair: Wireshark may not let one packet's reading decide the
+        # rest of the pair's. The control beside it is a leg of SRTP alone, counted in full as well.
+        facts = self.read(
+            [udp_datagram(BROWSER, ENGINE, stun(0x0001, "abcd:Zq3f"))]
+            + [udp_datagram(ENGINE, BROWSER, stun(0x0101))]
+            + [
+                udp_datagram(BROWSER, ENGINE, dtls_hello(1, with_use_srtp=True)),
+                udp_datagram(ENGINE, BROWSER, dtls_hello(2, with_use_srtp=True)),
+                udp_datagram(BROWSER, ENGINE, dtls_record(20, b"\1", 1)),
+                udp_datagram(ENGINE, BROWSER, dtls_record(20, b"\1", 1)),
+            ]
+            + [udp_datagram(BROWSER, ENGINE, rtp(index, 111)) for index in range(50)]
+            + [udp_datagram(ENGINE, BROWSER, rtp(index, 111, 0x9999)) for index in range(50)]
+            + [udp_datagram(ENGINE_TOWARD_PHONE, PHONE, rtp(index, 8, 0x5555)) for index in range(50)]
+        )
+        self.assertEqual(facts["stun"]["requests"], 1)
+        self.assertEqual(facts["stun"]["successes"], 1)
+        self.assertEqual(facts["dtls"]["client_hello"], 1)
+        self.assertEqual(facts["dtls"]["change_cipher_spec"], 2)
+        flows = {(flow["src"], flow["dst"], flow["payload_type"]): flow["packets"] for flow in facts["rtp"]}
+        self.assertEqual(
+            flows,
+            {
+                ("127.0.0.1:50000", "127.0.0.1:30010", "111"): 50,
+                ("127.0.0.1:30010", "127.0.0.1:50000", "111"): 50,
+                ("127.0.0.1:30012", "127.0.0.1:41000", "8"): 50,
+            },
+        )
+        # Where every packet went is reported too, for a leg that is missing to be told from one not read.
+        self.assertEqual(sum(facts["conversations"].values()), 1 + 1 + 4 + 150)
+
     def test_an_empty_capture_reads_as_nothing_and_not_as_an_error(self):
         facts = self.read([])
         self.assertEqual(facts["dtls"], {"client_hello": 0, "server_hello": 0, "change_cipher_spec": 0, "use_srtp": 0})

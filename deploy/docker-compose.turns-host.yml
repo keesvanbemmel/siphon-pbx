@@ -7,8 +7,17 @@
 # Caddy is on the host's namespace here and siphon-rtp binds SIPHON_PBX_SIP_BIND (docker-compose.turn-host.yml), so
 # the proxy reaches the relay at SIPHON_PBX_SIP_ADDRESS, not at the internal name the bridged shape uses. Nothing is
 # published; 443 is the proxy's own port. Open 443/tcp in the host's firewall.
+#
+# siphon-rtp trusts a PROXY v2 header from one address only: the proxy connects to SIPHON_PBX_SIP_ADDRESS, an
+# address of this host, and a connection to a local address comes from that same address, so the source is
+# SIPHON_PBX_SIP_ADDRESS/32. Anything else on the host's interfaces is not trusted, and no client can reach
+# siphon-rtp from that address.
 
 services:
   caddy:
     environment:
       SIPHON_PBX_TURN_TLS_UPSTREAM: ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}:3478
+
+  siphon-rtp:
+    environment:
+      SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM: ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}/32

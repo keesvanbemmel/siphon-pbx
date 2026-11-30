@@ -8,6 +8,19 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **The telephony stack runs siphon-rtp 0.30.3 (was 0.30.1), so a browser that may use only the relay gets audio and the relay sees who it is.**
+  0.30.2 relays to the engine's own media endpoints by default (`--turn-peers own-media`) and lets an SDES-SRTP desk
+  phone call a DTLS-SRTP browser; 0.30.3 answers a browser's connectivity checks that arrive before the engine's
+  answer, replies to a TURN request from the address it reached on a wildcard-bound UDP listener, and writes its own
+  `o=` line in an answer it makes. New `SIPHON_PBX_TURN_CLUSTER_PEERS` (`<ip>:<min>-<max>,...`, each node's advertised
+  media and window) lets a TURNS name that resolves to several nodes relay to the other nodes' media; blank keeps
+  the own-media default. Caddy now writes a PROXY v2 header on the `turns:` hop to siphon-rtp, which trusts it from the
+  proxy's one address (a /32) in every layer, so an allocation, its limits and its logs carry the browser's own
+  address and not the proxy's. The browser end to end asserts a relay-only call over `turns:` and `turn:` with audio both
+  ways in Opus, a relay candidate selected, siphon-rtp's relayed bytes rising and no refused permission, and that the
+  allocation is recorded under the browser's address; its capture now covers all UDP and TCP, starts only once
+  tshark is capturing, and reads RTP by port and STUN and DTLS by their own heuristics, so one packet's reading cannot
+  hide the rest of a leg from the count.
 - **The telephony stack runs siphon-rtp 0.30.1 (was 0.30.0) with `--ice-full`.** Every shape of the stack (telephony,
   host, TURN, TURN on the host) starts the engine with a full ICE agent, so a browser leg is no longer ICE-lite. 0.30.1
   fixes what 0.30.0 refused: an announcement or voicemail answered to a browser, a voice bot's WebSocket takeover for a

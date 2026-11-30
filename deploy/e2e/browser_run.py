@@ -29,6 +29,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import struct
@@ -44,7 +45,16 @@ from pathlib import Path
 # The heuristic dissectors tshark needs for what a browser's leg is made of. STUN and DTLS are on by default
 # and RTP is not, so all three are named: a build that dropped one fails the run loudly rather than reading
 # every capture as empty.
-HEURISTICS = ("stun_udp", "dtls_udp", "rtp_udp")
+# What Wireshark may claim a UDP conversation with while it reads STUN and DTLS. rtp_udp is not among them: a
+# heuristic dissector that accepts a packet can bind the whole address pair to itself, so an RTP guess on one packet
+# of a leg that carries STUN, DTLS and SRTP on one pair of ports (every ICE leg does) can hide the rest of the leg
+# from the STUN and DTLS dissectors, and the reverse. RTP is read in passes of its own, one per flow.
+HEURISTICS = ("stun_udp", "dtls_udp")
+# RTP is read by being told which ports carry it, not by guessing per packet, one flow at a time; only a packet whose
+# version field says 2 counts (STUN and DTLS start with bits that say 0, TURN ChannelData 1). A flow of fewer
+# datagrams than this is a handshake or a probe and not media.
+RTP_FLOW_MINIMUM = 2
+RTP_PASS_DISABLED = ("sdp", "sip", "dtls", "stun", "rtcp")
 
 PAGE = "browser-phone.html"
 
@@ -240,29 +250,42 @@ def chromium_command(binary, url, profile, tone, mappings, spki, extra=()):
 
 
 class Capture:
-    """tshark writing every UDP datagram the namespace sees, and the TCP of the TURN listener (3478: the plain hop
-    behind the proxy's `turns:`), to a file, until stopped."""
+    """tshark writing every UDP datagram and every TCP segment the namespace sees, to a file, until stopped.
+
+    Everything and not a port list: the browser's leg is judged by what Wireshark reads in it, and a filter that
+    names ports can only ever say "nothing" when the leg went somewhere it did not expect (another transport, an
+    ICE-TCP candidate, a port outside the list), which looks exactly like a leg that never existed. `start` returns
+    once tshark has said it is capturing, not when its file appears: the file is created before the socket is open."""
 
     def __init__(self, path):
         self.path = path
         self.process = None
+        self.ready = threading.Event()
+        self.messages = []
+
+    def _read_messages(self):
+        # Reads tshark's stderr to the end: "Capturing on" says the socket is open, and an unread pipe would
+        # stop tshark when it filled.
+        for raw in self.process.stderr:
+            line = raw.decode(errors="replace").strip()
+            self.messages.append(line)
+            if "Capturing on" in line:
+                self.ready.set()
 
     def start(self):
         self.process = subprocess.Popen(
-            ["tshark", "-i", "any", "-f", "udp or tcp port 3478", "-w", self.path, "-q"],
+            ["tshark", "-i", "any", "-f", "udp or tcp", "-w", self.path, "-q"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
         )
-        # tshark prints "Capturing on" once the socket is open; a packet sent before that is lost.
+        threading.Thread(target=self._read_messages, daemon=True).start()
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise RuntimeError("tshark stopped: %s" % self.process.stderr.read().decode(errors="replace"))
-            if os.path.exists(self.path):
-                time.sleep(1)
+            if self.ready.wait(0.2):
                 return
-            time.sleep(0.2)
-        raise RuntimeError("tshark wrote no capture file")
+            if self.process.poll() is not None:
+                raise RuntimeError("tshark stopped: %s" % " ".join(self.messages))
+        raise RuntimeError("tshark did not start capturing: %s" % " ".join(self.messages))
 
     def stop(self):
         if self.process is None:
@@ -275,12 +298,25 @@ class Capture:
             self.process.kill()
 
 
-def tshark_rows(pcap, display_filter, fields):
+def tshark_rows(pcap, display_filter, fields, decode_as=None):
     """One list of strings per packet that matches, in the order of `fields`. A field the packet lacks is an
-    empty string."""
+    empty string. `decode_as` lists port rules (`udp.port==...,rtp`) in place of the heuristics."""
     command = ["tshark", "-r", str(pcap)]
-    for heuristic in HEURISTICS:
-        command += ["--enable-heuristic", heuristic]
+    if decode_as:
+        # No SDP either: a SIP message in the capture would set up RTP conversations of its own, which take
+        # precedence over a port rule, and what an RTP leg is must not depend on what the signalling said.
+        for rule in decode_as:
+            command += ["-d", rule]
+        # Nothing else may read the capture while RTP is: SDP, DTLS-SRTP's key negotiation and an RTP packet seen
+        # by a heuristic each make Wireshark expect RTP, or its RTCP on the next port up, between the same
+        # addresses, and a conversation made that way takes precedence over a port rule. The engine gives the
+        # desk phone's leg the port beside the browser leg's (one is the other's RTCP port to Wireshark), so a
+        # leg was read as RTCP and dropped from the count, in whichever order the two legs were opened.
+        for protocol in RTP_PASS_DISABLED:
+            command += ["--disable-protocol", protocol]
+    else:
+        for heuristic in HEURISTICS:
+            command += ["--enable-heuristic", heuristic]
     command += ["-Y", display_filter, "-T", "fields", "-E", "separator=|", "-E", "occurrence=a", "-E", "aggregator=,"]
     for field in fields:
         command += ["-e", field]
@@ -361,17 +397,103 @@ def wire_facts(pcap):
                 key = "unknown"
             errors = turn["allocate_errors" if value == TURN_ALLOCATE_ERROR else "permission_errors"]
             errors[key] = errors.get(key, 0) + 1
+    # Each UDP flow is read in a tshark of its own, with its two ports named as RTP: Wireshark keeps state between
+    # packets (conversations, and the RTCP port it expects beside an RTP one), and in a capture of a whole stack that
+    # state took the desk phone's leg, whose engine port sits right beside the browser leg's, out of the RTP count.
     flows = {}
-    for source, source_port, destination, destination_port, payload_type in tshark_rows(
-        pcap, "rtp", ["ip.src", "udp.srcport", "ip.dst", "udp.dstport", "rtp.p_type"]
+    seen = {}
+    for source, source_port, destination, destination_port in tshark_rows(
+        pcap, "udp", ["ip.src", "udp.srcport", "ip.dst", "udp.dstport"]
     ):
-        key = ("%s:%s" % (source, source_port), "%s:%s" % (destination, destination_port), payload_type)
-        flows[key] = flows.get(key, 0) + 1
+        seen[(source, source_port, destination, destination_port)] = seen.get(
+            (source, source_port, destination, destination_port), 0
+        ) + 1
+    for (source, source_port, destination, destination_port), count in sorted(seen.items()):
+        if count < RTP_FLOW_MINIMUM:
+            continue
+        for _, _, _, _, payload_type in tshark_rows(
+            pcap,
+            "ip.src == %s and udp.srcport == %s and ip.dst == %s and udp.dstport == %s and rtp.version == 2"
+            % (source, source_port, destination, destination_port),
+            ["ip.src", "udp.srcport", "ip.dst", "udp.dstport", "rtp.p_type"],
+            decode_as=["udp.port==%s,rtp" % port for port in sorted({source_port, destination_port})],
+        ):
+            key = ("%s:%s" % (source, source_port), "%s:%s" % (destination, destination_port), payload_type)
+            flows[key] = flows.get(key, 0) + 1
     rtp = [
         {"src": source, "dst": destination, "payload_type": payload_type, "packets": packets}
         for (source, destination, payload_type), packets in sorted(flows.items())
     ]
-    return {"dtls": dtls, "stun": stun, "turn": turn, "rtp": rtp}
+    # Where the packets went, whatever they were: so a leg Wireshark reads nothing in can be told from a leg that
+    # was never on the wire, and a leg on an unexpected transport or port is named.
+    conversations = {}
+    first_bytes = {}
+    for (
+        protocol,
+        source,
+        udp_source_port,
+        tcp_source_port,
+        destination,
+        udp_destination_port,
+        tcp_destination_port,
+        udp_length,
+        udp_payload,
+    ) in tshark_rows(
+        pcap,
+        "udp or tcp",
+        [
+            "frame.protocols",
+            "ip.src",
+            "udp.srcport",
+            "tcp.srcport",
+            "ip.dst",
+            "udp.dstport",
+            "tcp.dstport",
+            "udp.length",
+            "udp.payload",
+        ],
+    ):
+        key = "%s %s:%s>%s:%s" % (
+            protocol.replace("eth:ethertype:", "").replace("sll:ethertype:", ""),
+            source,
+            udp_source_port or tcp_source_port,
+            destination,
+            udp_destination_port or tcp_destination_port,
+        )
+        conversations[key] = conversations.get(key, 0) + 1
+        # The first datagram of each UDP flow: its length and its first bytes, which say what a flow Wireshark
+        # read as nothing in particular actually carried.
+        if udp_length and key not in first_bytes:
+            first_bytes[key] = "%s:%s" % (udp_length, udp_payload.replace(":", "")[:32])
+    busiest = sorted(conversations.items(), key=lambda item: -item[1])[:20]
+    # A UDP flow Wireshark read as nothing above UDP: what it says about its packets, in full, for the ones that
+    # follow the first (the first is often read before the rest, and says less).
+    unread = {}
+    for key, _ in busiest:
+        if key.split(" ")[0].endswith("udp") and "." in key and len(unread) < 2:
+            source, destination = key.split(" ", 1)[1].split(">")
+            source_address, source_port = source.rsplit(":", 1)
+            destination_address, destination_port = destination.rsplit(":", 1)
+            verbose = subprocess.run(
+                [
+                    "tshark", "-r", str(pcap), "-V", "-Y",
+                    "ip.src == %s and udp.srcport == %s and ip.dst == %s and udp.dstport == %s"
+                    % (source_address, source_port, destination_address, destination_port),
+                ],
+                capture_output=True, text=True, check=False,
+            ).stdout
+            packets = re.split(r"(?m)^Frame \d+:", verbose)
+            text = " ".join((packets[3] if len(packets) > 3 else verbose).split())
+            unread[key] = text[text.find("User Datagram Protocol") :][:1800]
+    return {
+        "unread": unread,
+        "dtls": dtls,
+        "stun": stun,
+        "turn": turn,
+        "rtp": rtp,
+        "conversations": dict(busiest),
+        "first_bytes": {key: first_bytes[key] for key, _ in busiest if key in first_bytes},
+    }
 
 
 def load_ice_servers(path):

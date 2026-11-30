@@ -509,12 +509,11 @@ const TURNS_GLOBALS: &str = r#"	auto_https disable_redirects
 /// `{...}` in a pattern as a placeholder and empties it. A TURN client's first message is always STUN (an
 /// Allocate), so the connection is decided by it; ChannelData only comes after.
 ///
-/// STUN goes to siphon-rtp's TURN TCP listener, in the clear, with no PROXY header: siphon-rtp 0.30.1 reads none
-/// there, so it sees this proxy as every browser's address. TURN authenticates the credential and not the address,
-/// so the relay works. To turn PROXY v2 on once siphon-rtp reads it (`--turn-proxy-protocol-from`), add
-/// `proxy_protocol v2` to that proxy block and name this proxy's address in that flag. Everything else goes to the
-/// plain site, with a PROXY v2 header naming the client, so the rules' addresses, the rate limit and the logs see
-/// who connected.
+/// STUN goes to siphon-rtp's TURN TCP listener, in the clear, behind a PROXY v2 header naming the browser: siphon-rtp
+/// 0.30.3 reads it from the proxy's address only (`--turn-proxy-protocol-from`, which the compose layers set to the
+/// proxy's one address), so the allocation, its nonce binding, its limits and its logs are the browser's own and not
+/// every browser's as this proxy. Everything else goes to the plain site, with a PROXY v2 header naming the client
+/// as well, so the rules' addresses, the rate limit and the logs see who connected.
 fn turns_server(rules: &AddressRules) -> String {
     let stun = r"regexp `(?s)^[\x00\x01]...\x21\x12.\x42` 8";
     let mut matchers = String::new();
@@ -537,7 +536,7 @@ fn turns_server(rules: &AddressRules) -> String {
         );
     }
     format!(
-        "{TURNS_COMMENT}\t\t:443 {{\n\t\t\troute {{\n\t\t\t\ttls {{\n\t\t\t\t\tconnection_policy {{\n\t\t\t\t\t\talpn h2 http/1.1\n\t\t\t\t\t}}\n\t\t\t\t}}\n\t\t\t\tsubroute {{\n{matchers}\t\t\t\t\t@stun {stun}\n{routes}\t\t\t\t\troute @stun {{\n\t\t\t\t\t\tproxy {{\n\t\t\t\t\t\t\tupstream {{$SIPHON_PBX_TURN_TLS_UPSTREAM:siphon-pbx:3478}}\n\t\t\t\t\t\t}}\n\t\t\t\t\t}}\n\t\t\t\t\troute {{\n\t\t\t\t\t\tproxy {{\n\t\t\t\t\t\t\tproxy_protocol v2\n\t\t\t\t\t\t\tupstream 127.0.0.1:{TURNS_HTTP_PORT}\n\t\t\t\t\t\t}}\n\t\t\t\t\t}}\n\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n"
+        "{TURNS_COMMENT}\t\t:443 {{\n\t\t\troute {{\n\t\t\t\ttls {{\n\t\t\t\t\tconnection_policy {{\n\t\t\t\t\t\talpn h2 http/1.1\n\t\t\t\t\t}}\n\t\t\t\t}}\n\t\t\t\tsubroute {{\n{matchers}\t\t\t\t\t@stun {stun}\n{routes}\t\t\t\t\troute @stun {{\n\t\t\t\t\t\tproxy {{\n\t\t\t\t\t\t\tproxy_protocol v2\n\t\t\t\t\t\t\tupstream {{$SIPHON_PBX_TURN_TLS_UPSTREAM:siphon-pbx:3478}}\n\t\t\t\t\t\t}}\n\t\t\t\t\t}}\n\t\t\t\t\troute {{\n\t\t\t\t\t\tproxy {{\n\t\t\t\t\t\t\tproxy_protocol v2\n\t\t\t\t\t\t\tupstream 127.0.0.1:{TURNS_HTTP_PORT}\n\t\t\t\t\t\t}}\n\t\t\t\t\t}}\n\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n"
     )
 }
 
@@ -545,7 +544,7 @@ fn turns_server(rules: &AddressRules) -> String {
 const TURNS_COMMENT: &str = r#"	# HTTPS and TURN over TLS (`turns:`) on 443 (docker-compose.turns.yml). This server owns 443: it terminates
 	# the TLS with the name's own certificate, tells a TURN stream from HTTP by its first bytes, and sends the
 	# rest to the plain site below, on loopback, with a PROXY v2 header naming the client. See siphon-pbx's
-	# caddy module for why, and for what the hop to siphon-rtp does not carry.
+	# caddy module for why, and for the PROXY v2 header on the hop to siphon-rtp.
 "#;
 
 /// The sites of a node that serves `turns:`: the plain one every request is handled by, the anchors that carry
@@ -1164,10 +1163,16 @@ mod tests {
             .find(|line| line.contains("@stun regexp"))
             .expect("pattern");
         assert!(!pattern.contains("}"), "{pattern}");
-        // The STUN hop has no PROXY header (siphon-rtp 0.30.1 reads none); the HTTP hop has one.
+        // Both hops carry a PROXY v2 header naming the client: the STUN hop (siphon-rtp 0.30.3 reads it from the
+        // proxy's address only) and the HTTP hop.
         let stun_route = &text[text.find("route @stun {").expect("route")..];
         let stun_route = &stun_route[..stun_route.find("\n\t\t\t\t\troute {").expect("end")];
-        assert!(!stun_route.contains("proxy_protocol"), "{rendered}");
+        assert!(
+            stun_route.contains(
+                "proxy {\n\t\t\t\t\t\t\tproxy_protocol v2\n\t\t\t\t\t\t\tupstream {$SIPHON_PBX_TURN_TLS_UPSTREAM:siphon-pbx:3478}"
+            ),
+            "{rendered}"
+        );
         assert!(
             text.contains("proxy_protocol v2\n\t\t\t\t\t\t\tupstream 127.0.0.1:8480"),
             "{rendered}"

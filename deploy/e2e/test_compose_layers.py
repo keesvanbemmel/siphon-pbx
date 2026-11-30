@@ -499,6 +499,68 @@ class Layers(unittest.TestCase):
                     self.assertNotIn("SIPHON_PBX_TURN_TLS", service.get("environment") or {})
                     self.assertNotIn("SIPHON_PBX_TURN_TLS_UPSTREAM", service.get("environment") or {})
 
+    def test_every_turn_layer_passes_the_cluster_peers_to_the_engine_and_blank_means_none(self):
+        # SIPHON_PBX_TURN_CLUSTER_PEERS reaches siphon-rtp as SIPHON_RTP_TURN_CLUSTER_PEERS in all four layers that
+        # start a TURN listener, in both namespace shapes. Unset it is blank, which siphon-rtp reads as no list.
+        peers = "192.0.2.10:30000-30999,198.51.100.20:30000-30999"
+        shapes = {
+            "turn": BASE + TURN,
+            "turn+host": BASE + HOST + TURN + TURN_HOST,
+            "turns-only": BASE + TLS + TURNS_ONLY,
+            "turns-only+host": BASE + TLS + HOST + TLS_HOST + TURNS_ONLY + TURNS_ONLY_HOST,
+        }
+        for label, files in shapes.items():
+            with self.subTest(layers=label):
+                set_up = self.load(label, files, {"SIPHON_PBX_TURN_CLUSTER_PEERS": peers})
+                self.assertEqual(
+                    set_up["services"]["siphon-rtp"]["environment"]["SIPHON_RTP_TURN_CLUSTER_PEERS"], peers
+                )
+                blank = self.load(label, files, {"SIPHON_PBX_TURN_CLUSTER_PEERS": ""})
+                self.assertEqual(
+                    blank["services"]["siphon-rtp"]["environment"]["SIPHON_RTP_TURN_CLUSTER_PEERS"], ""
+                )
+        # The positive control beside the layers: a stack with no TURN layer carries no list.
+        plain = self.load("telephony", BASE, {"SIPHON_PBX_TURN_CLUSTER_PEERS": peers})
+        self.assertNotIn("SIPHON_RTP_TURN_CLUSTER_PEERS", plain["services"]["siphon-rtp"].get("environment") or {})
+
+    def test_the_engine_trusts_a_proxy_header_from_the_one_address_the_proxy_connects_from(self):
+        # Caddy writes a PROXY v2 header to siphon-rtp's TURN listener, and siphon-rtp honours one from the
+        # networks named here and no others, so each topology names exactly one address (a /32), never a subnet:
+        # a subnet would let any container beside the proxy forge a client's address.
+        proxy_from = lambda project: project["services"]["siphon-rtp"]["environment"].get(
+            "SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM"
+        )
+        bridge = {
+            "mixed": BASE + TLS + TURN + TURNS,
+            "turns-only": BASE + TLS + TURNS_ONLY,
+        }
+        for label, files in bridge.items():
+            with self.subTest(layers=label):
+                # The proxy's own fixed address, from docker-compose.tls.yml.
+                self.assertEqual(proxy_from(self.load(label, files)), "172.29.250.10/32")
+                moved = self.load(label, files, {"SIPHON_PBX_TLS_PROXY_ADDRESS": "198.51.100.10"})
+                self.assertEqual(proxy_from(moved), "198.51.100.10/32")
+                self.assertEqual(
+                    moved["services"]["caddy"]["networks"]["default"]["ipv4_address"], "198.51.100.10"
+                )
+        # Host namespace: the proxy connects to the relay's own address, so that is the source it connects from.
+        mixed_host = self.load(
+            "mixed+host", BASE + TLS + HOST + TLS_HOST + TURN + TURN_HOST + TURNS + TURNS_HOST
+        )
+        self.assertEqual(proxy_from(mixed_host), "192.0.2.10/32")
+        only_host = self.load("only+host", BASE + TLS + HOST + TLS_HOST + TURNS_ONLY + TURNS_ONLY_HOST)
+        self.assertEqual(proxy_from(only_host), "127.0.0.1/32")
+        moved = self.load(
+            "only+host",
+            BASE + TLS + HOST + TLS_HOST + TURNS_ONLY + TURNS_ONLY_HOST,
+            {"SIPHON_PBX_TELEPHONY_ADDRESS": "127.0.0.2"},
+        )
+        self.assertEqual(proxy_from(moved), "127.0.0.2/32")
+        # The positive control: with no proxy in front of TURN (plain turn layer) nothing is trusted to send one.
+        for label, files in {"turn": BASE + TURN, "turn+host": BASE + HOST + TURN + TURN_HOST}.items():
+            with self.subTest(layers=label):
+                self.assertIsNone(proxy_from(self.load(label, files)))
+
     def test_every_shape_runs_the_engine_with_a_full_ice_agent(self):
         # A command is a list and compose replaces it, so each layer that restates it can drop a flag. Without
         # --ice-full the engine answers a browser as ICE-lite and refuses a prompt or a bot's WebSocket takeover
