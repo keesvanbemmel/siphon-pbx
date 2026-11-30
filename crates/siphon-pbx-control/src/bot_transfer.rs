@@ -129,6 +129,47 @@ pub fn authorise(
     }
 }
 
+/// A number the bot itself asked for (never a destination's own number) that is one of the organisation's
+/// own extensions rings that extension instead of going out through the outbound flow.
+///
+/// **Why.** A desk phone's dial order looks at the organisation's own extensions before it treats a number
+/// as a call out (`resolve.rs`: an extension number that no flow claims is rung directly), so a bot that
+/// says "202" means the colleague and must never reach a trunk. The match is the desk phone's own: the
+/// extension number exactly as dialled, in the call's directory snapshot. No `+` is stripped and no DID is
+/// mapped: a DID the organisation owns is claimed by a flow, which a desk phone runs and a transfer cannot,
+/// so it still goes through the outbound flow. An emergency number of the organisation's plan is left
+/// alone, as the desk phone's dial order settles emergencies first.
+///
+/// Do-not-disturb applies as it does to any call placed to the extension: the transfer is refused, and the
+/// caller stays with the bot. Only reached once [`authorise`] allowed the number, so "any number" off never
+/// gets here.
+pub fn prefer_own_extension(
+    authorised: Authorised,
+    asked: &TransferAsked,
+    directory: &dyn siphon_pbx_flow::directory::Directory,
+) -> Result<Authorised, Refused> {
+    let (Authorised::Number(number), TransferAsked::Number(_)) = (&authorised, asked) else {
+        return Ok(authorised);
+    };
+    let extension = ExtensionId::from(number.clone());
+    if !directory.has_extension(&extension) {
+        return Ok(authorised);
+    }
+    if directory
+        .number_plan()
+        .is_some_and(|plan| crate::resolve::dials_an_emergency_number(plan, number))
+    {
+        return Ok(authorised);
+    }
+    if directory.extension_do_not_disturb(&extension) {
+        return Err(Refused::new(
+            "extension_unavailable",
+            format!("extension {extension} is on do not disturb"),
+        ));
+    }
+    Ok(Authorised::Extensions(vec![extension]))
+}
+
 /// Where the organisation's outbound flow sends a number a bot asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundRoute {
@@ -281,6 +322,105 @@ mod tests {
                 &[TransferMode::Warm],
             ),
         ]
+    }
+
+    fn asked_number(number: &str) -> TransferAsked {
+        TransferAsked::Number(number.to_owned())
+    }
+
+    fn directory() -> siphon_pbx_flow::directory::StaticDirectory {
+        siphon_pbx_flow::directory::StaticDirectory::new()
+            .with_extension("202", true)
+            .with_extension("203", true)
+            .with_do_not_disturb("203")
+    }
+
+    #[test]
+    fn a_number_that_is_one_of_the_organisations_extensions_rings_that_extension() {
+        assert_eq!(
+            prefer_own_extension(
+                Authorised::Number("202".to_owned()),
+                &asked_number("202"),
+                &directory()
+            ),
+            Ok(Authorised::Extensions(vec![ExtensionId::from("202")]))
+        );
+    }
+
+    #[test]
+    fn an_external_number_stays_a_number_for_the_outbound_flow() {
+        // The positive control beside the case above: same path, a number that is nobody's extension.
+        for number in ["+15550142", "299", "20"] {
+            assert_eq!(
+                prefer_own_extension(
+                    Authorised::Number(number.to_owned()),
+                    &asked_number(number),
+                    &directory()
+                ),
+                Ok(Authorised::Number(number.to_owned())),
+                "{number}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_extension_with_a_plus_is_no_extension() {
+        assert_eq!(
+            prefer_own_extension(
+                Authorised::Number("+202".to_owned()),
+                &asked_number("+202"),
+                &directory()
+            ),
+            Ok(Authorised::Number("+202".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_destinations_own_number_is_never_read_as_an_extension() {
+        // A destination the organisation set to a number is routed as written, even when the digits
+        // happen to equal an extension: only a number the bot named is read against the extensions.
+        assert_eq!(
+            prefer_own_extension(
+                Authorised::Number("202".to_owned()),
+                &named("sales"),
+                &directory()
+            ),
+            Ok(Authorised::Number("202".to_owned()))
+        );
+    }
+
+    #[test]
+    fn an_extension_on_do_not_disturb_refuses_the_transfer() {
+        let refused = prefer_own_extension(
+            Authorised::Number("203".to_owned()),
+            &asked_number("203"),
+            &directory(),
+        )
+        .expect_err("refused");
+        assert_eq!(refused.code, "extension_unavailable");
+    }
+
+    #[test]
+    fn an_emergency_number_is_never_read_as_an_extension() {
+        let plan = siphon_pbx_flow::numbers::NumberPlan {
+            country_code: "1".to_owned(),
+            national_prefix: "1".to_owned(),
+            international_prefix: "011".to_owned(),
+            emergency_numbers: vec!["112".to_owned()],
+            premium_prefixes: Vec::new(),
+            extension_digits: 4,
+        };
+        let directory = directory()
+            .with_extension("112", true)
+            .with_number_plan(plan);
+        assert_eq!(
+            prefer_own_extension(
+                Authorised::Number("112".to_owned()),
+                &asked_number("112"),
+                &directory
+            ),
+            Ok(Authorised::Number("112".to_owned()))
+        );
     }
 
     fn named(name: &str) -> TransferAsked {

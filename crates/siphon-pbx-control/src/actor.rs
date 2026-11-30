@@ -1344,7 +1344,7 @@ pub(crate) async fn run_flow(
                     // organisation's own settings, before the flow hears of it: what the flow is given is
                     // only a transfer that was allowed, already resolved to where it goes.
                     Some(CallInput::VoiceReported { report: VoiceReport::Transfer(request) }) => {
-                        match calling.bot_asks_to_transfer(request, services, &tenant).await {
+                        match calling.bot_asks_to_transfer(request, services, &tenant, directory.as_ref()).await {
                             Some(event) => event,
                             None => continue,
                         }
@@ -7074,6 +7074,7 @@ impl Calling<'_> {
         request: siphon_pbx_core::voice_sessions::TransferRequest,
         services: &Services,
         tenant: &TenantId,
+        directory: &StaticDirectory,
     ) -> Option<Event> {
         use siphon_pbx_core::transfer_destinations::TransferMode;
         use siphon_pbx_flow::executor::{TRANSFER_RING_MS, TransferLeg};
@@ -7149,6 +7150,13 @@ impl Calling<'_> {
             Ok(authorised) => authorised,
             Err(refusal) => return refused(refusal.code, refusal.message),
         };
+        // A number the bot named that is one of the organisation's own extensions rings that extension, as
+        // a desk phone dialling it would, rather than leaving through the outbound flow.
+        let authorised =
+            match crate::bot_transfer::prefer_own_extension(authorised, &request.to, directory) {
+                Ok(authorised) => authorised,
+                Err(refusal) => return refused(refusal.code, refusal.message),
+            };
         let (leg, timeout_ms, permit) = match (authorised, request.mode) {
             (crate::bot_transfer::Authorised::Extensions(targets), TransferMode::Cold) => {
                 (TransferLeg::Ring { targets }, TRANSFER_RING_MS, None)
@@ -23596,6 +23604,95 @@ pub(crate) mod tests {
             on.dial_answer_handling,
             vec![WhenAnswered::BridgeWithoutARingback]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_number_that_is_one_of_the_organisations_extensions_rings_it_and_never_leaves_through_a_trunk()
+     {
+        let mut resolver = FakeResolver::new(Lookup::Live(conversation_flow()));
+        resolver.outbound_flow = Some(dial_out_flow(CallerId::Trunk));
+        let (after_bot, answer) =
+            bot_transferring(TransferAsked::Number("202".to_owned()), TransferMode::Cold);
+        let finished = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(true),
+                ring: Some(RingResult::Answered),
+                branches: vec![branch_ended(
+                    "leg-1",
+                    "sip:202@office.test",
+                    LegOutcome::Answered,
+                    200,
+                )],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            settled(answer.await.expect("answered")),
+            TransferVerdict::Completed
+        );
+        // Rung as an extension is, and no call placed out: the positive control for this is the external
+        // number in `a_number_is_refused_while_any_number_is_off_and_goes_out_through_the_outbound_flow_when_on`.
+        assert_eq!(finished.dials, vec![vec!["sip:202@office.test".to_owned()]]);
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_own_extension_number_is_refused_while_any_number_is_off() {
+        let (after_bot, answer) =
+            bot_transferring(TransferAsked::Number("202".to_owned()), TransferMode::Cold);
+        let finished = run_call(
+            Lookup::Live(conversation_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(false),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            refused_with(answer.await.expect("answered")),
+            "any_number_not_allowed"
+        );
+        assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_short_number_is_left_to_the_outbound_flow_as_before_and_is_refused_by_it() {
+        // Nobody's extension, so nothing here claims it: it is put to the outbound flow exactly as it was
+        // before extensions were read, and that flow (the organisation's number plan reads a short number as
+        // a wrong extension, not a call out) refuses it. Neither an extension rung nor a call placed.
+        let mut resolver = FakeResolver::new(Lookup::Live(conversation_flow()));
+        resolver.outbound_flow = Some(dial_out_flow(CallerId::Trunk));
+        let (after_bot, answer) =
+            bot_transferring(TransferAsked::Number("299".to_owned()), TransferMode::Cold);
+        let finished = run_call_with(
+            resolver,
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: destinations(true),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(
+            refused_with(answer.await.expect("answered")),
+            "outbound_flow_refuses"
+        );
+        assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+        assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
     }
 
     #[tokio::test(start_paused = true)]
