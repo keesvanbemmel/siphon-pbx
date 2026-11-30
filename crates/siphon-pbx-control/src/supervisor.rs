@@ -276,6 +276,7 @@ async fn handle(call: Call, services: Services, live: Arc<LiveCalls>) {
     if call.is_reattached() {
         tracing::error!(%sip_call_id, "siphon-pbx reconnected and no longer has this call's flow state; rejecting it 500");
         let _ = refuse(&control, &sip_call_id).await;
+        release_lost_web_call(&services, &sip_call_id).await;
         live.call_ended(CallOutcome::LostOnRestart, Some(500), &[]);
         return;
     }
@@ -338,6 +339,33 @@ async fn recording_session(
     };
     pump.abort();
     Some(outcome)
+}
+
+/// Free the organisation's slot of a web call this process refused after a restart: the process that spent
+/// its token is gone, and nothing else would release it before that process's instance stops beating. A call
+/// that presented no token matches no row and costs nothing.
+async fn release_lost_web_call(services: &Services, sip_call_id: &str) {
+    match services
+        .resolver
+        .release_refused_reattach(
+            services.live_calls.node(),
+            sip_call_id,
+            services.clock.now(),
+        )
+        .await
+    {
+        Ok(0) => {}
+        Ok(released) => tracing::warn!(
+            %sip_call_id,
+            released,
+            "released the web-call token of a call lost on restart"
+        ),
+        Err(error) => tracing::error!(
+            %sip_call_id,
+            %error,
+            "a web-call token of a call lost on restart could not be released; the startup reconcile or the leader's sweep releases it"
+        ),
+    }
 }
 
 async fn refuse(control: &dyn CallControl, sip_call_id: &str) -> Result<(), ()> {

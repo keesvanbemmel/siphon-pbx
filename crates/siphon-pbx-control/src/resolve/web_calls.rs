@@ -56,6 +56,10 @@ pub type WebCallFuture<'a> =
 pub type ReleaseFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(), siphon_pbx_core::Error>> + Send + 'a>>;
 
+/// How many tokens a refused reattached call's release freed.
+pub type ReleasedCountFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<u64, siphon_pbx_core::Error>> + Send + 'a>>;
+
 impl DatabaseResolver {
     /// The verdict on `token`: see [`crate::resolve::FlowResolver::web_call`].
     #[allow(clippy::too_many_arguments)]
@@ -120,6 +124,16 @@ impl DatabaseResolver {
             Consumption::Unpublished => WebCallVerdict::Refused(WebCallRefusal::Unpublished),
             Consumption::FlowDeleted => WebCallVerdict::Refused(WebCallRefusal::FlowDeleted),
         })
+    }
+
+    /// Release the token spent for the reattached call `sip_call_id`, as lost.
+    pub(super) async fn release_refused_reattach_row(
+        &self,
+        node: &siphon_pbx_core::instances::NodeId,
+        sip_call_id: &str,
+        now: Timestamp,
+    ) -> Result<u64, siphon_pbx_core::Error> {
+        web_calls::release_refused_reattach(&self.database, node, sip_call_id, now).await
     }
 
     /// Release the web call `id`, ended.

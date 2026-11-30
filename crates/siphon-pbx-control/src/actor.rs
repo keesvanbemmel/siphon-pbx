@@ -11419,6 +11419,19 @@ pub(crate) mod tests {
             Box::pin(async { Ok(()) })
         }
 
+        fn release_refused_reattach<'a>(
+            &'a self,
+            _node: &'a siphon_pbx_core::instances::NodeId,
+            sip_call_id: &'a str,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::ReleasedCountFuture<'a> {
+            self.web_calls_released
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(format!("reattach:{sip_call_id}"));
+            Box::pin(async { Ok(1) })
+        }
+
         fn classify_hop<'a>(
             &'a self,
             _header: &'a str,
