@@ -6875,6 +6875,108 @@ mod web_call_tokens {
         test.finish().await.expect("cleanup");
     }
 
+    async fn present_as(
+        resolver: &DatabaseResolver,
+        token: &str,
+        node: &instances::NodeId,
+        sip_call_id: &str,
+    ) -> WebCallVerdict {
+        resolver
+            .web_call(
+                token,
+                Some("office.test"),
+                "web-call",
+                arriving_from(BROWSER),
+                node,
+                None,
+                sip_call_id,
+                now(),
+            )
+            .await
+            .expect("a verdict")
+    }
+
+    async fn token_row(database: &Database, id: &str) -> (String, Option<String>) {
+        let connection = database.get().await.expect("connection");
+        let row = connection
+            .query_one(
+                "SELECT state, release_reason FROM web_call_tokens WHERE id = $1::text::uuid",
+                &[&id],
+            )
+            .await
+            .expect("the token's row");
+        (row.get(0), row.get(1))
+    }
+
+    /// **A web call siphon-sip hands back after a restart, which is refused, frees its slot at once**, as
+    /// `lost` and exactly once. Positive control beside it: the other calls up (another Call-ID, and the same
+    /// kind of call on another node) stay `used`, and a call that presented no token matches nothing.
+    #[tokio::test]
+    async fn a_refused_reattached_web_call_releases_its_token_at_once_and_only_its_own() {
+        let (test, tenant, operator) = set_up().await;
+        let database = &test.database;
+        let resolver = a_resolver(database);
+        let flow =
+            publish_claiming(database, &operator, &tenant, "Web line", Inbound::default()).await;
+        let node = instances::NodeId::default();
+        let other = instances::NodeId::parse("other-node").expect("a node id");
+        let mut up = Vec::new();
+        for (node, call_id) in [
+            (&node, "lost-call"),
+            (&node, "kept-call"),
+            (&other, "other-nodes-call"),
+        ] {
+            let token = a_token(database, &tenant, &flow).await;
+            up.push(admitted(
+                &present_as(&resolver, &token, node, call_id).await,
+                &tenant,
+            ));
+        }
+        assert_eq!(
+            web_calls::live_count(database, &tenant)
+                .await
+                .expect("count"),
+            3
+        );
+
+        let freed = resolver
+            .release_refused_reattach(&node, "lost-call", now())
+            .await
+            .expect("release");
+        assert_eq!(freed, 1);
+        assert_eq!(
+            token_row(database, &up[0]).await,
+            ("released".to_owned(), Some("lost".to_owned()))
+        );
+        // The controls: every other call is still up.
+        assert_eq!(token_row(database, &up[1]).await.0, "used");
+        assert_eq!(token_row(database, &up[2]).await.0, "used");
+        assert_eq!(
+            web_calls::live_count(database, &tenant)
+                .await
+                .expect("count"),
+            2
+        );
+        // Exactly once: asking again, and asking for the other node's call from this node, free nothing.
+        for call_id in ["lost-call", "other-nodes-call", "never-presented-a-token"] {
+            assert_eq!(
+                resolver
+                    .release_refused_reattach(&node, call_id, now())
+                    .await
+                    .expect("release"),
+                0,
+                "{call_id}"
+            );
+        }
+        assert_eq!(
+            web_calls::live_count(database, &tenant)
+                .await
+                .expect("count"),
+            2
+        );
+        test.finish().await.expect("cleanup");
+    }
+
     /// The organisation's concurrency limit counts a web call from its admission to its release: the second
     /// call over the limit is refused unspent, and is admitted once the first is released.
     #[tokio::test]

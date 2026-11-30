@@ -223,6 +223,15 @@ impl FlowResolver for FakeResolver {
         Box::pin(async { Ok(()) })
     }
 
+    fn release_refused_reattach<'a>(
+        &'a self,
+        _node: &'a siphon_pbx_core::instances::NodeId,
+        _sip_call_id: &'a str,
+        _now: jiff::Timestamp,
+    ) -> crate::resolve::ReleasedCountFuture<'a> {
+        Box::pin(async { Ok(0) })
+    }
+
     fn ims_line<'a>(&'a self, _tenant: &'a TenantId, _extension: &'a str) -> ImsLineFuture<'a> {
         Box::pin(async { Ok(None) })
     }

@@ -31,6 +31,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   allocation is recorded under the browser's address; its capture now covers all UDP and TCP, starts only once
   tshark is capturing, and reads RTP by port and STUN and DTLS by their own heuristics, so one packet's reading cannot
   hide the rest of a leg from the count.
+- **The documentation no longer says every call survives a siphon-pbx restart.** Calls siphon-pbx placed and
+  recording sessions are re-owned; a flow call, a web call included, in progress when the process restarts is ended
+  with a 500, because no state for it survives. A rolling upgrade drains calls first.
 - **The telephony stack runs siphon-rtp 0.30.1 (was 0.30.0) with `--ice-full`.** Every shape of the stack (telephony,
   host, TURN, TURN on the host) starts the engine with a full ICE agent, so a browser leg is no longer ICE-lite. 0.30.1
   fixes what 0.30.0 refused: an announcement or voicemail answered to a browser, a voice bot's WebSocket takeover for a
@@ -44,6 +47,9 @@ All notable changes to siphon-pbx are documented here. The format follows
 - **`operator-create` pulls the released image like every other one-shot.** It named the local tag and carried its own build
   section, so the first step of the documented bootstrap built siphon-pbx from source on a host that runs released images.
   The build layer now builds it alongside the others.
+- **A web call lost to a siphon-pbx restart frees its concurrent slot at once.** The refused handback now releases the
+  call's token as lost, once, looked up by the browser's Call-ID on this node. Before, the slot was held until the
+  startup reconcile or, after a crash, until the old process stopped beating.
 - **A console page with a long table scrolls instead of cutting its rows off.** On a page laid out as a stack (the AI providers page with five providers at 1080 px, and every other page of stacked cards), a table card shrank to the window height and clipped the rows past the fold. The children of a stacked page now keep their height and the page scrolls.
 - **An upgrade's `docker compose up` loads the new proxy render into the running Caddy.** init-proxy only wrote the
   file, and an upgrade recreates it while Caddy keeps running, so the old configuration stayed live (the WebSocket

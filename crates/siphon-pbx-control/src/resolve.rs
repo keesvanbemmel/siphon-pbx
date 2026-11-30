@@ -35,7 +35,9 @@ use siphon_pbx_flow::model::{
 };
 
 mod web_calls;
-pub use web_calls::{AdmittedWebCall, ReleaseFuture, WebCallFuture, WebCallVerdict};
+pub use web_calls::{
+    AdmittedWebCall, ReleaseFuture, ReleasedCountFuture, WebCallFuture, WebCallVerdict,
+};
 
 // `CallerOrigin` lives with the control plane, because that is where it is acted on.
 use crate::control::{CallerOrigin, ImsLeg, RingTarget, TeamsCaller};
@@ -707,6 +709,15 @@ pub trait FlowResolver: LiveFlows {
     ) -> WebCallFuture<'a>;
     /// Release the web call `id` once its actor has ended, so the organisation's concurrency count falls.
     fn release_web_call<'a>(&'a self, id: &'a str, now: Timestamp) -> ReleaseFuture<'a>;
+    /// Release, as lost, the web-call token spent for the call `sip_call_id` on `node`, for a call siphon-sip
+    /// handed back after a restart and this process refused. How many tokens that freed: 0 for a call that
+    /// presented none.
+    fn release_refused_reattach<'a>(
+        &'a self,
+        node: &'a siphon_pbx_core::instances::NodeId,
+        sip_call_id: &'a str,
+        now: Timestamp,
+    ) -> ReleasedCountFuture<'a>;
     /// How one of the organisation's extensions is reached in Microsoft Teams, if it is: what ringing an
     /// extension bound to a Teams user rings.
     fn teams_reach<'a>(&'a self, tenant: &'a TenantId, extension: &'a str) -> TeamsReachFuture<'a>;
@@ -1903,6 +1914,15 @@ impl FlowResolver for DatabaseResolver {
 
     fn release_web_call<'a>(&'a self, id: &'a str, now: Timestamp) -> ReleaseFuture<'a> {
         Box::pin(self.release_web_call_row(id, now))
+    }
+
+    fn release_refused_reattach<'a>(
+        &'a self,
+        node: &'a siphon_pbx_core::instances::NodeId,
+        sip_call_id: &'a str,
+        now: Timestamp,
+    ) -> ReleasedCountFuture<'a> {
+        Box::pin(self.release_refused_reattach_row(node, sip_call_id, now))
     }
 
     fn peer<'a>(&'a self, source: CallSource<'a>, now: Timestamp) -> PeerFuture<'a> {

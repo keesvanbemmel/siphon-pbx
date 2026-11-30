@@ -639,6 +639,36 @@ pub async fn release(
     Ok(released > 0)
 }
 
+/// Release, as `lost`, the `used` token spent for the call with browser Call-ID `sip_call_id` on `node`, and
+/// return how many rows that was (0 or 1). For a call siphon-sip handed back after siphon-pbx restarted and
+/// that this process refused because no state for it survives a restart: the process that spent the token
+/// is gone, so its row would otherwise hold the organisation's concurrency slot until startup reconcile or
+/// the leader's sweep reached it (after a crash, not before its instance stops beating).
+///
+/// Looked up by the Call-ID alone and only among this node's rows, so another call's token is never touched,
+/// and the `state = 'used'` guard makes the release happen once however many paths try it.
+pub async fn release_refused_reattach(
+    database: &Database,
+    node: &NodeId,
+    sip_call_id: &str,
+    now: jiff::Timestamp,
+) -> Result<u64> {
+    let connection = database.get().await?;
+    Ok(connection
+        .execute(
+            "UPDATE web_call_tokens
+             SET state = 'released', released_at = $1, release_reason = $2
+             WHERE state = 'used' AND sip_call_id = $3 AND node_id = $4",
+            &[
+                &time::system_time(now),
+                &Release::Lost.as_str(),
+                &sip_call_id,
+                &node.as_str(),
+            ],
+        )
+        .await?)
+}
+
 /// The SQL condition that a `used` row's call has no running process behind it. A row that names its
 /// process (`instance_id`) is orphaned when that process is not a live member. A row from a release that did
 /// not record one is judged by its node id as it always was. **Never by the node id of a row that names its

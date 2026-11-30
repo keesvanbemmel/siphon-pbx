@@ -26,9 +26,13 @@ calls and drives them with verbs (answer, play, dial, bridge, transfer, stream t
 receiving events (digits, answers, hang-ups). siphon-pbx is such an application, and the control plane
 is its only interface to siphon-sip. That choice is deliberate:
 
-- **Calls survive a PBX restart.** The control plane keeps a disconnected controller's calls up for a
-  grace period and hands them back on reconnect (`resync`), so upgrading or restarting siphon-pbx does
-  not drop anyone.
+- **Only some calls survive a PBX restart.** The control plane keeps a disconnected controller's calls up
+  for a grace period and hands them back on reconnect (`resync`). siphon-pbx re-owns the calls it placed
+  itself and the recording sessions it took, whose state is in the channel's variables. A flow call, a
+  web call included, is ended with a 500: the handover says which call it is and not where its flow had
+  got to, and siphon-pbx keeps no such state. A web call's token is released at that moment. An upgrade
+  therefore drains the old process first (see Rolling upgrades), and a plain restart ends the calls in
+  progress.
 - **What ships is what runs.** siphon-sip runs from its stock release image. The PBX exercises exactly
   the control plane every other controller uses, and every gap it finds is fixed there, for all of them.
 - **Releases are independent.** siphon-pbx is pinned to the protocol, not to a build of siphon-sip.
