@@ -41768,7 +41768,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122, 123, 124,
+            122, 123, 124, 125,
         ]
     );
     drop(connection);
@@ -42170,7 +42170,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         report.applied,
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
-            123, 124
+            123, 124, 125
         ]
     );
     assert_eq!(report.schema_version, latest_version());

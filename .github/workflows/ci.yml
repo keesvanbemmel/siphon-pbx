@@ -67,7 +67,7 @@ jobs:
           crates/siphon-pbx-flow/src/executor.rs 5097 # the flow executor, one function per block kind
           crates/siphon-pbx-core/src/siphon_sip.rs 3181 # renders siphon-sip configuration, one section per feature
           crates/siphon-pbx-control/src/resolve.rs 2458 # grew by accretion; split pending (+11: the spending process on the web-call method; +74: the stranger gate over WebSocket, the gate every call passes, now shared with web calls, and their two trait methods; the rest is in resolve/web_calls.rs)
-          crates/siphon-pbx-core/src/voice_bots.rs 2553 # grew by accretion; split pending (+206: the operator's by-name write with its authority and one-bot rule)
+          crates/siphon-pbx-core/src/voice_bots.rs 2553 # grew by accretion; split pending (+206: the operator by-name write with its authority and one-bot rule)
           crates/siphon-pbx-core/src/config.rs 2120 # one field per setting (+11: the turn section field, wiring and variables; the rest is in turn_config.rs)
           crates/siphon-pbx-control/src/live.rs 1914 # grew by accretion; split pending (+6: a web call takes the media profiles of a registered browser)
           crates/siphon-pbx-core/src/trunks.rs 1871 # grew by accretion (+25 for the lease hold served to siphon-sip, #417); split pending
@@ -78,7 +78,7 @@ jobs:
           crates/siphon-pbx-flow/src/sim.rs 1727 # the simulator, one arm per engine command
           crates/siphon-pbx-core/src/ai/providers.rs 1726 # grew by accretion; split pending
           crates/siphon-pbx-control/src/originate.rs 1688 # grew by accretion; split pending (+2: a placed call carries no web call)
-          crates/siphon-pbx-api/src/lib.rs 1622 # the route table (+4: the ice-servers route and its state field; +17: the web-call routes; +14: the websocket origin routes, one pair for the organisation and one for the operator; +14: the operator's voice bot routes)
+          crates/siphon-pbx-api/src/lib.rs 1622 # the route table (+4: the ice-servers route and its state field; +17: the web-call routes; +14: the websocket origin routes, one pair for the organisation and one for the operator; +14: the operator voice bot routes)
           crates/siphon-pbx-core/src/extensions.rs 1561 # grew by accretion; split pending
           '
           status=0
