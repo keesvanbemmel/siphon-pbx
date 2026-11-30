@@ -147,7 +147,9 @@
 #                                      answering is `no_answer` with the caller still at the bot; an
 #                                      unlisted name and a number with "any number" off are each 403
 #                                      with their reason; a number with it on goes out through the outbound
-#                                      flow's trunk and number to a carrier, audio all four ways; a REFER
+#                                      flow's trunk and number to a carrier, audio all four ways; a number
+#                                      that is one of the organisation's own extensions rings that phone
+#                                      instead and places nothing out; a REFER
 #                                      the caller's side declines is `refused` and the caller stays
 #   a voice bot's warm transfer      the caller is taken off the bot and hears the hold prompt looping; the
 #                                      same bot consults the destination on a `kind: consult` session told the
@@ -8911,6 +8913,38 @@ jq -e '.outcome == {outcome: "transferred", to: "+15550118", mode: "cold"}
   and (.trace | any(.step == "transfer" and .to == "+15550118" and .verdict == "completed"))' \
   <<<"$record" >/dev/null || fail "the call a bot transferred to a number was kept as $record"
 bot_transfers_audited "$call_id" '[["transfer.completed", "+15550118 (cold)"]]'
+
+# ── 4b. A number that is one of the organisation's own extensions, with "any number" still on and the
+# outbound flow still in place (so a call out WOULD be possible): the extension's phone rings and answers,
+# as it does for a desk phone's dial, and nothing is placed out. The number above is the positive control:
+# the same setting sends an outside number through the outbound flow.
+phone_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5140 -mi "$stack_address" -mp 6240 \
+  -m 1 -timeout 120s)"
+start_transfer_bot "$(jq -cn --arg desk "$bot_desk" '[{number: $desk, mode: "cold"}]')"
+call_id="e2e-bot-own-extension-$run@example.invalid"
+transfer_bot_call invite_transferred_uac.xml 5141 6244 "$call_id" || {
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$phone_container" 2>&1 | tail -n 40 >&2
+  docker logs "$bot_container" 2>&1 | tail -n 20 >&2
+  docker rm --force "$phone_container" >/dev/null 2>&1 || true
+  fail "a voice bot's transfer to a number that is an extension did not move the caller onto its phone"
+}
+phone_passed "$phone_container" "the extension a voice bot transferred a caller to by its number"
+docker rm --force "$phone_container" >/dev/null 2>&1 || true
+seen="$(transfer_bot_saw "$call_id")"
+jq -e '.transfers[0].status == 200 and .transfers[0].body.outcome == "completed"
+  and .closed_by_engine == true' <<<"$seen" >/dev/null ||
+  fail "the bot's transfer to an extension's number did not complete: $seen"
+record="$(call_record "$call_id")"
+jq -e --arg desk "$bot_desk" '.outcome == {outcome: "transferred", to: $desk, mode: "cold"}
+  and (.trace | any(.step == "transfer" and .to == $desk and .verdict == "completed"))
+  and (.legs | length == 1 and .[0].extension_number == $desk and .[0].outcome == "answered")' \
+  <<<"$record" >/dev/null || fail "the call a bot transferred to an extension's number was kept as $record"
+bot_transfers_audited "$call_id" "$(jq -cn --arg desk "$bot_desk" '[["transfer.completed", "\($desk) (cold)"]]')"
+
 api_call PUT /organisation/outbound-flow \
   "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null
 transfer_settings false >/dev/null

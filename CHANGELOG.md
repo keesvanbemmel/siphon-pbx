@@ -30,6 +30,7 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **A voice bot's transfer to a number that is one of the organisation's own extensions rings that extension.** It used to leave through the outbound flow as an outside call. With "any number" on, a number the bot names that is an extension's number (exact digits, as a desk phone dials it; emergency numbers and `+` forms excluded) now rings the extension beside the bot, and an extension on do-not-disturb refuses the transfer (`extension_unavailable`). A DID still goes through the outbound flow, and with "any number" off nothing changes. Extension forwards are not read by a transfer's ring, as for a named extension destination.
 - **`operator-create` pulls the released image like every other one-shot.** It named the local tag and carried its own build
   section, so the first step of the documented bootstrap built siphon-pbx from source on a host that runs released images.
   The build layer now builds it alongside the others.
