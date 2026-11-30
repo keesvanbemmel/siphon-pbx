@@ -84,7 +84,7 @@
 	# HTTPS and TURN over TLS (`turns:`) on 443 (docker-compose.turns.yml). This server owns 443: it terminates
 	# the TLS with the name's own certificate, tells a TURN stream from HTTP by its first bytes, and sends the
 	# rest to the plain site below, on loopback, with a PROXY v2 header naming the client. See siphon-pbx's
-	# caddy module for why, and for what the hop to siphon-rtp does not carry.
+	# caddy module for why, and for the PROXY v2 header on the hop to siphon-rtp.
 		:443 {
 			route {
 				tls {
@@ -96,6 +96,7 @@
 					@stun regexp `(?s)^[\x00\x01]...\x21\x12.\x42` 8
 					route @stun {
 						proxy {
+							proxy_protocol v2
 							upstream {$SIPHON_PBX_TURN_TLS_UPSTREAM:siphon-pbx:3478}
 						}
 					}

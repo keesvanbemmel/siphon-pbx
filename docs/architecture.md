@@ -460,7 +460,7 @@ parser failed.
 | --- | --- | --- |
 | siphon-pbx | a JSON `fmt` layer on stdout: `timestamp`, `level`, `target`, `fields` (the message is `fields.message`), `span` and `spans` | the process, at start |
 | siphon-sip | `log.format: json` in the rendered `siphon.yaml`; `pretty` renders no `log` block, so the file of a deployment that never set the knob is byte for byte what it was | init-telephony; applied on a restart, which apply-telephony does |
-| siphon-rtp | nothing: **it has no JSON option** at the pinned version (0.30.1). Its `init_tracing` installs the plain `fmt` subscriber and takes no flag, config key or variable for the format. Its lines stay text until that is added upstream | |
+| siphon-rtp | nothing: **it has no JSON option** at the pinned version (0.30.3). Its `init_tracing` installs the plain `fmt` subscriber and takes no flag, config key or variable for the format. Its lines stay text until that is added upstream | |
 
 The console's log view is unchanged either way: siphon-pbx's in-memory ring is a separate layer that sees
 the same events, and siphon-sip's retained log is read over its admin API, which does not depend on its
@@ -1840,7 +1840,7 @@ candidate draws its port from the media window, so a relayed call takes more of 
 proxy on each organisation's own host (`SIPHON_PBX_TURN_TLS`): the node registers a placeholder URI that each answer
 fills in with the host the browser opened its WebSocket on, and the render makes Caddy's 443 a layer4 server that
 terminates the TLS with that host's certificate, sends a STUN stream (told by its first eight bytes) to siphon-rtp's
-TURN TCP listener with no PROXY header at 0.30.1, and everything else to the HTTPS site on loopback behind a PROXY v2
+TURN TCP listener behind a PROXY v2 header naming the browser (siphon-rtp 0.30.3 reads it from the proxy address only), and everything else to the HTTPS site on loopback behind a PROXY v2
 header. The turns-only layer starts no UDP listener and publishes nothing on 3478.
 
 ## Web calls: a browser calling in on a single-use token

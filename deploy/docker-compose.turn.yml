@@ -75,6 +75,12 @@ services:
       - 0.0.0.0:3478
       - --turn-relay-ip
       - ${SIPHON_PBX_SIP_ADDRESS:?set SIPHON_PBX_SIP_ADDRESS to the address phones and trunks reach this machine at}
+    environment:
+      # The other nodes' media the relay may also reach, "<ip>:<port-min>-<port-max>,..." (each node's advertised
+      # media address and its window, this node's own included: that is harmless). Blank is unset, and siphon-rtp
+      # then relays to its own media only. A malformed entry stops siphon-rtp at start-up: see
+      # docs/configuration.md, SIPHON_PBX_TURN_CLUSTER_PEERS.
+      SIPHON_RTP_TURN_CLUSTER_PEERS: ${SIPHON_PBX_TURN_CLUSTER_PEERS:-}
 
   siphon-pbx:
     environment:

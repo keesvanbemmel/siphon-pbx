@@ -22,12 +22,15 @@
 #   and everything else, with the client's address in a PROXY header, to the HTTPS site, which is then a plain
 #   HTTP one on loopback. Same-host HTTPS, WSS and the console are served as before, over HTTP/2 or HTTP/1.1.
 # - Nothing else is published: 443 is the proxy's own port. Keep it open to everyone; 80 too, for certificates.
-# - siphon-rtp 0.30.1 does not read a PROXY header on its TURN listener, so Caddy sends none to it and siphon-rtp
-#   sees the proxy as every browser's address. To turn it on once siphon-rtp reads one, two lines change
-#   together: `proxy_protocol v2` in the proxy block of the render's STUN route (siphon-pbx's caddy module), and
-#   `--turn-proxy-protocol-from` naming the proxy's address in docker-compose.turn.yml's siphon-rtp command.
-# - Cross-node relay (a node relaying to another node's media) is not here: it needs siphon-rtp's
-#   `--turn-cluster-peers`, which lands with its own setting when siphon-rtp 0.30.3 is pinned.
+# - Caddy writes a PROXY protocol v2 header in front of the STUN stream it sends to siphon-rtp, so siphon-rtp
+#   (0.30.3) takes the browser's own address for the allocation, its nonce binding, its limits and its logs, and
+#   not the proxy's. siphon-rtp honours that header only from the proxy: SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM below
+#   is the proxy's one address (a /32), the fixed one docker-compose.tls.yml gives it, and a connection from
+#   anywhere else is never parsed for a header, so no client can choose the address it is accounted under. The
+#   proxy and that setting change together or not at all: a proxy that sends a header to an engine that does not
+#   expect one, or the reverse, closes the connection.
+# - Cross-node relay (a node relaying to another node's media) is SIPHON_PBX_TURN_CLUSTER_PEERS, set in
+#   docker-compose.turn.yml (docs/configuration.md).
 #
 # **Adding this layer recreates siphon-pbx and init-proxy, and init-proxy loads the new render into the
 # running Caddy as it starts (a reload, not a restart; a render Caddy refuses fails the `up` with its reason and
@@ -45,3 +48,7 @@ services:
   siphon-pbx:
     environment:
       SIPHON_PBX_TURN_TLS: "true"
+
+  siphon-rtp:
+    environment:
+      SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM: ${SIPHON_PBX_TLS_PROXY_ADDRESS:-172.29.250.10}/32

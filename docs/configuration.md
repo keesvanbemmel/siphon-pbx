@@ -776,14 +776,29 @@ optional port and an optional `?transport=udp` or `?transport=tcp`. In YAML a li
 - Default: unset; in turn, the relay on `SIPHON_PBX_SIP_ADDRESS` and `SIPHON_PBX_TURN_PORT`, over UDP and over
   TCP. Layers: turn. Read by: siphon-pbx. On change: siphon-pbx restarts.
 
+### `SIPHON_PBX_TURN_CLUSTER_PEERS`
+The other nodes' media the relay may also reach, for a deployment whose TURNS name resolves to several nodes: a browser's
+allocation can land on a node that does not hold its call's media, and siphon-rtp's default (`--turn-peers own-media`)
+refuses that with a 403 on CreatePermission. Comma-separated `<ip>:<port-min>-<port-max>` entries, each node's advertised
+media address (`SIPHON_PBX_SIP_ADDRESS`) and its media window, this node's own included (harmless, so one value can be
+shared by every node). An IP or CIDR with no range takes this node's own window. Passed to siphon-rtp as
+`SIPHON_RTP_TURN_CLUSTER_PEERS`. Blank or whitespace is unset: the relay reaches its own media only, and siphon-rtp starts
+normally. Entries are trimmed. siphon-rtp refuses to start on an empty element or a trailing comma, a hostname (an
+address only), port 0, a minimum above the maximum, a network wider than an IPv4 /16 or an IPv6 /48, and a non-empty list
+beside `--turn-peers denylist`. A relayed packet is checked against the entry's address and its port range, so listing a
+node opens none of its other ports.
+- Default: unset. Layers: turn, turn-host, turns-only, turns-only-host. Read by: siphon-rtp, through compose. On change:
+  siphon-rtp restarts.
+
 ### `SIPHON_PBX_TURN_TLS`
 `true` serves `turns:` (TURN over TLS) on every organisation's own host, on the port its WebSocket address uses (443):
 a browser is handed `turns:<the host it opened /sip on>:443?transport=tcp`, filled in per answer (the ice-servers
 route and a web call's token answer), beside any `SIPHON_PBX_TURN_URIS`, or alone when that is blank, which is the
 turns-only layer. No name, DNS record or certificate of its own: the proxy's 443 becomes a layer4 server that
 terminates the TLS with the host's own certificate, sends a STUN/TURN stream to siphon-rtp's TURN listener on 3478
-(no PROXY header: siphon-rtp 0.30.1 reads none there) and everything else to the HTTPS site on loopback behind a
-PROXY v2 header. Needs `SIPHON_PBX_TURN_SECRET_FILE`. Keep 443/tcp open; in the turns-only layer 3478 is neither
+behind a PROXY v2 header naming the browser (siphon-rtp 0.30.3 reads it from the proxy's address only, set by the
+layer, so its allocation, limits and logs carry the browser's own address) and everything else to the HTTPS site on
+loopback behind a PROXY v2 header. Needs `SIPHON_PBX_TURN_SECRET_FILE`. Keep 443/tcp open; in the turns-only layer 3478 is neither
 published nor listening on UDP. YAML: `turn.tls`.
 - Default: `false`; `true` in turns and turns-only. Layers: turns, turns-only. Read by: siphon-pbx and init-proxy.
   On change: siphon-pbx restarts and the proxy takes a new render.
