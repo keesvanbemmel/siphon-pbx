@@ -593,15 +593,15 @@ pub fn router(state: AppState) -> Router {
         // sealing and the audit entry are the organisation route's own, as the operator.
         .route(
             "/operator/organisations/{id}/voice-bots",
-            get(routes::voice::operator_list_bots),
+            get(routes::operator_voice_bots::list),
         )
         .route(
             "/operator/organisations/{id}/voice-bots/by-name/{name}",
-            put(routes::voice::operator_put_bot),
+            put(routes::operator_voice_bots::put),
         )
         .route(
             "/operator/organisations/{id}/voice-bots/{bot_id}",
-            delete(routes::voice::operator_delete_bot),
+            delete(routes::operator_voice_bots::delete),
         )
         // An organisation's extensions, which a provisioning system sets from its own records, by number, and the
         // SIP credential each phone registers with. Written into the organisation's own audit log as the operator.
