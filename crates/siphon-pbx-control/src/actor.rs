@@ -48,6 +48,9 @@ use crate::recordings::{self, Recordings};
 use crate::resolve::{FlowResolver, Peer, Resolution, TeamsReach};
 use crate::unroutable::{self, UnroutableCalls};
 
+mod translation;
+use translation::TranslationCall;
+
 /// What siphon-sip is told a dropped call was dropped for. It reaches its log and its CDR, which
 /// records the call as ended by the control plane with no response code.
 const UNSOLICITED: &str = "unsolicited";
@@ -223,6 +226,33 @@ pub enum CallInput {
         /// transcript with holes in it is explained by this and by nothing else on the call.
         frames_dropped: u64,
     },
+    /// A leg of the call was replaced and the new party is bridged: a REFER-driven transfer completing.
+    /// siphon-sip publishes this and **no** `ChannelBridged` for it, and it detaches a split before it
+    /// re-bridges, so it is what says the translator has to be asked for again.
+    PeerReplaced {
+        /// The SIP Call-ID of the leg that took the replaced party's place.
+        target_sip_call_id: String,
+    },
+    /// The media engine has the translator's socket open and has split the call: both parties now speak to
+    /// and hear only the translator. Not a flow event: the flow was told the translation started when the
+    /// verb was accepted.
+    TranslationStarted {
+        stream_id: String,
+        /// Which party is on which channel, as the engine itself names them.
+        channels: Vec<siphon_control_client::proto::sip::WsSplitChannel>,
+    },
+    /// The split ended. **`isolated` is the whole of what this input is for**: after every end but
+    /// `detached` and `call_deleted` the parties are still cut off from each other and the call is silent
+    /// until the split is stopped, which is the actor's to do at once.
+    TranslationEnded {
+        /// The split this ended, as `TranslationStarted` named it. A transfer replaces the engine call, so an
+        /// end can arrive for a split that is no longer the call's current one, after the next has started.
+        stream_id: String,
+        /// The engine's own reason, verbatim: `detached`, `ws_closed`, `ws_stopped`, `ws_error`,
+        /// `call_deleted`, `renegotiated` or `restored`.
+        reason: String,
+        isolated: bool,
+    },
     /// The queue the caller is waiting in asks for its hold music, which plays until something stops it.
     QueueHoldMusic { prompt: PromptId },
     /// Interrupt the hold music with an announcement and then resume it.
@@ -344,6 +374,10 @@ pub struct Services {
     /// a transcript arrives after the call has ended, so a session held in memory would be gone exactly
     /// when it was needed. See `siphon_pbx_core::transcribers`.
     pub transcription: Arc<dyn crate::transcription::Transcription>,
+    /// Where a translated call's two parties go, and the session that names the call and its parties to the
+    /// translator. A row for the same reason a transcription session is: the translator reads its brief
+    /// from another process.
+    pub translation: Arc<dyn crate::translation::Translation>,
     /// The queues running in this process. Shared across every call's actor, because a queue is shared
     /// by every caller in its line and every agent staffing it — the one piece of flow state that is not
     /// one call's own. See [`crate::queues`].
@@ -1194,6 +1228,8 @@ pub(crate) async fn run_flow(
         answered: false,
         answered_at: None,
         bridged: false,
+        transferred_to: None,
+        pair_formed_without_a_bridge_event: false,
         ended_as_reported: None,
         bot_had_the_last_word: false,
         anchored: false,
@@ -1204,6 +1240,7 @@ pub(crate) async fn run_flow(
         dialling: None,
         recording: None,
         media: MediaIntents::default(),
+        translation: None,
         voice: None,
         prepared: None,
         bot_attached: false,
@@ -1466,6 +1503,33 @@ pub(crate) async fn run_flow(
                         }
                         continue;
                     }
+                    // The split is running: both parties now speak to and hear only the translator. Recorded
+                    // against the session so the translator's brief can say which party is on which channel,
+                    // and the start of the stretch kept so the call's record can say how long it was
+                    // translated. Not a flow event.
+                    // A transfer completed and the survivor is bridged to somebody new. Nothing for the flow:
+                    // what it means for the call is that a split siphon-sip took down has to be asked for again.
+                    Some(CallInput::PeerReplaced { ref target_sip_call_id }) => {
+                        calling
+                            .start_the_split_after_a_replacement(target_sip_call_id, services)
+                            .await;
+                        continue;
+                    }
+                    Some(CallInput::TranslationStarted { ref stream_id, ref channels }) => {
+                        calling.translation_started(stream_id, channels, services).await;
+                        continue;
+                    }
+                    // The split ended. **An end that leaves the call isolated is acted on at once**, because
+                    // until the split is stopped neither party can hear the other: the actor sends the
+                    // detach before anything else is read. Only a detach that cannot be sent reaches the
+                    // flow, as the failure that ends the call with a cause rather than leaving a line
+                    // that is open and silent.
+                    Some(CallInput::TranslationEnded { ref stream_id, ref reason, isolated }) => {
+                        match calling.translation_ended(stream_id, reason, isolated, services).await {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
                     // ── the queue this caller is waiting in ─────────────────────────────────────
                     //
                     // None of these is a flow event: the queue is not a step the executor is driving but
@@ -1573,6 +1637,7 @@ pub(crate) async fn run_flow(
         // executor's own wait for the media path, which fires before the first prompt, and a dial's answer
         // is the event in hand.
         calling.start_a_waiting_copy().await;
+        calling.start_the_split_at_the_answer(services).await;
         let commands = executor.handle(services.clock.now(), event, directory.as_ref());
         calling
             .carry_out(
@@ -1772,6 +1837,13 @@ struct Calling<'a> {
     /// the call one of two parties' rather than certainly the caller's. Never goes back to false: a bridge
     /// that forms ends with the call.
     bridged: bool,
+    /// The extension a transfer handed the caller to, once one has. A transfer's leg is placed by siphon-sip
+    /// and is not one of this call's branches, so [`Legs::answered_extension`] still names the phone that
+    /// transferred; this is what names the party the caller is talking to now.
+    transferred_to: Option<String>,
+    /// Set by a dial's answer when no `ChannelBridged` will follow it, and taken by the call's loop, which
+    /// then starts what the call asked to have attached to a pair that now exists.
+    pair_formed_without_a_bridge_event: bool,
     /// Who siphon-sip's own end of the call says ended it, read from the `StasisEnd` this actor received.
     /// `None` while the call ends some other way, which is the flow's own hang-up.
     ended_as_reported: Option<EndedBy>,
@@ -1803,6 +1875,10 @@ struct Calling<'a> {
     /// What this call has asked the media engine to attach to its audio, and what has to be asked for
     /// again when the engine's session for the call is replaced. See [`crate::media_intent`].
     media: MediaIntents,
+    /// What this call knows about its translation, once a Translate step has opened a session: who the
+    /// parties are, how long it has run and why it last stopped. The attachment itself is
+    /// [`MediaIntents::translation`], re-applied at every bridge; this is the call's own account of it.
+    translation: Option<TranslationCall>,
     /// The voice session open for the block now running, while one is. Closed as soon as the flow leaves
     /// that block, so a late report names nothing.
     voice: Option<ActiveVoice>,
@@ -2479,6 +2555,7 @@ impl Calling<'_> {
             voice_bots: voice_bots.to_vec(),
             web_call: self.call_facts.web_call.clone(),
             recorded_parts,
+            translation: self.translation_record(services.clock.now()),
         }
     }
 
@@ -2915,7 +2992,14 @@ impl Calling<'_> {
             .accept_refer_to_aor(aor.clone(), presented)
             .await
         {
-            Ok(()) => None,
+            Ok(()) => {
+                // When the caller is the party that stays, the extension is who they are now talking to, which
+                // is what a translated call's brief has to name once the pair is split again.
+                if !self.caller_number.is_empty() && survivor.0 == self.caller_number {
+                    self.transferred_to = Some(extension.as_str().to_owned());
+                }
+                None
+            }
             Err(error) => {
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
@@ -3972,6 +4056,12 @@ impl Calling<'_> {
     /// Named against the phone that actually answered when the control plane says which — a ring group
     /// answered by its third phone used to be recorded against its first.
     fn answer_event(&mut self) -> Event {
+        // A dial that answers a caller nothing had answered is a connecting one, and siphon-sip publishes
+        // no `ChannelBridged` for it: its answer is the only moment the pair exists. A bridging dial (the
+        // caller already anchored) is followed by that event, which is what puts attachments back.
+        if !self.dial_answer_reported {
+            self.pair_formed_without_a_bridge_event = !self.anchored;
+        }
         self.answered = true;
         self.bridged = true;
         self.dial_answer_reported = true;
@@ -4134,6 +4224,11 @@ impl Calling<'_> {
             // real part of the call.
             self.media.recording_part_finished(&id, 0);
         }
+        // Who answered is known by now (`DialAnswered` precedes `ChannelBridged`), so the translator's
+        // session is told before the split that brings it to the translator is asked for.
+        if self.media.translation.is_some() {
+            self.prepare_the_translation(services).await;
+        }
         let outcomes = self
             .media
             .reattach(
@@ -4160,14 +4255,24 @@ impl Calling<'_> {
                     "the copy of the call's audio is running again now the two parties are joined, so \
                      the transcript covers the conversation and not only what came before it"
                 ),
-                media_intent::Reattached::Lost { what, reason } => tracing::error!(
+                media_intent::Reattached::Translation => tracing::info!(
                     sip_call_id = self.sip_call_id,
-                    what,
-                    reason,
                     anchored,
-                    "the call was bridged and this could not be attached to it again; the rest of the \
-                     call is not covered"
+                    "the call was bridged and its two parties are handed to the translator"
                 ),
+                media_intent::Reattached::Lost { what, reason } => {
+                    tracing::error!(
+                        sip_call_id = self.sip_call_id,
+                        what,
+                        reason,
+                        anchored,
+                        "the call was bridged and this could not be attached to it again; the rest of the \
+                         call is not covered"
+                    );
+                    if what == "the translation of the call" {
+                        self.translation_refused();
+                    }
+                }
             }
         }
     }
@@ -4426,7 +4531,8 @@ impl Calling<'_> {
                     // A tee answered beside it, or nothing answered at all. Neither is the recording's
                     // own answer, and reading one as the other would report a recording that never
                     // started as running.
-                    Some(media_intent::Reattached::Tee) | None => {
+                    Some(media_intent::Reattached::Tee | media_intent::Reattached::Translation)
+                    | None => {
                         tracing::error!(
                             sip_call_id = self.sip_call_id,
                             "nothing answered for the call's recording"
@@ -5254,24 +5360,19 @@ impl Calling<'_> {
                 self.start_transcription(summarise, executor, services, directory, tenant)
                     .await
             }
-            // Cannot happen on a live call in this release, because publishing a flow with a Translate
-            // step is refused. If one gets here anyway, say so and take the step's `failed` port: never
-            // answer as though the call were being translated.
-            Action::StartTranslation => {
-                tracing::error!(
-                    sip_call_id = self.sip_call_id,
-                    "translation is not available on live calls in this release: a flow with a \
-                     Translate step reached a live call, which publishing should have refused; the \
-                     step takes its failed port and the call is NOT being translated"
-                );
-                Step::Restart(executor.handle(
-                    services.clock.now(),
-                    Event::TranslationUnavailable {
-                        reason:
-                            "translation is not available on live calls in this release".to_owned(),
-                    },
+            Action::StartTranslation {
+                caller_language,
+                callee_language,
+            } => {
+                self.start_translation(
+                    caller_language,
+                    callee_language,
+                    executor,
+                    services,
                     directory,
-                ))
+                    tenant,
+                )
+                .await
             }
             // Nothing to take back if nothing took it. A bot that could not be reached, or one that
             // refused the call, leaves the flow asking all the same — it cannot know — and asking the
@@ -6251,7 +6352,9 @@ impl Calling<'_> {
                 );
                 self.media.tee = None;
             }
-            Some(media_intent::Reattached::Recording { .. }) => {}
+            Some(
+                media_intent::Reattached::Recording { .. } | media_intent::Reattached::Translation,
+            ) => {}
         }
     }
 
@@ -8028,6 +8131,15 @@ impl Calling<'_> {
                     reason: "unexpected media tee notification".to_owned(),
                 }
             }
+            // The same for a translation: its start and end are handled where they arrive, and an end
+            // that leaves the call isolated is acted on there, never by the flow.
+            Some(
+                CallInput::PeerReplaced { .. }
+                | CallInput::TranslationStarted { .. }
+                | CallInput::TranslationEnded { .. },
+            ) => Event::CommandFailed {
+                reason: "unexpected translation notification".to_owned(),
+            },
             // Everything a queue asks of a caller is carried out where it arrives, beside the flow — the
             // arms above this in `run` intercept all four unconditionally. Reaching here is therefore an
             // invariant broken rather than something to absorb, and loud for the same reason the two
@@ -8754,6 +8866,14 @@ pub(crate) mod tests {
                 fails: false,
                 opened: Mutex::new(Vec::new()),
             }),
+            translation: Arc::new(FakeTranslation {
+                endpoint: None,
+                fails: false,
+                holders: Vec::new(),
+                opened: Mutex::new(Vec::new()),
+                callees: Mutex::new(Vec::new()),
+                channels: Mutex::new(Vec::new()),
+            }),
             queues: Arc::new(crate::queues::Queues::new(
                 Arc::new(FakeQueueDirectory {
                     directory: queue_directory(&[], false),
@@ -9200,6 +9320,11 @@ pub(crate) mod tests {
         /// stretches one transcript rather than two.
         AttachTee(String),
         DetachTee,
+        /// Both parties handed to the translator at this address, at this rate. The address is carried
+        /// because the session token is in it, and the same token either side of a re-bridge is what
+        /// keeps one brief for one conversation.
+        AttachSplit(String, u32),
+        DetachSplit,
         /// A prompt started looping until something stops it, which is a queue's hold music and nothing
         /// else. Its own verb rather than a flag on [`Verb::Play`], because the two are the whole
         /// difference between music a caller hears for three minutes and one pass of it followed by
@@ -9358,6 +9483,15 @@ pub(crate) mod tests {
         /// What the media engine says once a tee is attached, delivered as this call's inputs: the
         /// `WsTeeStarted` / `WsTeeEnded` pair, in the order the rail sends them.
         after_tee: Vec<Vec<CallInput>>,
+        /// Where the organisation's translator is. `None` is an organisation that has none, which is the
+        /// ordinary state and makes a Translate step take its failed port.
+        translator: Option<&'static str>,
+        /// The translator is configured but a session cannot be opened for it (the database is away).
+        translator_fails: bool,
+        attach_split: Option<VerbError>,
+        detach_split: Option<VerbError>,
+        /// The users who hold extensions, as (extension, name, spoken language).
+        holders: Vec<(&'static str, &'static str, Option<&'static str>)>,
         /// How `cancel_dial` answers. `None` accepts it, which is the ordinary case; the two refusals
         /// worth scripting are a phone that has already answered and is being bridged, and a dial that
         /// ended by itself a moment ago — both of which leave the ring's own outcome to settle what
@@ -9518,6 +9652,8 @@ pub(crate) mod tests {
         attach_tee: Result<(), VerbError>,
         detach_tee: Result<(), VerbError>,
         after_tee: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
+        attach_split: Result<(), VerbError>,
+        detach_split: Result<(), VerbError>,
         cancel_dial: Result<(), VerbError>,
         cancelled_dial_reports: Mutex<std::collections::VecDeque<Vec<CallInput>>>,
         /// The live session store, so the brief each bot was handed can be read the moment it is dialled:
@@ -9599,6 +9735,8 @@ pub(crate) mod tests {
                 attach_tee: plan.attach_tee.clone().map_or(Ok(()), Err),
                 detach_tee: plan.detach_tee.clone().map_or(Ok(()), Err),
                 after_tee: Mutex::new(plan.after_tee.clone().into()),
+                attach_split: plan.attach_split.clone().map_or(Ok(()), Err),
+                detach_split: plan.detach_split.clone().map_or(Ok(()), Err),
                 cancel_dial: plan.cancel_dial.clone().map_or(Ok(()), Err),
                 cancelled_dial_reports: Mutex::new(plan.after_cancel.clone().into()),
                 sessions: None,
@@ -10133,6 +10271,31 @@ pub(crate) mod tests {
             Box::pin(async move { result })
         }
 
+        fn attach_split(&self, ws_uri: String, sample_rate: u32) -> VerbFuture<'_> {
+            // **As strict as the wire**: the engine refuses a split on a call with no second party
+            // (`ws-split-not-answered`), so a dial has to have been placed first.
+            let two_parties = self
+                .verbs()
+                .iter()
+                .any(|verb| matches!(verb, Verb::Dial(..) | Verb::DialOut(..)));
+            self.record(Verb::AttachSplit(ws_uri, sample_rate));
+            let result = if !two_parties {
+                Err(VerbError::Refused {
+                    code: "InvalidState".to_owned(),
+                    message: "ws-split-not-answered".to_owned(),
+                })
+            } else {
+                self.attach_split.clone()
+            };
+            Box::pin(async move { result })
+        }
+
+        fn detach_split(&self) -> VerbFuture<'_> {
+            self.record(Verb::DetachSplit);
+            let result = self.detach_split.clone();
+            Box::pin(async move { result })
+        }
+
         fn dial(
             &self,
             targets: Vec<RingTarget>,
@@ -10400,6 +10563,156 @@ pub(crate) mod tests {
                 Ok(Some(format!(
                     "{endpoint}?call={{call_id}}&session=session-for-{sip_call_id}"
                 )))
+            })
+        }
+    }
+
+    /// Where the organisation's translator is, who holds which extension, and what a call's actor told the
+    /// session as it learnt it. Records rather than only answers, because what the brief will say is exactly
+    /// what these writes put in it.
+    struct FakeTranslation {
+        endpoint: Option<&'static str>,
+        fails: bool,
+        holders: Vec<(&'static str, &'static str, Option<&'static str>)>,
+        /// Every session opened, as (the call it names, the caller's language).
+        opened: Mutex<Vec<(String, String)>>,
+        /// Every callee the session was told of.
+        callees: Mutex<Vec<siphon_pbx_core::translation_sessions::Party>>,
+        /// Every write of the channel mapping, `None` being the clear before a split is asked for again.
+        channels: Mutex<Vec<Option<Vec<siphon_pbx_core::translation_sessions::Channel>>>>,
+    }
+
+    /// What a call's actor told the translation session, as the test reads it back.
+    struct TranslationSeen {
+        /// Every session opened, as (the call it names, the caller's language).
+        sessions: Vec<(String, String)>,
+        /// Every callee the session was told of.
+        callees: Vec<siphon_pbx_core::translation_sessions::Party>,
+        /// Every write of the channel mapping, `None` being a clear.
+        channels: Vec<Option<Vec<siphon_pbx_core::translation_sessions::Channel>>>,
+    }
+
+    impl FakeTranslation {
+        fn for_plan(plan: &Plan) -> Self {
+            Self {
+                endpoint: plan.translator,
+                fails: plan.translator_fails,
+                holders: plan.holders.clone(),
+                opened: Mutex::new(Vec::new()),
+                callees: Mutex::new(Vec::new()),
+                channels: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn seen(&self) -> TranslationSeen {
+            TranslationSeen {
+                sessions: self.opened(),
+                callees: self.callees(),
+                channels: self.channel_writes(),
+            }
+        }
+
+        fn callees(&self) -> Vec<siphon_pbx_core::translation_sessions::Party> {
+            self.callees
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn channel_writes(
+            &self,
+        ) -> Vec<Option<Vec<siphon_pbx_core::translation_sessions::Channel>>> {
+            self.channels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        fn opened(&self) -> Vec<(String, String)> {
+            self.opened
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl crate::translation::Translation for FakeTranslation {
+        fn open<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            sip_call_id: &'a str,
+            caller: &'a siphon_pbx_core::translation_sessions::Party,
+        ) -> crate::translation::TranslationFuture<'a, Option<crate::translation::Opened>> {
+            Box::pin(async move {
+                if self.fails {
+                    return Err(siphon_pbx_core::Error::Invalid(
+                        "the database is away".to_owned(),
+                    ));
+                }
+                let Some(endpoint) = self.endpoint else {
+                    return Ok(None);
+                };
+                self.opened
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((sip_call_id.to_owned(), caller.language.clone()));
+                Ok(Some(crate::translation::Opened {
+                    ws_uri: format!(
+                        "{endpoint}?call={{call_id}}&session=session-for-{sip_call_id}"
+                    ),
+                    sample_rate: 16_000,
+                    token: format!("session-for-{sip_call_id}"),
+                }))
+            })
+        }
+
+        fn holder_of<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            number: &'a str,
+        ) -> crate::translation::TranslationFuture<
+            'a,
+            Option<siphon_pbx_core::translation_sessions::Holder>,
+        > {
+            Box::pin(async move {
+                Ok(self
+                    .holders
+                    .iter()
+                    .find(|(extension, ..)| *extension == number)
+                    .map(
+                        |(_, name, language)| siphon_pbx_core::translation_sessions::Holder {
+                            name: (*name).to_owned(),
+                            language: language.map(str::to_owned),
+                        },
+                    ))
+            })
+        }
+
+        fn callee_joined<'a>(
+            &'a self,
+            _token: &'a str,
+            callee: &'a siphon_pbx_core::translation_sessions::Party,
+        ) -> crate::translation::TranslationFuture<'a, ()> {
+            Box::pin(async move {
+                self.callees
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(callee.clone());
+                Ok(())
+            })
+        }
+
+        fn channels<'a>(
+            &'a self,
+            _token: &'a str,
+            channels: Option<&'a [siphon_pbx_core::translation_sessions::Channel]>,
+        ) -> crate::translation::TranslationFuture<'a, ()> {
+            Box::pin(async move {
+                self.channels
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(channels.map(<[_]>::to_vec));
+                Ok(())
             })
         }
     }
@@ -13033,64 +13346,918 @@ pub(crate) mod tests {
         assert_eq!(finished.transcription_sessions.len(), 1);
     }
 
-    /// A Translate step that somehow reaches a live call (publishing refuses a flow holding one) takes its
-    /// `failed` port and says why, instead of being swallowed or pretending to translate.
+    const TRANSLATOR: &str = "wss://translate.example.invalid/call";
+
+    /// A Translate step, then a ring group; `failed` goes to a prompt that is NOT a ring, so a call that took
+    /// it is told apart from one that did not.
+    fn translate_then_ring(
+        extensions: &[&str],
+        callee: siphon_pbx_flow::model::CalleeLanguage,
+    ) -> Flow {
+        flow(
+            vec![
+                node(
+                    "translate",
+                    Block::Translate(siphon_pbx_flow::model::Translate {
+                        caller_language: "en".parse().expect("language"),
+                        callee_language: callee,
+                    }),
+                ),
+                node(
+                    "desk",
+                    Block::RingGroup(siphon_pbx_flow::model::RingGroup {
+                        extensions: extensions.iter().map(|at| ExtensionId::from(*at)).collect(),
+                        strategy: siphon_pbx_flow::model::RingStrategy::All,
+                        timeout_secs: 20,
+                    }),
+                ),
+                node(
+                    "sorry",
+                    Block::Announcement(Announcement {
+                        prompt: PromptId::from("welcome"),
+                    }),
+                ),
+                node("bye", Block::HangUp),
+            ],
+            vec![
+                edge("inbound", port::NEXT, "translate"),
+                edge("translate", port::NEXT, "desk"),
+                edge("translate", port::FAILED, "sorry"),
+                edge("sorry", port::NEXT, "bye"),
+                edge("desk", port::NO_ANSWER, "bye"),
+                edge("desk", port::BUSY, "bye"),
+                edge("desk", port::UNAVAILABLE, "bye"),
+            ],
+        )
+    }
+
+    fn dutch() -> siphon_pbx_flow::model::CalleeLanguage {
+        siphon_pbx_flow::model::CalleeLanguage::Fixed {
+            language: "nl".parse().expect("language"),
+        }
+    }
+
+    /// A phone answers a ring that connects a caller nothing had answered: **no `ChannelBridged` follows**, because
+    /// siphon-sip publishes that only for a bridge. The answer is all the wire sends before the pair exists.
+    fn a_phone_answers_and_is_bridged() -> Vec<CallInput> {
+        vec![
+            branch_created("leg-1", "sip:201@office.test"),
+            branch_ended("leg-1", "sip:201@office.test", LegOutcome::Answered, 200),
+        ]
+    }
+
+    /// What the engine says when it has split the conversation: the caller's own dialog on channel 0, the
+    /// answering phone's on channel 1.
+    fn the_conversation_is_split() -> CallInput {
+        CallInput::TranslationStarted {
+            stream_id: "split-1".to_owned(),
+            channels: vec![
+                siphon_control_client::proto::sip::WsSplitChannel {
+                    channel: 0,
+                    party: "offerer".to_owned(),
+                    sip_call_id: Some("e2e-1@example.invalid".to_owned()),
+                },
+                siphon_control_client::proto::sip::WsSplitChannel {
+                    channel: 1,
+                    party: "answerer".to_owned(),
+                    sip_call_id: Some("b2b-leg-1@example.invalid".to_owned()),
+                },
+            ],
+        }
+    }
+
+    /// The split as siphon-sip 1.21.0 reports it for a dial that connects a caller nothing had answered: the
+    /// answerer's Call-ID is null (it fills it only for a bridged pair).
+    fn the_conversation_is_split_with_no_answerer_named() -> CallInput {
+        match the_conversation_is_split() {
+            CallInput::TranslationStarted {
+                stream_id,
+                mut channels,
+            } => {
+                channels[1].sip_call_id = None;
+                CallInput::TranslationStarted {
+                    stream_id,
+                    channels,
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn the_split_ended(reason: &str, isolated: bool) -> CallInput {
+        the_split_ended_for("split-1", reason, isolated)
+    }
+
+    fn the_split_ended_for(stream_id: &str, reason: &str, isolated: bool) -> CallInput {
+        CallInput::TranslationEnded {
+            stream_id: stream_id.to_owned(),
+            reason: reason.to_owned(),
+            isolated,
+        }
+    }
+
+    fn translated_call(connected: Vec<CallInput>) -> Plan {
+        Plan {
+            translator: Some(TRANSLATOR),
+            ring: Some(RingResult::Answered),
+            branches: a_phone_answers_and_is_bridged(),
+            while_connected: connected,
+            clock_step_ms: 10_000,
+            ..Plan::default()
+        }
+    }
+
+    fn splits(finished: &Finished) -> Vec<&Verb> {
+        finished
+            .verbs
+            .iter()
+            .filter(|verb| matches!(verb, Verb::AttachSplit(..) | Verb::DetachSplit))
+            .collect()
+    }
+
+    /// The negative half of the pair: an organisation with no translator takes `failed`, says why, and
+    /// rings nobody. Beside the positive control below, which is what makes it a statement about the
+    /// translator and not about the flow.
     #[tokio::test(start_paused = true)]
-    async fn a_translate_step_on_a_live_call_takes_its_failed_port_and_nothing_is_rung() {
+    async fn a_translate_step_for_an_organisation_with_no_translator_takes_its_failed_port() {
         let finished = run_call(
-            Lookup::Live(flow(
-                vec![
-                    node(
-                        "translate",
-                        Block::Translate(siphon_pbx_flow::model::Translate {
-                            caller_language: "en".parse().expect("language"),
-                            callee_language: siphon_pbx_flow::model::CalleeLanguage::Fixed {
-                                language: "nl".parse().expect("language"),
-                            },
-                        }),
-                    ),
-                    node(
-                        "desk",
-                        Block::RingGroup(siphon_pbx_flow::model::RingGroup {
-                            extensions: vec![ExtensionId::from("201")],
-                            strategy: siphon_pbx_flow::model::RingStrategy::All,
-                            timeout_secs: 20,
-                        }),
-                    ),
-                    node(
-                        "sorry",
-                        Block::Announcement(Announcement {
-                            prompt: PromptId::from("welcome"),
-                        }),
-                    ),
-                    node("bye", Block::HangUp),
-                ],
-                vec![
-                    edge("inbound", port::NEXT, "translate"),
-                    edge("translate", port::NEXT, "desk"),
-                    edge("translate", port::FAILED, "sorry"),
-                    edge("sorry", port::NEXT, "bye"),
-                    edge("desk", port::NO_ANSWER, "bye"),
-                    edge("desk", port::BUSY, "bye"),
-                    edge("desk", port::UNAVAILABLE, "bye"),
-                ],
-            )),
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
             handover(Some(NUMBER)),
-            Plan::default(),
+            Plan {
+                translator: None,
+                ..translated_call(Vec::new())
+            },
             FakeHistory::default(),
         )
         .await;
-        // The positive control is the failed branch's own prompt: it played, so the step took `failed`,
-        // and the ring on `next` did not happen.
         assert_eq!(finished.prompts_played, vec![PromptId::from("welcome")]);
         assert!(finished.dials.is_empty(), "{:?}", finished.dials);
+        assert!(finished.translation.sessions.is_empty());
+        assert!(splits(&finished).is_empty(), "{:?}", finished.verbs);
         let [record] = finished.records.as_slice() else {
             panic!("expected one record, got {:?}", finished.records);
         };
         assert!(
-            format!("{:?}", record.trace).contains("not being translated"),
+            format!("{:?}", record.trace).contains("no translator is configured"),
             "{:#?}",
             record.trace
+        );
+        assert_eq!(record.details.translation, None);
+    }
+
+    /// A translator that is configured and cannot be asked (the database is away) is not the same as having
+    /// none, and the call still resolves through `failed` rather than being left to hang.
+    #[tokio::test(start_paused = true)]
+    async fn a_translator_that_cannot_be_asked_about_takes_the_failed_port_too() {
+        let finished = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            Plan {
+                translator_fails: true,
+                ..translated_call(Vec::new())
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.prompts_played, vec![PromptId::from("welcome")]);
+        assert!(finished.dials.is_empty());
+        assert!(splits(&finished).is_empty());
+    }
+
+    /// The positive control: the same flow with a translator rings the phone, and when the bridge forms
+    /// splits the two parties to the translator's address, at its rate, with the call's own session in it.
+    #[tokio::test(start_paused = true)]
+    async fn a_translate_step_with_a_translator_splits_the_call_when_the_bridge_forms() {
+        let finished = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            translated_call(vec![the_conversation_is_split()]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished.prompts_played.is_empty(),
+            "the failed port was taken"
+        );
+        assert_eq!(finished.dials.len(), 1);
+        assert_eq!(
+            finished.translation.sessions,
+            vec![("e2e-1@example.invalid".to_owned(), "en".to_owned())]
+        );
+        let [Verb::AttachSplit(address, rate)] = splits(&finished).as_slice() else {
+            panic!("expected one split, got {:?}", finished.verbs);
+        };
+        assert_eq!(*rate, 16_000);
+        assert!(
+            address.starts_with(TRANSLATOR)
+                && address.ends_with("session=session-for-e2e-1@example.invalid"),
+            "{address}"
+        );
+        // It was asked for after the dial and not before: the engine refuses a split on a call with no
+        // second party, so an early one would be refused rather than deferred.
+        let order: Vec<&Verb> = finished
+            .verbs
+            .iter()
+            .filter(|verb| matches!(verb, Verb::Dial(..) | Verb::AttachSplit(..)))
+            .collect();
+        assert!(
+            matches!(order.as_slice(), [Verb::Dial(..), Verb::AttachSplit(..)]),
+            "{order:?}"
+        );
+        // Nothing detached it while it was running: the call ended with the split on.
+        assert!(!finished.verbs.contains(&Verb::DetachSplit));
+    }
+
+    /// Who answered decides the callee's language when the step says so, and the step's fallback applies
+    /// to a user who has none. Both sides, so a lookup that always returned the fallback fails one of them.
+    #[tokio::test(start_paused = true)]
+    async fn the_callee_language_comes_from_the_user_who_answered_or_the_steps_fallback() {
+        let answering_user = siphon_pbx_flow::model::CalleeLanguage::AnsweringUser {
+            fallback: "de".parse().expect("language"),
+        };
+        for (holders, expected) in [
+            (vec![("201", "Dana Example", Some("fr"))], "fr"),
+            (vec![("201", "Dana Example", None)], "de"),
+            (Vec::new(), "de"),
+        ] {
+            let finished = run_call(
+                Lookup::Live(translate_then_ring(&["201"], answering_user.clone())),
+                handover(Some(NUMBER)),
+                Plan {
+                    holders,
+                    ..translated_call(vec![the_conversation_is_split()])
+                },
+                FakeHistory::default(),
+            )
+            .await;
+            let [callee] = finished.translation.callees.as_slice() else {
+                panic!(
+                    "expected the callee once: {:?}",
+                    finished.translation.callees
+                );
+            };
+            assert_eq!(callee.language, expected);
+            assert_eq!(callee.number.as_deref(), Some("201"));
+        }
+        // A fixed language is whoever answers, even a user who speaks another.
+        let finished = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            Plan {
+                holders: vec![("201", "Dana Example", Some("fr"))],
+                ..translated_call(vec![the_conversation_is_split()])
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(finished.translation.callees[0].language, "nl");
+        assert_eq!(
+            finished.translation.callees[0].name.as_deref(),
+            Some("Dana Example")
+        );
+    }
+
+    /// The brief's channel mapping is written from the engine's own event: the dialog that is the call's own
+    /// is the caller, the other is the callee, and the mapping was cleared before the split was asked for so
+    /// a brief read in between waits rather than answering with a stale pairing.
+    #[tokio::test(start_paused = true)]
+    async fn the_channel_mapping_names_the_caller_and_the_callee_and_is_cleared_first() {
+        use siphon_pbx_core::translation_sessions::Role;
+        let finished = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            translated_call(vec![the_conversation_is_split()]),
+            FakeHistory::default(),
+        )
+        .await;
+        let [cleared, Some(mapping)] = finished.translation.channels.as_slice() else {
+            panic!(
+                "expected a clear then a mapping: {:?}",
+                finished.translation.channels
+            );
+        };
+        assert_eq!(*cleared, None);
+        assert_eq!(mapping[0].role, Some(Role::Caller));
+        assert_eq!(mapping[0].party, "offerer");
+        assert_eq!(
+            mapping[0].sip_call_id.as_deref(),
+            Some("e2e-1@example.invalid")
+        );
+        assert_eq!(mapping[1].role, Some(Role::Callee));
+        assert_eq!(
+            mapping[1].sip_call_id.as_deref(),
+            Some("b2b-leg-1@example.invalid")
+        );
+    }
+
+    /// **Never left silent.** An end that leaves the parties isolated is answered with a detach at once, and
+    /// the call carries on. The control is an end that does not: nothing is detached, because nothing is
+    /// isolated.
+    #[tokio::test(start_paused = true)]
+    async fn a_split_that_ends_and_leaves_the_call_silent_is_detached_at_once() {
+        for (reason, isolated) in [
+            ("ws_closed", true),
+            ("ws_error", true),
+            ("renegotiated", true),
+        ] {
+            let finished = run_call(
+                Lookup::Live(translate_then_ring(&["201"], dutch())),
+                handover(Some(NUMBER)),
+                translated_call(vec![
+                    the_conversation_is_split(),
+                    the_split_ended(reason, isolated),
+                ]),
+                FakeHistory::default(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    splits(&finished).as_slice(),
+                    [Verb::AttachSplit(..), Verb::DetachSplit]
+                ),
+                "{reason}: {:?}",
+                finished.verbs
+            );
+            // The call is still up: it ended by the caller's hang-up and not because the line was lost.
+            assert_eq!(
+                finished.summary.ending,
+                Ending::Flow(FlowEnding::Answered),
+                "{reason}"
+            );
+            let [record] = finished.records.as_slice() else {
+                panic!("one record");
+            };
+            let translation = record.details.translation.as_ref().expect("translated");
+            assert_eq!(translation.end_reason.as_deref(), Some(reason));
+        }
+        for reason in ["detached", "call_deleted"] {
+            let finished = run_call(
+                Lookup::Live(translate_then_ring(&["201"], dutch())),
+                handover(Some(NUMBER)),
+                translated_call(vec![
+                    the_conversation_is_split(),
+                    the_split_ended(reason, false),
+                ]),
+                FakeHistory::default(),
+            )
+            .await;
+            assert!(
+                matches!(splits(&finished).as_slice(), [Verb::AttachSplit(..)]),
+                "{reason} leaves nothing isolated, so nothing is detached: {:?}",
+                finished.verbs
+            );
+        }
+    }
+
+    /// If the detach itself cannot be sent the line would stay open and silent, so the call is ended with a
+    /// cause. The control: a detach that finds the call already gone is not a failure to report.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_cannot_be_made_audible_again_is_hung_up_with_a_cause() {
+        let finished = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            Plan {
+                detach_split: Some(VerbError::Connection(
+                    "the control connection failed".to_owned(),
+                )),
+                ..translated_call(vec![
+                    the_conversation_is_split(),
+                    the_split_ended("ws_closed", true),
+                    // Anything after the end, to show the call was ended by it and not by the script.
+                    CallInput::PlaybackFinished,
+                ])
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(finished.verbs.contains(&Verb::DetachSplit));
+        let [record] = finished.records.as_slice() else {
+            panic!("one record");
+        };
+        assert!(
+            format!("{:?}", record.trace).contains("could not be made audible again"),
+            "{:#?}",
+            record.trace
+        );
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Hangup | Verb::HangupWithReason(_))),
+            "the call was left open and silent: {:?}",
+            finished.verbs
+        );
+
+        let gone = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            Plan {
+                detach_split: Some(VerbError::Gone),
+                ..translated_call(vec![
+                    the_conversation_is_split(),
+                    the_split_ended("ws_closed", true),
+                ])
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(gone.summary.ending, Ending::Flow(FlowEnding::Answered));
+        assert!(
+            !gone
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Hangup | Verb::HangupWithReason(_))),
+            "a call that is already gone is not hung up on: {:?}",
+            gone.verbs
+        );
+    }
+
+    /// The call's record keeps how long it was translated and why it stopped.
+    #[tokio::test(start_paused = true)]
+    async fn the_record_keeps_the_seconds_translated_and_why_it_stopped() {
+        let finished = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            translated_call(vec![
+                the_conversation_is_split(),
+                the_split_ended("ws_closed", true),
+            ]),
+            FakeHistory::default(),
+        )
+        .await;
+        let [record] = finished.records.as_slice() else {
+            panic!("one record");
+        };
+        let translation = record.details.translation.as_ref().expect("translated");
+        assert!(translation.secs > 0, "{translation:?}");
+        assert_eq!(translation.end_reason.as_deref(), Some("ws_closed"));
+
+        // A call whose split is still running when it ends is counted up to the end, and ends with the call.
+        let running = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            translated_call(vec![the_conversation_is_split()]),
+            FakeHistory::default(),
+        )
+        .await;
+        let translation = running.records[0]
+            .details
+            .translation
+            .clone()
+            .expect("translated");
+        assert!(translation.secs > 0, "{translation:?}");
+        assert_eq!(translation.end_reason.as_deref(), Some("call_ended"));
+
+        // And a call that was never translated keeps nothing, which is not the same as zero.
+        let plain = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some(NUMBER)),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: a_phone_answers_and_is_bridged(),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(plain.records[0].details.translation, None);
+    }
+
+    /// After a transfer the caller is talking to somebody else, and the translator's brief has to say so: the
+    /// phone that transferred is still the leg that answered, so the callee is read from where the caller was
+    /// handed. Both halves, so a brief that never moved off the first phone fails the second.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_transfer_the_translator_is_told_who_the_caller_is_talking_to_now() {
+        let answering_user = siphon_pbx_flow::model::CalleeLanguage::AnsweringUser {
+            fallback: "en".parse().expect("language"),
+        };
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(translate_then_ring(&["201"], answering_user)))
+                .placed_by("201"),
+            handover(Some(NUMBER)),
+            Plan {
+                holders: vec![
+                    ("201", "Dana Example", Some("fr")),
+                    ("202", "Eli Example", Some("de")),
+                ],
+                ..translated_call(vec![
+                    the_conversation_is_split(),
+                    pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                    the_split_ended("detached", false),
+                    CallInput::MediaSessionReplaced { anchored: false },
+                    the_conversation_is_split(),
+                ])
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let languages: Vec<(&str, Option<&str>)> = finished
+            .translation
+            .callees
+            .iter()
+            .map(|callee| (callee.language.as_str(), callee.number.as_deref()))
+            .collect();
+        assert_eq!(
+            languages,
+            vec![("fr", Some("201")), ("de", Some("202"))],
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    /// A greeting answers the caller first, so the ring bridges a phone onto it and siphon-sip publishes
+    /// `ChannelBridged`: the split is started by that event and not also by the answer, which would split the
+    /// call twice. The control for the connecting shape the other tests here run.
+    #[tokio::test(start_paused = true)]
+    async fn a_bridging_dial_is_split_once_by_its_bridge_and_not_also_by_its_answer() {
+        let mut flow = translate_then_ring(&["201"], dutch());
+        flow.nodes.push(node(
+            "welcome",
+            Block::Announcement(Announcement {
+                prompt: PromptId::from("welcome"),
+            }),
+        ));
+        flow.edges
+            .retain(|edge| !(edge.from.as_str() == "inbound" && edge.port.as_str() == port::NEXT));
+        flow.edges.push(edge("inbound", port::NEXT, "welcome"));
+        flow.edges.push(edge("welcome", port::NEXT, "translate"));
+        let mut bridged = a_phone_answers_and_is_bridged();
+        bridged.push(CallInput::MediaSessionReplaced { anchored: true });
+        let finished = run_call(
+            Lookup::Live(flow),
+            handover(Some(NUMBER)),
+            Plan {
+                branches: bridged,
+                ..translated_call(vec![the_conversation_is_split()])
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            matches!(splits(&finished).as_slice(), [Verb::AttachSplit(..)]),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    /// A transfer on a call that a connecting dial connected: siphon-sip detaches the split, re-bridges, and
+    /// announces `PeerReplaced`, never `ChannelBridged`. The split has to be asked for again from that, with
+    /// the target as the callee. The control is the same transfer with no `PeerReplaced`, which leaves the call
+    /// untranslated after it, so the event is what does it.
+    #[tokio::test(start_paused = true)]
+    async fn a_transfer_is_split_again_from_the_event_that_announces_it() {
+        let answering_user = siphon_pbx_flow::model::CalleeLanguage::AnsweringUser {
+            fallback: "en".parse().expect("language"),
+        };
+        let script = |announced: bool| {
+            let mut events = vec![
+                the_conversation_is_split(),
+                pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                the_split_ended("detached", false),
+            ];
+            if announced {
+                events.push(CallInput::PeerReplaced {
+                    target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                });
+                events.push(the_conversation_is_split());
+            }
+            events
+        };
+        let mut finished = Vec::new();
+        for announced in [true, false] {
+            finished.push(
+                run_call_with(
+                    FakeResolver::new(Lookup::Live(translate_then_ring(
+                        &["201"],
+                        answering_user.clone(),
+                    )))
+                    .placed_by("201"),
+                    handover(Some(NUMBER)),
+                    Plan {
+                        holders: vec![("202", "Eli Example", Some("de"))],
+                        ..translated_call(script(announced))
+                    },
+                    FakeHistory::default(),
+                )
+                .await,
+            );
+        }
+        assert!(
+            matches!(
+                splits(&finished[0]).as_slice(),
+                [Verb::AttachSplit(..), Verb::AttachSplit(..)]
+            ),
+            "{:?}",
+            finished[0].verbs
+        );
+        assert_eq!(
+            finished[0]
+                .translation
+                .callees
+                .last()
+                .map(|callee| callee.language.as_str()),
+            Some("de")
+        );
+        assert!(
+            matches!(splits(&finished[1]).as_slice(), [Verb::AttachSplit(..)]),
+            "without the event nothing asks again: {:?}",
+            finished[1].verbs
+        );
+    }
+
+    /// siphon-sip leaves the answerer's Call-ID null on a connecting dial, so the mapping is filled from what
+    /// it told this PBX itself: the answered branch. The control is a Call-ID siphon-sip did give, which is
+    /// kept as it is, and the last case is neither known, which stays empty rather than being guessed.
+    #[tokio::test(start_paused = true)]
+    async fn an_answerer_siphon_sip_left_unnamed_is_named_from_the_answered_branch_and_a_named_one_is_kept()
+     {
+        let mapping_of = |plan: Plan| async move {
+            let finished = run_call(
+                Lookup::Live(translate_then_ring(&["201"], dutch())),
+                handover(Some(NUMBER)),
+                plan,
+                FakeHistory::default(),
+            )
+            .await;
+            finished
+                .translation
+                .channels
+                .into_iter()
+                .flatten()
+                .next_back()
+                .expect("a mapping was written")
+        };
+        let filled = mapping_of(translated_call(vec![
+            the_conversation_is_split_with_no_answerer_named(),
+        ]))
+        .await;
+        assert_eq!(
+            filled[1].sip_call_id.as_deref(),
+            Some("b2b-leg-1@example.invalid")
+        );
+        assert_eq!(
+            filled[1].role,
+            Some(siphon_pbx_core::translation_sessions::Role::Callee)
+        );
+
+        let mut given = the_conversation_is_split();
+        if let CallInput::TranslationStarted { channels, .. } = &mut given {
+            channels[1].sip_call_id = Some("siphon-gave-this@siphon".to_owned());
+        }
+        let kept = mapping_of(translated_call(vec![given])).await;
+        assert_eq!(
+            kept[1].sip_call_id.as_deref(),
+            Some("siphon-gave-this@siphon")
+        );
+
+        let unknown = mapping_of(Plan {
+            branches: vec![branch_created("leg-1", "sip:201@office.test")],
+            ..translated_call(vec![the_conversation_is_split_with_no_answerer_named()])
+        })
+        .await;
+        assert_eq!(unknown[1].sip_call_id, None, "never invented");
+    }
+
+    /// After a transfer the second mapping names the leg `PeerReplaced` announced and not the transferor's.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_transfer_the_second_mapping_names_the_leg_that_replaced_the_transferor() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(translate_then_ring(&["201"], dutch())))
+                .placed_by("201"),
+            handover(Some(NUMBER)),
+            translated_call(vec![
+                the_conversation_is_split_with_no_answerer_named(),
+                pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                the_split_ended("detached", false),
+                CallInput::PeerReplaced {
+                    target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                },
+                the_conversation_is_split_with_no_answerer_named(),
+            ]),
+            FakeHistory::default(),
+        )
+        .await;
+        let written: Vec<Vec<_>> = finished
+            .translation
+            .channels
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let [first, second] = written.as_slice() else {
+            panic!("expected two mappings: {:?}", finished.translation.channels);
+        };
+        assert_eq!(
+            first[1].sip_call_id.as_deref(),
+            Some("b2b-leg-1@example.invalid")
+        );
+        assert_eq!(
+            second[1].sip_call_id.as_deref(),
+            Some("target-leg@example.invalid")
+        );
+    }
+
+    /// A transfer deletes the engine call the split was on, so its end can arrive after the next split has
+    /// started. That late end belongs to the first split: it must not end, detach or recount the second. The
+    /// control is the same end for the stream that is current, which does end it.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_end_of_a_replaced_split_leaves_the_current_split_alone() {
+        let second = |stream: &str| match the_conversation_is_split() {
+            CallInput::TranslationStarted { channels, .. } => CallInput::TranslationStarted {
+                stream_id: stream.to_owned(),
+                channels,
+            },
+            other => other,
+        };
+        let run = |ended_stream: &'static str| {
+            let second = second("split-2");
+            async move {
+                run_call_with(
+                    FakeResolver::new(Lookup::Live(translate_then_ring(&["201"], dutch())))
+                        .placed_by("201"),
+                    handover(Some(NUMBER)),
+                    translated_call(vec![
+                        the_conversation_is_split(),
+                        pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                        CallInput::PeerReplaced {
+                            target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                        },
+                        second,
+                        the_split_ended_for(ended_stream, "ws_closed", true),
+                    ]),
+                    FakeHistory::default(),
+                )
+                .await
+            }
+        };
+        let late = run("split-1").await;
+        assert!(
+            !late.verbs.contains(&Verb::DetachSplit),
+            "the first split's late end must not detach the second: {:?}",
+            late.verbs
+        );
+        let record = late.records[0]
+            .details
+            .translation
+            .clone()
+            .expect("translated");
+        assert_eq!(
+            record.end_reason.as_deref(),
+            Some("call_ended"),
+            "the second split was still running when the call ended: {record:?}"
+        );
+
+        let current = run("split-2").await;
+        assert!(
+            matches!(
+                splits(&current).as_slice(),
+                [
+                    Verb::AttachSplit(..),
+                    Verb::AttachSplit(..),
+                    Verb::DetachSplit
+                ]
+            ),
+            "{:?}",
+            current.verbs
+        );
+    }
+
+    /// When the first split's end never arrives (siphon-sip can lose it) a transfer's `PeerReplaced` closes
+    /// its bookkeeping: counted up to the replacement, ended `call_deleted`, and **not detached**, because the
+    /// engine call is gone and a detach would fail and hang the call up.
+    #[tokio::test(start_paused = true)]
+    async fn a_split_whose_end_never_arrived_is_closed_at_the_replacement_without_a_detach() {
+        let finished = run_call_with(
+            FakeResolver::new(Lookup::Live(translate_then_ring(&["201"], dutch())))
+                .placed_by("201"),
+            handover(Some(NUMBER)),
+            Plan {
+                // A detach would fail, as it does against an engine call that no longer exists.
+                detach_split: Some(VerbError::Gone),
+                ..translated_call(vec![
+                    the_conversation_is_split(),
+                    pressed_transfer_from_the_leg("leg-1", "sip:202@office.test"),
+                    CallInput::PeerReplaced {
+                        target_sip_call_id: "target-leg@example.invalid".to_owned(),
+                    },
+                ])
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            matches!(
+                splits(&finished).as_slice(),
+                [Verb::AttachSplit(..), Verb::AttachSplit(..)]
+            ),
+            "no detach for a split whose engine call is gone: {:?}",
+            finished.verbs
+        );
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Hangup | Verb::HangupWithReason(_))),
+            "{:?}",
+            finished.verbs
+        );
+    }
+
+    /// A split the engine refuses leaves the parties talking directly, loudly, and on the record as refused.
+    /// The control is the same call with the engine accepting it, which keeps no such reason.
+    #[tokio::test(start_paused = true)]
+    async fn a_split_the_engine_refuses_leaves_the_call_direct_and_is_recorded_as_refused() {
+        let refused = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            Plan {
+                attach_split: Some(VerbError::Refused {
+                    code: "InvalidState".to_owned(),
+                    message: "ws-split-answer-local".to_owned(),
+                }),
+                ..translated_call(Vec::new())
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert_eq!(refused.summary.ending, Ending::Flow(FlowEnding::Answered));
+        let translation = refused.records[0]
+            .details
+            .translation
+            .clone()
+            .expect("asked for");
+        assert_eq!(translation.secs, 0);
+        assert_eq!(translation.end_reason.as_deref(), Some("refused"));
+
+        let accepted = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            translated_call(vec![the_conversation_is_split()]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert_ne!(
+            accepted.records[0]
+                .details
+                .translation
+                .clone()
+                .expect("translated")
+                .end_reason
+                .as_deref(),
+            Some("refused")
+        );
+    }
+
+    /// A re-bridge (a transfer) is split again. siphon-sip detaches a split before it re-bridges and reports
+    /// `detached`, so no detach of ours is needed; the control is a bridge with no end reported in between,
+    /// which this side detaches before asking again so a live split is never asked for over.
+    #[tokio::test(start_paused = true)]
+    async fn a_rebridge_splits_the_call_again_and_never_asks_over_a_live_split() {
+        let rebridge = CallInput::MediaSessionReplaced { anchored: false };
+        let taken_down = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            translated_call(vec![
+                the_conversation_is_split(),
+                the_split_ended("detached", false),
+                rebridge.clone(),
+                the_conversation_is_split(),
+            ]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            matches!(
+                splits(&taken_down).as_slice(),
+                [Verb::AttachSplit(first, _), Verb::AttachSplit(second, _)] if first == second
+            ),
+            "{:?}",
+            taken_down.verbs
+        );
+        assert_eq!(
+            taken_down.translation.sessions.len(),
+            1,
+            "one session, one brief"
+        );
+
+        let silent_engine = run_call(
+            Lookup::Live(translate_then_ring(&["201"], dutch())),
+            handover(Some(NUMBER)),
+            translated_call(vec![the_conversation_is_split(), rebridge]),
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            matches!(
+                splits(&silent_engine).as_slice(),
+                [
+                    Verb::AttachSplit(..),
+                    Verb::DetachSplit,
+                    Verb::AttachSplit(..)
+                ]
+            ),
+            "{:?}",
+            silent_engine.verbs
         );
     }
 
@@ -14091,6 +15258,12 @@ pub(crate) mod tests {
         fn detach_tee(&self) -> VerbFuture<'_> {
             self.did("detach_tee")
         }
+        fn attach_split(&self, _ws_uri: String, _sample_rate: u32) -> VerbFuture<'_> {
+            self.did("attach_split")
+        }
+        fn detach_split(&self) -> VerbFuture<'_> {
+            self.did("detach_split")
+        }
         fn continue_session(&self, _onward: crate::control::ImsLeg) -> VerbFuture<'_> {
             self.did("continue_session")
         }
@@ -14273,6 +15446,8 @@ pub(crate) mod tests {
         /// Every session a Transcribe step opened, as (the call it names, whether a summary was asked
         /// for).
         transcription_sessions: Vec<(String, bool)>,
+        /// What a Translate step wrote to its session: see [`TranslationSeen`].
+        translation: TranslationSeen,
         /// Every recording part stored, as (call id, position, measured length in ms).
         recording_parts: Vec<(String, i32, u64)>,
         /// Every report that a call's recording was imported, as (call id, parts stored).
@@ -14385,6 +15560,7 @@ pub(crate) mod tests {
             changes: Mutex::new(Vec::new()),
             refuse: plan.call_handling_fails.clone(),
         });
+        let translation = Arc::new(FakeTranslation::for_plan(&plan));
         let transcription = Arc::new(FakeTranscription {
             endpoint: plan.transcriber,
             fails: plan.transcriber_fails,
@@ -14493,6 +15669,7 @@ pub(crate) mod tests {
             presence: crate::presence::Presence::new(Arc::default(), None),
             transcription: Arc::clone(&transcription)
                 as Arc<dyn crate::transcription::Transcription>,
+            translation: Arc::clone(&translation) as Arc<dyn crate::translation::Translation>,
             queues: Arc::clone(&queues),
             ringing: Arc::clone(&ringing),
             call_limits: Arc::clone(&originator.limits),
@@ -14611,6 +15788,7 @@ pub(crate) mod tests {
             prompts_played: prompts.requested(),
             tee_addresses: control.tee_addresses(),
             transcription_sessions: transcription.opened(),
+            translation: translation.seen(),
             records: history.records(),
             claims: history.claims(),
             recording_parts: history.recording_parts(),

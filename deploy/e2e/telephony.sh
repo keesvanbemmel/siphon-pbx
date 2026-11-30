@@ -660,6 +660,12 @@ finish() {
   if [ -n "${transcribed_carrier:-}" ]; then
     docker rm --force "$transcribed_carrier" >/dev/null 2>&1 || true
   fi
+  if [ -n "${translator_container:-}" ]; then
+    docker rm --force "$translator_container" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${translated_carrier:-}" ]; then
+    docker rm --force "$translated_carrier" >/dev/null 2>&1 || true
+  fi
   if [ -n "${early_carrier:-}" ]; then
     docker rm --force "$early_carrier" >/dev/null 2>&1 || true
   fi
@@ -1134,6 +1140,69 @@ logged_field() {
 # `pipefail` the pipeline then reports a failure exactly when the text was found.
 said() {
   docker logs "$1" 2>&1 | grep -c -F "$2" || true
+}
+
+# ── a translated call ────────────────────────────────────────────────────────────────────────────────
+#
+# A translator is a WebSocket service the media engine dials with BOTH parties of a connected call: channel 0
+# the offerer, channel 1 the answerer, each hearing only what the service sends for them. Everything above the
+# media path looks the same whether it worked or not (the verb is accepted, the split starts, the parties hear
+# nothing), so what these steps assert is what the stub measured on each channel, what it was told in its brief,
+# and what the call kept. The shape is the transcription step's: a greeting, the step, and a dial out to the
+# plain-RTP fake carrier that streams, which is the only far end here with audio of its own to translate.
+translate_call() { # <number> <call id>: the caller's half, so the three steps place it identically
+  docker run --rm $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+    -sf /scenarios/invite_transcribed_uac.xml \
+    -i "$stack_address" -p 5076 -mi "$stack_address" -mp 6076 \
+    -s "$1" -cid_str "$2" \
+    -m 1 -timeout 90s -timeout_error "$stack_address:5060" >"$work/sipp-$2.log" 2>&1
+}
+start_translator_stub() { # <extra stub arguments...>: prints the container, once it is listening
+  local container listening=""
+  container="$(docker run --detach $(sipp_network) \
+    --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_translator.py --host "$stack_address" --port "$translator_port" \
+    --pbx "http://$stack_address:8080" --secret "$translator_secret" \
+    --wrong-secret "a-credential-that-is-not-this-translators" "$@")"
+  for _ in $(seq 40); do
+    if [ "$(said "$container" "is listening on")" -ge 1 ]; then
+      listening=1
+      break
+    fi
+    sleep 0.25
+  done
+  [ -n "$listening" ] || {
+    docker logs "$container" 2>&1 | tail -n 20 >&2
+    docker rm --force "$container" >/dev/null 2>&1 || true
+    fail "the stub translator did not start listening"
+  }
+  printf '%s' "$container"
+}
+# wait_for_stub <container>: bounded, because a stub the engine never dialled is still in accept() and would
+# never exit; unbounded, a run where nothing was split would hang here instead of failing.
+wait_for_stub() {
+  for _ in $(seq 60); do
+    if [ "$(docker inspect --format '{{.State.Running}}' "$1" 2>/dev/null)" = false ]; then
+      break
+    fi
+    sleep 1
+  done
+}
+# translated_legs <engine log line count before>: the engine's per-leg summary of the call placed since.
+translated_legs() {
+  local legs=""
+  for _ in $(seq 30); do
+    legs="$(engine_log | tail -n +"$(($1 + 1))" | grep -E 'leg="(near|far)"' || true)"
+    if printf '%s\n' "$legs" | grep -q 'leg="far"'; then
+      break
+    fi
+    sleep 1
+  done
+  printf '%s' "$legs"
+}
+translated_leg_field() { # <legs> <leg> <field>
+  printf '%s\n' "$1" | grep "leg=\"$2\"" | grep -o "$3=[0-9]\+" | cut -d= -f2 | tail -n 1
 }
 
 # wait_for_logged <service> <text> <count>: waits until the text has been logged that many times.
@@ -6527,6 +6596,229 @@ python3 "$here/transcript_check.py" "$work/early-transcript-$run.json" --callee-
   fail "the stored transcript is not a transcript of this conversation (the faults are above)"
 
 fi
+if step 2 "a translated call: both parties are split to the translator, its brief says whose channel is whose, and the call keeps how long it was translated"; then
+cp "$here/stub_translator.py" "$work/scenarios/stub_translator.py"
+# The stub reuses the transcriber stub's RFC 6455 framing rather than carrying a third copy of it.
+cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
+cp "$here/invite_transcribed_uac.xml" "$work/scenarios/invite_transcribed_uac.xml"
+cp "$here/carrier_answers_bridged_uas.xml" "$work/scenarios/carrier_answers_bridged_uas.xml"
+cp "$here/voicemail.pcap" "$work/scenarios/voicemail.pcap"
+
+translator_secret="a-translator-secret-for-this-run"
+translator_port=9201
+# On loopback with a secret, for the reason the transcriber's is: `ws://` is legitimate to this run's own
+# address, and the secret is what the brief is read with.
+api_call PUT /translator "$(jq -cn --arg host "$stack_address" --arg port "$translator_port" \
+  --arg secret "$translator_secret" \
+  '{endpoint: ("ws://" + $host + ":" + $port + "/calls"), secret: $secret}')" |
+  jq -e '.translator.has_secret == true and .translator.protected == true' >/dev/null ||
+  fail "the translator was not configured"
+
+translated_flow="$(publish_flow "$(jq -cn --arg prompt "$prompt_id" --arg trunk "$carrier_trunk" '{
+  name: "Translated conversation",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550190"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "translate", position: {x: 400, y: 0}, block: {type: "translate", caller_language: "en",
+      callee_language: {kind: "fixed", language: "nl"}}},
+    {id: "onward", position: {x: 600, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "translate"},
+    {from: "translate", port: "next", to: "onward"},
+    {from: "translate", port: "failed", to: "onward"}
+  ]
+}')")"
+# Both of the step's ports reach the dial out, so the call is placed whether or not it is translated: that is
+# what lets the assertions tell "translated" from "not translated" without the two also differing in whether
+# the far end was called.
+
+translator_container="$(start_translator_stub --connections 1 --max-secs 25)"
+# `-m 10` for the reason the transcription step gives: siphon-sip health-probes a gateway with an OPTIONS.
+translated_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6091 \
+  -m 10 -timeout 120s)"
+
+call_id="e2e-translated-$run@example.invalid"
+splits_before="$(logged siphon-pbx "the media engine split the call")"
+handed_before="$(logged siphon-pbx "its two parties are handed to the translator")"
+engine_lines_before="$(engine_log | wc -l)"
+if ! translate_call +15550190 "$call_id"; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$translator_container" 2>&1 | tail -n 30 >&2
+  docker logs "$translated_carrier" 2>&1 | tail -n 20 >&2
+  fail "the translated conversation did not complete"
+fi
+wait_for_stub "$translator_container"
+docker logs "$translator_container" >"$work/translator-$run.log" 2>&1 || true
+docker rm --force "$translator_container" >/dev/null 2>&1 || true
+docker rm --force "$translated_carrier" >/dev/null 2>&1 || true
+translator_saw="$(grep -F 'summary: ' "$work/translator-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+[ -n "$translator_saw" ] || {
+  tail -n 40 "$work/translator-$run.log" >&2
+  fail "the stub translator printed no summary, so the call was never split to it"
+}
+jq -e '.streams | length == 1' <<<"$translator_saw" >/dev/null || {
+  printf '%s\n' "$translator_saw" >&2
+  fail "the engine dialled the translator $(jq -r '.streams | length' <<<"$translator_saw") time(s), not once"
+}
+# The stream is stereo, which is what makes the two parties tellable apart at all.
+jq -e '.streams[0] | .channels == 2 and .start != null' <<<"$translator_saw" >/dev/null || {
+  printf '%s\n' "$translator_saw" >&2
+  fail "the split was not a two-channel stream"
+}
+# **Speech on both channels**, which is the feature: a split that opens and carries one party, or neither,
+# is its likeliest failure.
+jq -e '.streams[0] | .frames > 0 and .spoke == [true, true]' <<<"$translator_saw" >/dev/null || {
+  printf '%s\n' "$translator_saw" >&2
+  fail "the translator did not hear both parties: $(jq -c '.streams[0] | {frames, peaks}' <<<"$translator_saw")"
+}
+# And it sent a tone back on each channel, which is the half that makes each party hear the translator.
+jq -e '.streams[0].sent_frames > 0' <<<"$translator_saw" >/dev/null ||
+  fail "the stub translator sent nothing back to the parties"
+# The brief, read with the secret, and refused for a credential that is not the translator's.
+jq -e '.streams[0].brief_status == 200 and .streams[0].wrong_secret_status == 404' \
+  <<<"$translator_saw" >/dev/null || {
+  printf '%s\n' "$translator_saw" >&2
+  fail "the brief was not served to the translator alone: $(jq -c '.streams[0] | {brief_status, wrong_secret_status}' <<<"$translator_saw")"
+}
+# **Whose channel is whose**, which the engine's own `start` frame cannot say: channel 0 is the caller, whose
+# Call-ID is the call's own, and channel 1 the carrier's leg, which is a Call-ID siphon-sip made.
+jq -e --arg call "$call_id" '.streams[0].brief
+  | .call_id == $call
+    and .caller.role == "caller" and .caller.language == "en" and .caller.sip_call_id == $call
+    and .callee.role == "callee" and .callee.language == "nl"
+    and (.channels | length) == 2
+    and .channels[0].channel == 0 and .channels[0].role == "caller" and .channels[0].sip_call_id == $call
+    and .channels[1].channel == 1 and .channels[1].role == "callee"
+    and (.channels[1].sip_call_id | type == "string" and length > 0 and . != $call)' \
+  <<<"$translator_saw" >/dev/null || {
+  printf '%s\n' "$translator_saw" >&2
+  fail "the translator's brief does not name the caller and the carrier on their channels: \
+$(jq -c '.streams[0].brief' <<<"$translator_saw")"
+}
+# siphon-pbx's own account, the half the stub cannot see.
+[ "$(logged siphon-pbx "the media engine split the call")" -gt "$splits_before" ] ||
+  fail "siphon-pbx never reported the engine splitting the call"
+[ "$(logged siphon-pbx "its two parties are handed to the translator")" -gt "$handed_before" ] ||
+  fail "siphon-pbx did not report handing the two parties to the translator once they were joined"
+# The engine's own counters for each leg: both were sent audio (the stub's tones) and both sent some.
+translated_legs="$(translated_legs "$engine_lines_before")"
+printf '%s\n' "$translated_legs" | grep -q 'leg="far"' ||
+  fail "siphon-rtp reported no two-leg call for the translated call: $translated_legs"
+for leg in near far; do
+  [ "$(translated_leg_field "$translated_legs" "$leg" packets_in)" -gt 0 ] &&
+    [ "$(translated_leg_field "$translated_legs" "$leg" packets_out)" -gt 0 ] ||
+    fail "the $leg leg of the translated call carried no media both ways: $translated_legs"
+done
+# The call's record: how long it was translated, and the end the engine reported.
+translated_record="$(call_record "$call_id")"
+jq -e '.translated_secs > 0 and (.translation_end_reason | type == "string")' \
+  <<<"$translated_record" >/dev/null ||
+  fail "the translated call was kept as $translated_record"
+printf '   (translator heard peaks %s over %s frames, sent %s; kept %s s, ended %s)\n' \
+  "$(jq -c '.streams[0].peaks' <<<"$translator_saw")" \
+  "$(jq -r '.streams[0].frames' <<<"$translator_saw")" \
+  "$(jq -r '.streams[0].sent_frames' <<<"$translator_saw")" \
+  "$(jq -r '.translated_secs' <<<"$translated_record")" \
+  "$(jq -r '.translation_end_reason' <<<"$translated_record")"
+
+fi
+if step 2 "a translator that hangs up mid-call: the split is stopped at once, the call stays up and the parties hear each other again"; then
+# **Never left silent.** After a split ends for any reason but a detach, the engine leaves both parties
+# isolated and the call silent until the controller stops the split. The stub closes its socket three
+# seconds in; the caller stays another four. The scenario completing proves the call was not hung up, and the
+# per-leg counters prove audio crossed after the split was lifted.
+translator_container="$(start_translator_stub --connections 1 --max-secs 25 --close-after 3)"
+translated_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6091 \
+  -m 10 -timeout 120s)"
+call_id="e2e-translator-hangs-up-$run@example.invalid"
+isolated_before="$(logged siphon-pbx "the translation ended and left the parties isolated from each other")"
+lifted_before="$(logged siphon-pbx "the split was stopped and the call carries on untranslated")"
+engine_lines_before="$(engine_log | wc -l)"
+if ! translate_call +15550190 "$call_id"; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$translator_container" 2>&1 | tail -n 30 >&2
+  docker logs "$translated_carrier" 2>&1 | tail -n 20 >&2
+  docker rm --force "$translator_container" "$translated_carrier" >/dev/null 2>&1 || true
+  fail "the call whose translator hung up did not complete: it was ended instead of being made audible again"
+fi
+wait_for_stub "$translator_container"
+docker logs "$translator_container" >"$work/translator-closes-$run.log" 2>&1 || true
+docker rm --force "$translator_container" >/dev/null 2>&1 || true
+docker rm --force "$translated_carrier" >/dev/null 2>&1 || true
+closing_saw="$(grep -F 'summary: ' "$work/translator-closes-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+jq -e '.streams | length == 1 and (.[0].closed_by == "the translator") and (.[0].frames > 0)' \
+  <<<"${closing_saw:-null}" >/dev/null || {
+  printf '%s\n' "$closing_saw" >&2
+  fail "the stub translator did not serve the split and then hang up on it"
+}
+[ "$(logged siphon-pbx "the translation ended and left the parties isolated from each other")" -gt "$isolated_before" ] ||
+  fail "siphon-pbx did not report the split ending with the parties isolated"
+[ "$(logged siphon-pbx "the split was stopped and the call carries on untranslated")" -gt "$lifted_before" ] ||
+  fail "siphon-pbx did not stop the split, so the parties would have stayed silent"
+closed_legs="$(translated_legs "$engine_lines_before")"
+printf '%s\n' "$closed_legs" | grep -q 'leg="far"' ||
+  fail "siphon-rtp reported no two-leg call: $closed_legs"
+# **Audio flowed after the split was lifted.** The stub sent a tone for three seconds, and the caller streams
+# for about four more: both legs have to have sent well past what three seconds alone is (150 packets at
+# 20 ms), which only the relay carrying the parties' own audio to each other can account for.
+for leg in near far; do
+  [ "$(translated_leg_field "$closed_legs" "$leg" packets_out)" -gt 150 ] ||
+    fail "the $leg leg sent too little after the translator hung up, so the parties were not heard again: $closed_legs"
+done
+closed_record="$(call_record "$call_id")"
+jq -e '.translation_end_reason == "ws_closed" and .translated_secs > 0' <<<"$closed_record" >/dev/null ||
+  fail "the call whose translator hung up was kept as $closed_record"
+
+fi
+if step 2 "an organisation with no translator, the same flow: the step takes failed and the call connects direct"; then
+# **The positive and negative control for the two steps above.** The flow is the same one and the call the
+# same call; the only difference is that the organisation has no translator, so the step takes `failed` (which
+# the flow also wires to the dial out, so the far end is called either way) and nothing is split. Without the
+# translated call beside it this would pass for a flow that never had a Translate step.
+api_call DELETE /translator >/dev/null || fail "the translator was not removed"
+api_call GET /translator | jq -e '(.translator // null) == null' >/dev/null ||
+  fail "the organisation still has a translator after removing it"
+translator_container="$(start_translator_stub --connections 1 --max-secs 10 --accept-secs 14)"
+translated_carrier="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/carrier_answers_bridged_uas.xml \
+  -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6091 \
+  -m 10 -timeout 120s)"
+call_id="e2e-untranslated-$run@example.invalid"
+splits_before="$(logged siphon-pbx "the media engine split the call")"
+if ! translate_call +15550190 "$call_id"; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$translated_carrier" 2>&1 | tail -n 20 >&2
+  docker rm --force "$translator_container" "$translated_carrier" >/dev/null 2>&1 || true
+  fail "the call of an organisation with no translator did not connect"
+fi
+wait_for_stub "$translator_container"
+docker logs "$translator_container" >"$work/translator-none-$run.log" 2>&1 || true
+docker rm --force "$translator_container" >/dev/null 2>&1 || true
+docker rm --force "$translated_carrier" >/dev/null 2>&1 || true
+none_saw="$(grep -F 'summary: ' "$work/translator-none-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+jq -e '.streams | length == 0' <<<"${none_saw:-null}" >/dev/null || {
+  printf '%s\n' "$none_saw" >&2
+  fail "the engine dialled a translator an organisation does not have"
+}
+[ "$(logged siphon-pbx "the media engine split the call")" -eq "$splits_before" ] ||
+  fail "a call of an organisation with no translator was split"
+untranslated_record="$(call_record "$call_id")"
+jq -e '(.translated_secs // null) == null
+  and (.trace | any(.node == "translate" and .step == "left" and .port == "failed"))
+  and (.trace | any(.node == "onward" and .step == "entered"))' <<<"$untranslated_record" >/dev/null ||
+  fail "the untranslated call did not take the step's failed port and connect: $untranslated_record"
+
+fi
 if step 2 "a block of numbers, claimed without a row per number: a number inside it reaches the flow, one outside it does not"; then
 # What an organisation acquiring a block of numbers needs. The flow names no number at all: it claims the
 # ten consecutive numbers +15550140 to +15550149, and every call below is the same shape as a real inbound
@@ -8495,6 +8787,156 @@ jq -e --arg flow "$transfer_flow" --arg from "$transfer_from" \
    and .outcome.outcome == "answered" and .outcome.by == $from
    and ([.legs[] | select(.extension_number == $from) | .outcome] == ["answered"])' <<<"$record" >/dev/null ||
   fail "the transferred call was kept as $record"
+
+fi
+if step 3 "a translated call is transferred: the split ends detached and is started again on the target, and the second brief names the target's leg"; then
+# **Case 4 of the translation steps, in this part because it is the transfer pattern's.** Part 2's steps place
+# a call and leave the translator configured; this part runs on a stack of its own, so the translator is set up
+# here, with the stub and its framing copied beside it.
+#
+# The shape is the step above with a Translate step in front of the ring: a carrier caller that stays, a
+# transferor the flow rings and which REFERs, and a target. The call is split when the transferor answers;
+# the transfer replaces the leg and so deletes the engine call the split was on (the split ends `CallDeleted`,
+# which leaves nobody isolated, so nothing of ours stops it), and the split has to be asked for again on the new
+# pairing. The assertions that matter are the second connection and what its brief says: the channel that was
+# the transferor's leg is now another Call-ID, and it is the target's.
+cp "$here/stub_translator.py" "$work/scenarios/stub_translator.py"
+cp "$here/stub_transcriber.py" "$work/scenarios/stub_transcriber.py"
+cp "$here/invite_transferred_uac.xml" "$work/scenarios/invite_transferred_uac.xml"
+cp "$here/phone_answers_uas.xml" "$work/scenarios/phone_answers_uas.xml"
+translator_secret="a-translator-secret-for-this-run"
+translator_port=9201
+api_call PUT /translator "$(jq -cn --arg host "$stack_address" --arg port "$translator_port" \
+  --arg secret "$translator_secret" \
+  '{endpoint: ("ws://" + $host + ":" + $port + "/calls"), secret: $secret}')" |
+  jq -e '.translator.has_secret == true and .translator.protected == true' >/dev/null ||
+  fail "the translator was not configured"
+# Fresh extensions, derived as the transfer step above derives its own: the existing ones are at the
+# registrar's max_contacts.
+translated_from="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | if length == 0 then empty else max + 1 end')"
+[ -n "$translated_from" ] || fail "no numeric extension to derive the translated transferor's from"
+translated_to=$((translated_from + 1))
+for translated_extension in "$translated_from" "$translated_to"; do
+  api_call POST /extensions "$(jq -cn --arg number "$translated_extension" \
+    '{number: $number, name: ("Translated " + $number), voicemail: false}')" >/dev/null
+done
+translated_from_password="$(api_call POST "/extensions/$translated_from/credential" | jq -r .password)"
+translated_to_password="$(api_call POST "/extensions/$translated_to/credential" | jq -r .password)"
+register_phone office.test "$translated_from" "$translated_from_password" 30s 5100 || {
+  tail -n 40 "$work/sipp-register-$translated_from-5100.log" >&2
+  fail "the transferring phone did not register"
+}
+register_phone office.test "$translated_to" "$translated_to_password" 30s 5101 || {
+  tail -n 40 "$work/sipp-register-$translated_to-5101.log" >&2
+  fail "the transfer target's phone did not register"
+}
+translated_transfer_flow="$(publish_flow "$(jq -cn --arg extension "$translated_from" '{
+  name: "Translated transfer line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550198"]}},
+    {id: "translate", position: {x: 200, y: 0}, block: {type: "translate", caller_language: "en",
+      callee_language: {kind: "answering_user", fallback: "nl"}}},
+    {id: "desk", position: {x: 400, y: 0}, block: {type: "ring_extension",
+      extension: $extension, timeout_secs: 30}},
+    {id: "bye", position: {x: 600, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "translate"},
+    {from: "translate", port: "next", to: "desk"},
+    {from: "translate", port: "failed", to: "desk"},
+    {from: "desk", port: "no_answer", to: "bye"},
+    {from: "desk", port: "busy", to: "bye"},
+    {from: "desk", port: "unavailable", to: "bye"}
+  ]
+}')")"
+sed -e "s#REFER_TARGET#sip:$translated_to@office.test#" \
+  -e 's#EXPECTED_SIPFRAG#SIP/2\\.0 200#' \
+  "$here/phone_transfers_uas.xml" >"$work/scenarios/phone_transfers_a_translated_call_uas.xml"
+translator_container="$(start_translator_stub --connections 2 --max-secs 25)"
+transferor_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_transfers_a_translated_call_uas.xml \
+  -i "$stack_address" -p 5100 -mi "$stack_address" -mp 6170 \
+  -m 1 -timeout 180s)"
+target_container="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/phone_answers_uas.xml \
+  -i "$stack_address" -p 5101 -mi "$stack_address" -mp 6174 \
+  -m 1 -timeout 180s)"
+call_id="e2e-translated-transfer-$run@example.invalid"
+splits_before="$(logged siphon-pbx "the media engine split the call")"
+handed_before="$(logged siphon-pbx "its two parties are handed to the translator")"
+translated_transfer_engine_lines="$(engine_log | wc -l)"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_transferred_uac.xml \
+  -i "$stack_address" -p 5102 -mi "$stack_address" -mp 6178 \
+  -s +15550198 -cid_str "$call_id" \
+  -m 1 -timeout 180s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 40 "$work/sipp-$call_id.log" >&2
+  docker logs "$transferor_container" 2>&1 | tail -n 40 >&2
+  docker logs "$target_container" 2>&1 | tail -n 40 >&2
+  docker logs "$translator_container" 2>&1 | tail -n 30 >&2
+  docker rm --force "$transferor_container" "$target_container" "$translator_container" >/dev/null 2>&1 || true
+  fail "the translated call was not moved onto the transfer's target"
+fi
+phone_passed "$transferor_container" "the phone that transferred a translated call"
+phone_passed "$target_container" "the extension a translated call was transferred to"
+docker rm --force "$transferor_container" "$target_container" >/dev/null 2>&1 || true
+wait_for_stub "$translator_container"
+docker logs "$translator_container" >"$work/translator-transfer-$run.log" 2>&1 || true
+docker rm --force "$translator_container" >/dev/null 2>&1 || true
+transfer_saw="$(grep -F 'summary: ' "$work/translator-transfer-$run.log" | tail -n 1 | cut -d' ' -f2- || true)"
+# **Dialled twice**: once for the split on the transferor's pairing, once for the one asked for again.
+jq -e '.streams | length == 2' <<<"${transfer_saw:-null}" >/dev/null || {
+  printf '%s\n' "$transfer_saw" >&2
+  fail "the translator was dialled $(jq -r '.streams | length' <<<"${transfer_saw:-null}") time(s): the split was not started again after the transfer"
+}
+jq -e '.streams | all(.brief_status == 200)' <<<"$transfer_saw" >/dev/null ||
+  fail "a brief was not served: $(jq -c '[.streams[].brief_status]' <<<"$transfer_saw")"
+# The caller is on channel 0 of both, and channel 1 is somebody else's leg in each, **a different one the
+# second time**: the transferor's leg is gone and the target's has taken its place. The second brief is the
+# one that proves the mapping was cleared and written again rather than read stale.
+jq -e --arg call "$call_id" '
+  (.streams[0].brief.channels[0].sip_call_id == $call)
+  and (.streams[1].brief.channels[0].sip_call_id == $call)
+  and (.streams[0].brief.channels[1].sip_call_id | type == "string" and length > 0 and . != $call)
+  and (.streams[1].brief.channels[1].sip_call_id | type == "string" and length > 0 and . != $call)
+  and (.streams[1].brief.channels[1].sip_call_id != .streams[0].brief.channels[1].sip_call_id)' \
+  <<<"$transfer_saw" >/dev/null || {
+  printf '%s\n' "$transfer_saw" >&2
+  fail "the second brief does not name the target's leg in place of the transferor's: \
+$(jq -c '[.streams[].brief.channels]' <<<"$transfer_saw")"
+}
+# And who the caller is talking to: the transferor in the first brief, the target in the second.
+jq -e --arg from "$translated_from" --arg to "$translated_to" \
+  '.streams[0].brief.callee.number == $from and .streams[1].brief.callee.number == $to' \
+  <<<"$transfer_saw" >/dev/null ||
+  fail "the briefs do not name the transferor and then the target as the callee: \
+$(jq -c '[.streams[].brief.callee]' <<<"$transfer_saw")"
+# siphon-pbx's own account: split twice, the engine ended the first as detached (which leaves nobody
+# isolated, so it is recorded and nothing is stopped), and the parties were handed over again.
+[ "$(($(logged siphon-pbx "the media engine split the call") - splits_before))" -ge 2 ] ||
+  fail "siphon-pbx did not report the engine splitting the call twice"
+[ "$(($(logged siphon-pbx "its two parties are handed to the translator") - handed_before))" -ge 2 ] ||
+  fail "siphon-pbx did not report handing the parties to the translator again after the transfer"
+# **The engine's own word that nobody was left isolated.** A REFER transfer replaces the leg, which deletes the
+# engine call the first split was on, so that split ends `CallDeleted` (not `detached`, which this step first
+# assumed), and the second split is attached on a different engine call. Read from siphon-rtp's log and not
+# from siphon-pbx's, whose delivery of that first end is not guaranteed: siphon-sip routes it by the engine
+# call id, which can already be released when the end is published.
+transfer_split_lines="$(engine_log | tail -n +"$((translated_transfer_engine_lines + 1))" | grep -F "ws split" || true)"
+printf '%s\n' "$transfer_split_lines" | grep -F "ws split ended" | grep -qF "reason=CallDeleted" ||
+  fail "the engine did not end the first split because its call was deleted: $transfer_split_lines"
+[ "$(printf '%s\n' "$transfer_split_lines" | grep -o 'call_id="[^"]*"' | sort -u | grep -c "")" -ge 2 ] ||
+  fail "the second split was not attached on a different engine call: $transfer_split_lines"
+translated_transfer_record="$(call_record "$call_id")"
+jq -e --arg flow "$translated_transfer_flow" --arg from "$translated_from" \
+  '.flow_id == $flow and .final_code == 200
+   and .outcome.outcome == "answered" and .outcome.by == $from
+   and .translated_secs > 0' <<<"$translated_transfer_record" >/dev/null ||
+  fail "the translated, transferred call was kept as $translated_transfer_record"
 
 fi
 if step 3 "a phone transfers a call to an outside number: the organisation's own outbound flow chooses the trunk and the number shown"; then
