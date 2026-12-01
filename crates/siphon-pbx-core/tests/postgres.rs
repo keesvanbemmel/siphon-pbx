@@ -1833,7 +1833,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-            125, 126, 127,
+            125, 126, 127, 128,
         ]
     );
     drop(connection);
@@ -3905,7 +3905,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
-                124, 125, 126, 127,
+                124, 125, 126, 127, 128,
             ]
         );
     }
@@ -5751,6 +5751,60 @@ async fn a_block_can_never_claim_an_extension() {
         *siphon_pbx_flow::model::RANGE_DIGITS.start() > *extensions::NUMBER_DIGITS.end(),
         "a block's shortest number must be longer than the longest extension"
     );
+}
+
+#[tokio::test]
+async fn a_recording_sessions_source_address_is_kept_and_read_back_and_no_other_call_has_one() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let at: jiff::Timestamp = "2026-11-19T10:00:00Z".parse().expect("timestamp");
+    let metadata = json!({
+        "session_id": "c2Vzc2lvbg==", "participants": [], "streams": [], "participant_stream": [],
+    });
+    for (sip_call_id, source) in [
+        ("v4@example.invalid", Some("192.0.2.20")),
+        ("v6@example.invalid", Some("2001:db8::20")),
+        ("none@example.invalid", None),
+    ] {
+        calls::record_siprec(
+            database,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &calls::SiprecCall {
+                tenant: tenant.clone(),
+                sip_call_id: sip_call_id.to_owned(),
+                caller_number: String::new(),
+                caller_name: String::new(),
+                dialled_number: String::new(),
+                started_at: at,
+                ended_at: at,
+                recorded_parts: 0,
+                source: source.map(|source| source.parse().expect("address")),
+                metadata: metadata.clone(),
+            },
+        )
+        .await
+        .expect("record");
+    }
+    let read = |sip_call_id: &'static str| {
+        let tenant = tenant.clone();
+        async move {
+            calls::by_sip_call_id(database, &Viewer::Everything(tenant), sip_call_id)
+                .await
+                .expect("read")
+                .remove(0)
+        }
+    };
+    assert_eq!(
+        read("v4@example.invalid").await.siprec_source.as_deref(),
+        Some("192.0.2.20")
+    );
+    assert_eq!(
+        read("v6@example.invalid").await.siprec_source.as_deref(),
+        Some("2001:db8::20")
+    );
+    let none = read("none@example.invalid").await;
+    assert_eq!((none.origin, none.siprec_source), ("siprec", None));
+    test.finish().await.expect("cleanup");
 }
 
 #[tokio::test]
@@ -41778,7 +41832,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122, 123, 124, 125, 126, 127,
+            122, 123, 124, 125, 126, 127, 128,
         ]
     );
     drop(connection);
@@ -42180,7 +42234,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         report.applied,
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
-            123, 124, 125, 126, 127
+            123, 124, 125, 126, 127, 128
         ]
     );
     assert_eq!(report.schema_version, latest_version());

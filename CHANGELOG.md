@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A SIPREC call keeps the address of the recording client that sent it.** It is stored on the call
+  (`calls.siprec_source`, migration 0128, expanding), kept on the channel so it survives a restart of siphon-pbx
+  (a session an earlier build remembered is still finished, without one), and returned as `siprec_source` on the
+  call and on the call of a recording. A session whose metadata names nobody with a number reads "recorded by
+  192.0.2.20" in the calls and recordings lists, and the call detail lists the address as "Recorded by".
+
 ### Fixed
 
 - **A SIP-over-TLS leg through the TLS proxy is captured at the PBX's public address.** siphon-sip reports the local

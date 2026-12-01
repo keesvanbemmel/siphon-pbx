@@ -115,6 +115,8 @@ impl SiprecDecider for FakeDecider {
 #[derive(Default)]
 struct FakeControl {
     said: Mutex<Vec<String>>,
+    /// What was asked to be kept on the channel, for a restart to find.
+    remembered: Mutex<Vec<Taken>>,
     fail_accept: bool,
 }
 impl FakeControl {
@@ -134,6 +136,10 @@ impl FakeControl {
 impl SiprecControl for FakeControl {
     fn remember<'a>(&'a self, taken: &'a Taken) -> VerbFuture<'a> {
         self.say(format!("remember {} {}", taken.tenant, taken.key.len()));
+        self.remembered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(taken.clone());
         Box::pin(async { Ok(()) })
     }
     fn accept<'a>(&'a self, directory: &'a str) -> VerbFuture<'a> {
@@ -453,6 +459,11 @@ async fn a_taken_session_is_kept_as_a_call_with_its_file_stored_and_its_upload_m
     assert_eq!(call.caller_name, "Alice");
     assert_eq!(call.dialled_number, "+15550100002");
     assert_eq!(call.recorded_parts, 1);
+    assert_eq!(
+        call.source,
+        Some("198.51.100.20".parse().unwrap()),
+        "the recording client's address is on the call"
+    );
     assert_eq!(call.metadata, session_metadata());
     let parts = world.history.parts.lock().unwrap().clone();
     assert_eq!(parts.len(), 1);
@@ -642,6 +653,7 @@ async fn a_session_taken_before_a_restart_is_finished_from_its_channel_variables
             VARIABLE_KEY: key,
             VARIABLE_TENANT: TENANT,
             VARIABLE_STARTED_AT: "2026-11-19T09:59:00Z",
+            VARIABLE_SOURCE: "198.51.100.20",
         },
     });
     let taken = Taken::from_snapshot(&snapshot).expect("a session of ours");
@@ -667,7 +679,64 @@ async fn a_session_taken_before_a_restart_is_finished_from_its_channel_variables
         call.started_at,
         "2026-11-19T09:59:00Z".parse::<Timestamp>().unwrap()
     );
+    assert_eq!(
+        call.source,
+        Some("198.51.100.20".parse().unwrap()),
+        "the address survived the restart"
+    );
     assert_eq!(world.history.parts.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_source_a_session_is_remembered_with_is_the_offers_and_what_is_remembered_is_read_back()
+{
+    let world = world(record(), FakeHistory::default());
+    let control = FakeControl::default();
+    session(
+        &world,
+        &control,
+        &["s-0.opus"],
+        in_directory(&["s-0.opus"]),
+        session_metadata(),
+    )
+    .await;
+
+    let remembered = control.remembered.lock().unwrap().clone();
+    assert_eq!(remembered.len(), 1);
+    assert_eq!(remembered[0].source, Some("198.51.100.20".parse().unwrap()));
+    // What the channel is given is what a restart reads back, name for name.
+    let snapshot = serde_json::json!({"vars": {
+        VARIABLE_KEY: remembered[0].key,
+        VARIABLE_TENANT: remembered[0].tenant.as_str(),
+        VARIABLE_STARTED_AT: remembered[0].started_at.to_string(),
+        VARIABLE_SOURCE: remembered[0].source.unwrap().to_string(),
+    }});
+    assert_eq!(Taken::from_snapshot(&snapshot), Some(remembered[0].clone()));
+}
+
+#[test]
+fn a_session_an_older_build_remembered_without_a_source_is_still_taken() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let without = serde_json::json!({"vars": {
+        VARIABLE_KEY: key, VARIABLE_TENANT: TENANT, VARIABLE_STARTED_AT: "2026-11-19T09:59:00Z",
+    }});
+    let taken = Taken::from_snapshot(&without).expect("still ours, though it names no source");
+    assert_eq!(taken.source, None);
+    // The same snapshot with the variable is taken with it: the absence above is the variable's, not the reader's.
+    let with = serde_json::json!({"vars": {
+        VARIABLE_KEY: key, VARIABLE_TENANT: TENANT, VARIABLE_STARTED_AT: "2026-11-19T09:59:00Z",
+        VARIABLE_SOURCE: "198.51.100.20",
+    }});
+    assert_eq!(
+        Taken::from_snapshot(&with).expect("ours").source,
+        Some("198.51.100.20".parse().unwrap())
+    );
+    // A value that is no address is no source, and the session is still taken.
+    let garbled = serde_json::json!({"vars": {
+        VARIABLE_KEY: key, VARIABLE_TENANT: TENANT, VARIABLE_STARTED_AT: "2026-11-19T09:59:00Z",
+        VARIABLE_SOURCE: "not-an-address",
+    }});
+    assert_eq!(Taken::from_snapshot(&garbled).expect("ours").source, None);
 }
 
 #[test]

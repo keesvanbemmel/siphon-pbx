@@ -25,6 +25,7 @@
     },
     "sip_call_id": "placed@example.invalid",
     "siprec": null,
+    "siprec_source": null,
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
     "trunk_id": null,
@@ -70,6 +71,7 @@
     },
     "sip_call_id": "group@example.invalid",
     "siprec": null,
+    "siprec_source": null,
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
     "trunk_id": null,
@@ -102,6 +104,7 @@
     },
     "sip_call_id": "bot@example.invalid",
     "siprec": null,
+    "siprec_source": null,
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
     "translated_secs": 42,
@@ -178,6 +181,7 @@
         }
       ]
     },
+    "siprec_source": "192.0.2.20",
     "started_at": "2026-09-29T09:00:00Z",
     "trace": [],
     "trunk_id": null,

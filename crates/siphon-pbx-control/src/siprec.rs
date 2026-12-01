@@ -46,6 +46,8 @@ use crate::recordings::{Recordings, SIPREC_DIRECTORY_PREFIX};
 pub const VARIABLE_KEY: &str = "siphon_pbx_siprec_key";
 pub const VARIABLE_TENANT: &str = "siphon_pbx_siprec_tenant";
 pub const VARIABLE_STARTED_AT: &str = "siphon_pbx_siprec_started_at";
+/// The recording client's address. A session an earlier release took has none.
+pub const VARIABLE_SOURCE: &str = "siphon_pbx_siprec_source";
 
 /// The response a session that could not be decided is refused with: never a 200 on a guess.
 const UNDECIDED: (u16, &str) = (500, "Server Internal Error");
@@ -97,6 +99,8 @@ pub struct Taken {
     pub key: String,
     pub tenant: TenantId,
     pub started_at: Timestamp,
+    /// The recording client's own address. `None` for a session an earlier release took, which kept none.
+    pub source: Option<IpAddr>,
 }
 
 impl Taken {
@@ -110,6 +114,9 @@ impl Taken {
             key: key.to_owned(),
             tenant: TenantId::new(read(VARIABLE_TENANT)?.to_owned()),
             started_at: read(VARIABLE_STARTED_AT)?.parse().ok()?,
+            // Absent for a session an earlier release took, and that session is still finished: only the
+            // address is missing from its call.
+            source: read(VARIABLE_SOURCE).and_then(|source| source.parse().ok()),
         })
     }
 }
@@ -201,7 +208,7 @@ impl SiprecDecider for DatabaseSiprecDecider {
 
 /// What this module does to a recording session on siphon-sip.
 pub trait SiprecControl: Send + Sync {
-    /// Keep the session's key, organisation and start on the channel, for a restart to find.
+    /// Keep the session's key, organisation, start and source on the channel, for a restart to find.
     fn remember<'a>(&'a self, taken: &'a Taken) -> VerbFuture<'a>;
     /// Take the session, recorded as one stereo Ogg Opus file per two-party session into `directory`.
     fn accept<'a>(&'a self, directory: &'a str) -> VerbFuture<'a>;
@@ -295,6 +302,7 @@ pub async fn run(
         key,
         tenant,
         started_at: services.clock.now(),
+        source: Some(offer.source),
     };
     // Before the accept, so a restart between the two still finds a session it can finish.
     if let Err(error) = control.remember(&taken).await {
@@ -448,6 +456,7 @@ async fn keep(
         started_at: taken.started_at,
         ended_at: services.clock.now().max(taken.started_at),
         recorded_parts: u32::try_from(files.len()).unwrap_or(u32::MAX),
+        source: taken.source,
         metadata,
     };
     let call_id = match services.history.record_siprec(&call).await {
