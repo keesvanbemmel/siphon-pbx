@@ -2932,8 +2932,9 @@ organisation's, listed, played and delivered exactly as a call a flow recorded.
   `siprec`, outcome `siprec_recorded`, caller the left participant and dialled party the right, direction null
   (RFC 7865 metadata has no direction), and its parts are stored with `source` `siprec`. Its upload is queued in
   the same transaction and made due when the import ends, as a recorded call's is.
-- **Across a restart of siphon-pbx.** The session's key, organisation and start are set as channel variables
-  before the `accept`; a reattached channel carrying them is finished from them, waiting for the same event.
+- **Across a restart of siphon-pbx.** The session's key, organisation, start and source address are set as channel
+  variables before the `accept` (the address ends up in `calls.siprec_source`; a session an earlier build remembered
+  has none); a reattached channel carrying them is finished from them, waiting for the same event.
 - **What is left behind** is swept: a session directory untouched for a day (an import that never came, or a file
   one kept) is removed by the recordings sweep, as an engine file nobody imported is.
 - **Not built:** the live tee of a session to a WebSocket (siphon-sip has it); it is a separate decision.

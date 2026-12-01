@@ -2167,6 +2167,9 @@ export interface RecordedCall {
   called_number: string;
   /** Null for a recording session another PBX sent (SIPREC): its metadata does not say which way the call went. */
   direction: CallDirection | null;
+  /** For a recording session another PBX sent (SIPREC): the address of the recording client. Null for every other
+   *  call, and for a session recorded before it was kept. */
+  siprec_source: string | null;
   started_at: string;
   ended_at: string;
   duration_ms: number;
@@ -2579,6 +2582,9 @@ export interface CallRecord {
   voice_bots: CallVoiceBot[] | null;
   /** For a recording session another PBX sent (`origin` `siprec`): its final metadata. Null for every other call. */
   siprec: SiprecSession | null;
+  /** For a recording session another PBX sent: the address of the recording client. Null for every other call, and
+   *  for a session recorded before it was kept. */
+  siprec_source: string | null;
   /** Who holds the call against deletion by age, or null when nobody does. An organisation cannot lift the
    *  operator's hold. */
   legal_hold: CallHolder | null;

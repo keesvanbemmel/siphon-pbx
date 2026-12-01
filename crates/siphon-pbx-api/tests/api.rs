@@ -20089,6 +20089,7 @@ async fn a_siprec_call_shows_its_participants_read_leniently() {
                 .checked_add(jiff::SignedDuration::from_secs(30))
                 .expect("time"),
             recorded_parts: 0,
+            source: None,
             metadata: json!({
                 "session_id": "c2Vzc2lvbg==",
                 "participants": [
@@ -20113,6 +20114,109 @@ async fn a_siprec_call_shows_its_participants_read_leniently() {
             {"participant_id": "p-b", "aor": "sip:610@192.0.2.20", "name": "Front desk"},
             {"participant_id": "p-c", "aor": "sip:611@192.0.2.20", "name": "Back office"},
         ])
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The address of the recording client reaches the call log and the recordings list for a recording session
+/// another PBX sent, a session recorded before it was kept shows none, and an ordinary recorded call shows none
+/// either (the positive control: the same two reads do show it where there is one).
+#[tokio::test]
+async fn a_siprec_call_and_its_recording_show_the_address_that_sent_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let at: jiff::Timestamp = "2026-09-29T09:00:00Z".parse().expect("time");
+    let metadata = json!({
+        "session_id": "c2Vzc2lvbg==",
+        "participants": [],
+        "streams": [],
+        "participant_stream": [],
+    });
+    for (sip_call_id, source) in [
+        ("with-source@example.invalid", Some("192.0.2.20")),
+        ("older@example.invalid", None),
+    ] {
+        let call_id = siphon_pbx_core::calls::record_siprec(
+            &test.database,
+            &siphon_pbx_core::instances::NodeId::default(),
+            &siphon_pbx_core::calls::SiprecCall {
+                tenant: tenant.clone(),
+                sip_call_id: sip_call_id.to_owned(),
+                caller_number: String::new(),
+                caller_name: String::new(),
+                dialled_number: String::new(),
+                started_at: at,
+                ended_at: at + jiff::SignedDuration::from_secs(30),
+                recorded_parts: 1,
+                source: source.map(|source| source.parse().expect("address")),
+                metadata: metadata.clone(),
+            },
+        )
+        .await
+        .expect("record the recording session");
+        siphon_pbx_core::call_recordings::store(
+            &test.database,
+            &tenant,
+            &call_id,
+            &siphon_pbx_core::call_recordings::NewPart {
+                position: 1,
+                started_at: at,
+                key: &format!("key-{sip_call_id}"),
+                format: siphon_pbx_core::call_recordings::Format::Wav,
+                source: siphon_pbx_core::call_recordings::Source::Siprec,
+                audio: &wav(),
+            },
+        )
+        .await
+        .expect("store the recording");
+    }
+    a_recorded_call(&test, &tenant, "plain@example.invalid", at).await;
+
+    let source_of_call = |reply: &Reply| reply.body[0]["siprec_source"].clone();
+    let with = office
+        .get("/api/v1/calls?call_id=with-source@example.invalid")
+        .await;
+    assert_eq!(with.status, StatusCode::OK, "{}", with.body);
+    assert_eq!(source_of_call(&with), json!("192.0.2.20"));
+    let older = office
+        .get("/api/v1/calls?call_id=older@example.invalid")
+        .await;
+    assert_eq!(source_of_call(&older), json!(null));
+    assert_eq!(older.body[0]["origin"], "siprec");
+    let plain = office
+        .get("/api/v1/calls?call_id=plain@example.invalid")
+        .await;
+    assert_eq!(source_of_call(&plain), json!(null));
+    assert_eq!(plain.body[0]["origin"], "sip");
+
+    let recordings = office.get("/api/v1/recordings").await;
+    assert_eq!(recordings.status, StatusCode::OK, "{}", recordings.body);
+    let mut seen: Vec<(String, serde_json::Value)> = recordings.body["recordings"]
+        .as_array()
+        .expect("recordings")
+        .iter()
+        .map(|recording| {
+            (
+                recording["call"]["sip_call_id"]
+                    .as_str()
+                    .expect("call id")
+                    .to_owned(),
+                recording["call"]["siprec_source"].clone(),
+            )
+        })
+        .collect();
+    seen.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        seen,
+        vec![
+            ("older@example.invalid".to_owned(), json!(null)),
+            ("plain@example.invalid".to_owned(), json!(null)),
+            (
+                "with-source@example.invalid".to_owned(),
+                json!("192.0.2.20")
+            ),
+        ]
     );
     test.finish().await.expect("cleanup");
 }
@@ -20254,6 +20358,7 @@ async fn a_members_call_log_is_the_shape_the_web_app_reads() {
                 .checked_add(jiff::SignedDuration::from_secs(60))
                 .expect("time"),
             recorded_parts: 0,
+            source: Some("192.0.2.20".parse().expect("address")),
             metadata: json!({
                 "session_id": "c2Vzc2lvbg==",
                 "sip_session_ids": ["call-1@example.test"],

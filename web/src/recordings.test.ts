@@ -44,6 +44,7 @@ describe("a page of recordings as the server sends it", () => {
       "ended_at",
       "id",
       "sip_call_id",
+      "siprec_source",
       "started_at",
     ]);
     expect(directionLabel(recording.call.direction)).toBe("In");
@@ -110,6 +111,21 @@ describe("the Recordings page", () => {
     );
     expect(html).toContain("+15550142 → +15550100");
     expect(html).toContain("Test Caller");
+  });
+
+  it("says which address recorded a session that named nobody, and keeps the old words without one", () => {
+    const named = (siprecSource: string | null) => ({
+      ...recording,
+      source: "siprec" as const,
+      call: { ...recording.call, caller_number: "", called_number: "", siprec_source: siprecSource },
+    });
+    const table = (siprecSource: string | null) =>
+      renderToStaticMarkup(
+        createElement(RecordingTable, { recordings: [named(siprecSource)], selected: null, onSelect: () => undefined }),
+      );
+    expect(table("192.0.2.20")).toContain("recorded by 192.0.2.20");
+    expect(table(null)).toContain("recorded by another PBX");
+    expect(table(null)).not.toContain("recorded by 192.0.2.20");
   });
 
   it("offers the player, the download and the call", () => {

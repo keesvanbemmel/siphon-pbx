@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CallLeg, CallRecord, LegOutcome, RecordedTraceEntry } from "./api/types";
 import memberCalls from "./api/member-calls.fixture.json";
 import handedOver from "./api/handed-over-trace.fixture.json";
-import { RECORDED_ELSEWHERE, botReportWords, callFacts, callLine, callLegs, callLength, endedByWords, callPath, flowVersionKey, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, stepLabel } from "./callLog";
+import { RECORDED_ELSEWHERE, botReportWords, callFacts, callLine, callLegs, callLength, endedByWords, callPath, flowVersionKey, legOutcome, missedByThem, outcomeSentence, outcomeView, placedBy, recordedBy, stepLabel } from "./callLog";
 import type { Directory } from "./directory";
 import type { Flow } from "./flow/model";
 
@@ -98,6 +98,7 @@ function record(overrides: Partial<CallRecord> = {}): CallRecord {
     caller_withheld: null,
     voice_bots: null,
     siprec: null,
+    siprec_source: null,
     legal_hold: null,
     ...overrides,
   };
@@ -432,6 +433,8 @@ describe("a member's call log", () => {
     const session = byCallId("siprec@example.invalid");
     expect(session.origin).toBe("siprec");
     expect(outcomeView(session.outcome)).toEqual({ label: "recorded from another PBX", tone: "ok" });
+    expect(session.siprec_source).toBe("192.0.2.20");
+    expect(callFacts(session)).toContainEqual({ label: "Recorded by", value: "192.0.2.20" });
     expect(callFacts(session)).toContainEqual({ label: "Participant", value: "Alice (sip:+15550100001@example.test)" });
     expect(callFacts(session)).toContainEqual({ label: "Participant", value: "sip:+15550100002@example.test" });
   });
@@ -462,6 +465,24 @@ describe("a recording session another PBX sent", () => {
   it("names its caller, or says it was recorded elsewhere rather than unknown", () => {
     expect(placedBy(record({ origin: "siprec", caller_number: "610" }))).toBe("610");
     expect(placedBy(record({ origin: "siprec", caller_number: "" }))).toBe(RECORDED_ELSEWHERE);
+  });
+
+  it("says which address recorded it when nobody was named, and keeps the old words only without one", () => {
+    expect(placedBy(record({ origin: "siprec", caller_number: "", siprec_source: "192.0.2.20" }))).toBe(
+      "recorded by 192.0.2.20",
+    );
+    // A caller who was named still wins over the address.
+    expect(placedBy(record({ origin: "siprec", caller_number: "610", siprec_source: "192.0.2.20" }))).toBe("610");
+    expect(recordedBy(null)).toBe(RECORDED_ELSEWHERE);
+    expect(recordedBy("192.0.2.20")).toBe("recorded by 192.0.2.20");
+  });
+
+  it("shows the source as a fact of a recording session, and leaves it out without one or for another call", () => {
+    expect(callFacts(record({ origin: "siprec", siprec_source: "192.0.2.20" }))).toEqual([
+      { label: "Recorded by", value: "192.0.2.20" },
+    ]);
+    expect(callFacts(record({ origin: "siprec", siprec_source: null }))).toEqual([]);
+    expect(callFacts(record({ origin: "sip", siprec_source: null }))).toEqual([]);
   });
 
   it("draws no arrow to a party nobody named, and keeps the arrow when one was", () => {

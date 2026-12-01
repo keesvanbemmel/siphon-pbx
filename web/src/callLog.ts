@@ -321,6 +321,12 @@ export function missedByThem(call: CallRecord): boolean {
 /** What a recording session another PBX sent (SIPREC) is called when its metadata named nobody with a number. */
 export const RECORDED_ELSEWHERE = "recorded by another PBX";
 
+/** What a recording session another PBX sent is called when nobody in its metadata has a number: where it came
+ *  from when the address was kept, otherwise only that it was recorded elsewhere. */
+export function recordedBy(source: string | null): string {
+  return source ? `recorded by ${source}` : RECORDED_ELSEWHERE;
+}
+
 /** `from → to`, or `from` alone when nothing was dialled: an arrow pointing at nothing says nothing. */
 export function callLine(from: string, to: string): string {
   return to ? `${from} → ${to}` : from;
@@ -330,7 +336,7 @@ export function callLine(from: string, to: string): string {
  *  phone did, otherwise the number it came from. A call placed through the API from an extension names both,
  *  since the person did not dial it. */
 export function placedBy(call: CallRecord): string {
-  if (call.origin === "siprec") return call.caller_number || RECORDED_ELSEWHERE;
+  if (call.origin === "siprec") return call.caller_number || recordedBy(call.siprec_source);
   if (call.origin === "api") {
     const token = `API token ${call.api_token?.name ?? "(unknown)"}`;
     return call.caller_extension ? `${token}, from extension ${call.caller_extension}` : token;
@@ -405,6 +411,7 @@ export function callFacts(call: CallRecord): CallFact[] {
       value: call.translation_end_reason ? `for ${length}, ended: ${call.translation_end_reason}` : `for ${length}`,
     });
   }
+  if (call.origin === "siprec" && call.siprec_source) facts.push({ label: "Recorded by", value: call.siprec_source });
   for (const participant of call.siprec?.participants ?? []) {
     const value =
       participant.name && participant.aor ? `${participant.name} (${participant.aor})` : participant.name || participant.aor;
