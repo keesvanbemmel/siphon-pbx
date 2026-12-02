@@ -382,11 +382,11 @@ if [ "$acme" = 1 ]; then
   # handshake verifies against Pebble's root alone. The first handshake of a name is what asks Caddy to obtain it,
   # so this waits for the obtain to finish rather than reading a certificate that is not there yet.
   issued_by_pebble() {
-    local name="$1" issuer=""
-    for _ in $(seq 90); do
-      if echo | openssl s_client -connect "127.0.0.1:$https_port" -servername "$name" -CAfile "$root" \
+    local name="$1" issuer="" deadline=$((SECONDS + 90))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+      if echo | timeout 20 openssl s_client -connect "127.0.0.1:$https_port" -servername "$name" -CAfile "$root" \
         -verify_return_error -verify_hostname "$name" >"$work/handshake-$name.log" 2>&1; then
-        issuer="$(openssl s_client -connect "127.0.0.1:$https_port" -servername "$name" </dev/null 2>/dev/null |
+        issuer="$(timeout 20 openssl s_client -connect "127.0.0.1:$https_port" -servername "$name" </dev/null 2>/dev/null |
           openssl x509 -noout -issuer 2>/dev/null)" || true
         case "$issuer" in
           *"Pebble Intermediate CA"*)
