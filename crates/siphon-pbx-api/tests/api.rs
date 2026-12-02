@@ -12088,6 +12088,70 @@ async fn enter_as_the_operator(operator: &mut App, id: &str, hostname: &str) -> 
     inside
 }
 
+/// An organisation an operator provisioned through the API often has no administrator yet: nobody has
+/// accepted its invite. Acting as it needs only a hostname, so the operator can still run it, every change
+/// is still written into its log under the operator, and the first administrator's invite still works.
+#[tokio::test]
+async fn an_operator_acts_as_an_organisation_that_has_no_administrator_yet() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut operator = App::new(&test);
+    let created = operator
+        .json("POST", "/api/v1/operator/setup", operator_setup(CODE))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let (id, link) = create_organisation(
+        &mut operator,
+        "Example Office",
+        "office.test",
+        "admin@example.com",
+    )
+    .await;
+    let record = operator
+        .get(&format!("/api/v1/operator/organisations/{id}"))
+        .await;
+    assert_eq!(record.status, StatusCode::OK, "{}", record.body);
+    assert_eq!(record.body["has_administrator"], false, "{}", record.body);
+
+    let mut inside = enter_as_the_operator(&mut operator, &id, "office.test").await;
+    let made = inside
+        .json("POST", "/api/v1/mailboxes", json!({ "name": "Reception" }))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+    let log = inside.get("/api/v1/audit?limit=1").await;
+    assert_eq!(log.status, StatusCode::OK, "{}", log.body);
+    assert_eq!(log.body[0]["actor_kind"], "operator", "{}", log.body);
+    assert_eq!(log.body[0]["actor"], "Robin Hale", "{}", log.body);
+    // The carve-outs hold here as anywhere: a link that adds somebody is refused in a view.
+    let invited = inside
+        .json(
+            "POST",
+            "/api/v1/users/invites",
+            json!({ "email": "kim@example.com", "role": "admin" }),
+        )
+        .await;
+    assert_eq!(error_code(&invited), "secret_in_a_view", "{}", invited.body);
+
+    // Acting as it set nothing up: it still has no administrator, and its first one can still accept.
+    let record = operator
+        .get(&format!("/api/v1/operator/organisations/{id}"))
+        .await;
+    assert_eq!(record.body["has_administrator"], false, "{}", record.body);
+    let mut office = operator.at("office.test");
+    let accepted = office
+        .json(
+            "POST",
+            "/api/v1/setup",
+            organisation_setup(&invite_token(&link)),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    let record = operator
+        .get(&format!("/api/v1/operator/organisations/{id}"))
+        .await;
+    assert_eq!(record.body["has_administrator"], true, "{}", record.body);
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn an_operator_enters_an_organisation_from_the_console_and_leaves_it_again() {
     let test = TestDatabase::migrated().await.expect("test database");

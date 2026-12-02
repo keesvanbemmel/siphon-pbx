@@ -6,6 +6,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **An operator can act as an organisation that has no administrator yet.** The console offered "Act as this
+  organisation" only once somebody had accepted the organisation's first-admin invite, although the server needs
+  only a hostname to open the view. An organisation provisioned and run through the operator API is now entered
+  the same way, its changes are written into its log under the operator, and its first administrator can still
+  accept the invite afterwards. The console's state for such an organisation reads "No administrator yet" (and
+  "Has administrator" once somebody has accepted) instead of "Not invited" and "Set up".
+
 ### Added
 
 - **Cap and meter translated calls.** The operator can limit how many calls may be translated at once, for the whole
