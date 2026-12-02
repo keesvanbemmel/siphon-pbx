@@ -16,7 +16,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   password needs `trunks:secrets`, as changing the host does) and in migration 0130. The host stays the registrar
   and address-of-record domain, so a REGISTER and a call out keep the domain in their Request-URI, To and From
   while they are sent to the proxy; it is served to siphon-sip as `proxy` in the registrant and gateway rows
-  (needs the siphon-sip release that reads it) and used as the `next_hop` of a dial. The proxy host is found by
+  (siphon-sip 1.22.0, which the telephony stack now pins) and used as the `next_hop` of a dial. The proxy host is found by
   A/AAAA records, never SRV, so a URI with no port is sent to 5060 (5061 over TLS): give a port when the
   carrier's is not that. Left empty, nothing changes.
 - **Cap and meter translated calls.** The operator can limit how many calls may be translated at once, for the whole
