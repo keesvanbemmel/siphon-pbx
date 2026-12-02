@@ -8541,12 +8541,13 @@ pub(crate) fn outbound_leg(
         Identification::TrunkAccount => account.or_else(|| presented.clone()),
     };
     let mut leg = OutboundLeg {
+        // The Request-URI names the trunk's domain; the INVITE goes to its proxy when it has one.
         uri: format!("sip:{number}@{host}"),
         from,
         p_asserted_identity: presented,
         headers: caller_id_headers(caller_id),
         carrier_media: route.carrier_media,
-        next_hop: route.next_hop,
+        next_hop: route.proxy_hop.unwrap_or(route.next_hop),
         relay: None,
     };
     match route.leaves_from {
@@ -8955,6 +8956,7 @@ pub(crate) mod tests {
     /// number it presents (what every trunk did before that was a setting).
     fn carrier_route() -> crate::resolve::TrunkRoute {
         crate::resolve::TrunkRoute {
+            proxy_hop: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             identity: Some("account".to_owned()),
@@ -8968,6 +8970,7 @@ pub(crate) mod tests {
     /// The same trunk, at a carrier that names its endpoint after the account instead.
     fn carrier_route_keyed_on_the_account() -> crate::resolve::TrunkRoute {
         crate::resolve::TrunkRoute {
+            proxy_hop: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             carrier_identifies_us_by: Identification::TrunkAccount,
             ..carrier_route()
@@ -8998,6 +9001,35 @@ pub(crate) mod tests {
             Some("sip:+15550123@office.test")
         );
         assert_eq!(leg.uri, "sip:+15550100@carrier.test:5060");
+    }
+
+    #[test]
+    fn a_trunk_with_a_proxy_names_its_domain_in_the_request_uri_and_sends_the_invite_to_the_proxy()
+    {
+        let leg = outbound_leg(
+            "+15550100",
+            crate::resolve::TrunkRoute {
+                proxy_hop: Some("sip:sbc.example.com:5060;transport=udp".to_owned()),
+                ..carrier_route_keyed_on_the_account()
+            },
+            &CallerId::Caller,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(leg.uri, "sip:+15550100@carrier.test:5060");
+        assert_eq!(leg.next_hop, "sip:sbc.example.com:5060;transport=udp");
+        assert_eq!(leg.from.as_deref(), Some("sip:account@carrier.test"));
+        // The control: the same route without a proxy goes to the domain.
+        let direct = outbound_leg(
+            "+15550100",
+            carrier_route_keyed_on_the_account(),
+            &CallerId::Caller,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert_eq!(direct.next_hop, "sip:carrier.test:5060;transport=udp");
     }
 
     #[test]
@@ -9060,6 +9092,7 @@ pub(crate) mod tests {
         // Authentication by source address: there is no account to name, so the number is better than
         // nothing. The database refuses this pair, so it only arises on a trunk changed underneath us.
         let route = crate::resolve::TrunkRoute {
+            proxy_hop: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             identity: None,
             ..carrier_route_keyed_on_the_account()
@@ -9096,6 +9129,7 @@ pub(crate) mod tests {
     #[test]
     fn the_trunks_own_number_is_presented_when_the_trunk_has_one_and_nothing_when_it_has_none() {
         let with_a_number = || crate::resolve::TrunkRoute {
+            proxy_hop: None,
             presented_number: Some("+15550199".to_owned()),
             ..carrier_route()
         };
@@ -9118,6 +9152,7 @@ pub(crate) mod tests {
         let keyed = outbound_leg(
             "+15550100",
             crate::resolve::TrunkRoute {
+                proxy_hop: None,
                 carrier_identifies_us_by: Identification::TrunkAccount,
                 ..with_a_number()
             },
@@ -9176,6 +9211,7 @@ pub(crate) mod tests {
     #[test]
     fn a_trunk_authenticating_by_address_with_nothing_to_present_names_no_identity() {
         let route = crate::resolve::TrunkRoute {
+            proxy_hop: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             identity: None,
             ..carrier_route()
@@ -11876,6 +11912,7 @@ pub(crate) mod tests {
             let diversion_headers = self.diversion_headers;
             Box::pin(async move {
                 Ok(known.map(|route| crate::resolve::TrunkRoute {
+                    proxy_hop: None,
                     carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                     next_hop: route.replace("{trunk}", trunk),
                     identity,
@@ -24820,6 +24857,7 @@ pub(crate) mod tests {
         let relayed = outbound_leg(
             "+15550100",
             crate::resolve::TrunkRoute {
+                proxy_hop: None,
                 leaves_from: owned_by_node_a("trunk-1"),
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Srtp,
                 ..carrier_route()
@@ -24868,6 +24906,7 @@ pub(crate) mod tests {
             outbound_leg(
                 "+15550100",
                 crate::resolve::TrunkRoute {
+                    proxy_hop: None,
                     leaves_from: owned_by_node_a("trunk-1"),
                     presented_number: presented_number.map(str::to_owned),
                     ..carrier_route()
@@ -24910,6 +24949,7 @@ pub(crate) mod tests {
     #[test]
     fn a_call_out_through_a_trunk_no_reachable_node_owns_is_no_leg() {
         let route = crate::resolve::TrunkRoute {
+            proxy_hop: None,
             leaves_from: crate::resolve::LeavesFrom::Nowhere {
                 reason: "no node owns the trunk now",
             },
@@ -24945,6 +24985,7 @@ pub(crate) mod tests {
         let by_address = outbound_leg(
             "+15550100",
             crate::resolve::TrunkRoute {
+                proxy_hop: None,
                 identity: None,
                 ..carrier_route()
             },
@@ -24986,6 +25027,7 @@ pub(crate) mod tests {
                 let relayed = outbound_leg(
                     "+15550100",
                     crate::resolve::TrunkRoute {
+                        proxy_hop: None,
                         leaves_from: owned_by_node_a("trunk-1"),
                         ..route.clone()
                     },

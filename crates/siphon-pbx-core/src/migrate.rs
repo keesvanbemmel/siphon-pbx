@@ -1167,6 +1167,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 127,
         sql: include_str!("../migrations/0129_translation_limits.sql"),
     },
+    // Expanding: a trunk's optional outbound proxy, one nullable column nothing older reads. `compatible_from`
+    // stays at 127.
+    Migration {
+        version: 130,
+        name: "trunk proxy",
+        compatible_from: 127,
+        sql: include_str!("../migrations/0130_trunk_proxy.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

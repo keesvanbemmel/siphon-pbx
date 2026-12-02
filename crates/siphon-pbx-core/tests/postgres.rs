@@ -1833,7 +1833,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-            125, 126, 127, 128, 129,
+            125, 126, 127, 128, 129, 130,
         ]
     );
     drop(connection);
@@ -3905,7 +3905,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
                 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
-                124, 125, 126, 127, 128, 129,
+                124, 125, 126, 127, 128, 129, 130,
             ]
         );
     }
@@ -4385,6 +4385,17 @@ async fn publish_claiming(
             .await
             .expect("the column the directory reads");
     }
+    // The same for the trunk's proxy (migration 0130), which every read of a trunk selects.
+    database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE trunks ADD COLUMN IF NOT EXISTS proxy text",
+            &[],
+        )
+        .await
+        .expect("the trunk column the directory reads");
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
@@ -12962,6 +12973,7 @@ fn ip_trunk(name: &str, networks: &[&str]) -> TrunkSettings {
         preferred_node: None,
         outbound_via_owner: false,
         carries_extensions: false,
+        proxy: None,
         name: name.to_owned(),
         direction: Direction::Both,
         host: "sip.example.com".to_owned(),
@@ -32524,6 +32536,168 @@ async fn an_extension_longer_than_the_dialling_plans_extensions_is_refused_namin
 }
 
 #[tokio::test]
+async fn a_trunks_proxy_is_stored_normalised_read_back_served_and_cleared() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let key = MasterKey::new([9; 32]);
+    // A domain that resolves nowhere: the proxy is the only place its requests can go.
+    let settings = |proxy: Option<&str>| TrunkSettings {
+        host: "carrier.invalid".to_owned(),
+        proxy: proxy.map(str::to_owned),
+        ..digest_trunk("Carrier", Some("carrier secret"))
+    };
+
+    // The control: a trunk with no proxy reads back none, stored as NULL.
+    let plain = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &TrunkSettings {
+            name: "Plain".to_owned(),
+            username: Some("plain-account".to_owned()),
+            ..settings(None)
+        },
+    )
+    .await
+    .expect("a trunk with no proxy");
+    assert_eq!(plain.proxy, None);
+
+    let proxied = trunks::create(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &settings(Some(" SIP:SBC.Example.COM:5060;Transport=UDP ")),
+    )
+    .await
+    .expect("a trunk with a proxy");
+    assert_eq!(
+        proxied.proxy.as_deref(),
+        Some("sip:sbc.example.com:5060;transport=udp")
+    );
+    let stored: Option<String> = test
+        .database
+        .get()
+        .await
+        .expect("connection")
+        .query_one(
+            "SELECT proxy FROM trunks WHERE id = $1::text::uuid",
+            &[&proxied.id.as_str()],
+        )
+        .await
+        .expect("row")
+        .get(0);
+    assert_eq!(
+        stored.as_deref(),
+        Some("sip:sbc.example.com:5060;transport=udp"),
+        "stored as normalised"
+    );
+    let listed = trunks::list(database, &tenant).await.expect("list");
+    let proxies: Vec<(String, Option<String>)> = listed
+        .into_iter()
+        .map(|trunk| (trunk.name, trunk.proxy))
+        .collect();
+    assert!(proxies.contains(&("Plain".to_owned(), None)), "{proxies:?}");
+    assert!(
+        proxies.contains(&(
+            "Carrier".to_owned(),
+            Some("sip:sbc.example.com:5060;transport=udp".to_owned())
+        )),
+        "{proxies:?}"
+    );
+
+    // What siphon-sip is served: the registering trunk and the outbound one, both with the proxy.
+    let aor = trunks::registration_aor("office@pbx.example.com", "carrier.invalid");
+    let registering = trunks::registering_by_aor(database, &key, &aor)
+        .await
+        .expect("lookup")
+        .expect("the trunk");
+    assert_eq!(
+        registering.proxy.as_deref(),
+        Some("sip:sbc.example.com:5060;transport=udp")
+    );
+    let outbound = trunks::outbound(database, &key).await.expect("outbound");
+    let outbound_proxies: Vec<(String, Option<String>)> = outbound
+        .into_iter()
+        .map(|trunk| (trunk.name, trunk.proxy))
+        .collect();
+    assert!(
+        outbound_proxies.contains(&("Plain".to_owned(), None)),
+        "{outbound_proxies:?}"
+    );
+    assert!(
+        outbound_proxies.contains(&(
+            "Carrier".to_owned(),
+            Some("sip:sbc.example.com:5060;transport=udp".to_owned())
+        )),
+        "{outbound_proxies:?}"
+    );
+
+    // Changed, then cleared by leaving it out, and refused when malformed with the trunk left as it was.
+    let changed = trunks::update(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &proxied.id,
+        &settings(Some("sips:other-sbc.example.com")),
+    )
+    .await
+    .expect("changed");
+    assert_eq!(changed.proxy.as_deref(), Some("sips:other-sbc.example.com"));
+    assert!(matches!(
+        trunks::update(
+            database,
+            by,
+            SecretAuthority::Granted,
+            &tenant,
+            Some(&key),
+            &proxied.id,
+            &settings(Some("sips:other-sbc.example.com;transport=udp")),
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    let still = trunks::get(database, &tenant, &proxied.id)
+        .await
+        .expect("get");
+    assert_eq!(still.proxy.as_deref(), Some("sips:other-sbc.example.com"));
+    let cleared = trunks::update(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &proxied.id,
+        &settings(Some("  ")),
+    )
+    .await
+    .expect("cleared");
+    assert_eq!(cleared.proxy, None, "a blank proxy is none");
+
+    // The database holds the rule too: an empty string is none, and none is NULL.
+    let connection = test.database.get().await.expect("connection");
+    assert!(
+        connection
+            .execute(
+                "UPDATE trunks SET proxy = '' WHERE id = $1::text::uuid",
+                &[&proxied.id.as_str()],
+            )
+            .await
+            .is_err(),
+        "an empty proxy is refused by the database"
+    );
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn a_trunk_carries_extensions_only_when_told_to_and_only_if_it_places_calls() {
     let (test, tenant, _) = set_up().await;
     let database = &test.database;
@@ -41832,7 +42006,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
         report.applied,
         vec![
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-            122, 123, 124, 125, 126, 127, 128, 129,
+            122, 123, 124, 125, 126, 127, 128, 129, 130,
         ]
     );
     drop(connection);
@@ -42234,7 +42408,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         report.applied,
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
-            123, 124, 125, 126, 127, 128, 129
+            123, 124, 125, 126, 127, 128, 129, 130
         ]
     );
     assert_eq!(report.schema_version, latest_version());

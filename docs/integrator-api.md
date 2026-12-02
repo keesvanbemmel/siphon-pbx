@@ -127,7 +127,8 @@ trunk name in a path (`Main carrier` is `Main%20carrier`).
   "handoff_node": null,
   "preferred_node": null,
   "outbound_via_owner": false,
-  "carries_extensions": false
+  "carries_extensions": false,
+  "proxy": null
 }
 ```
 
@@ -159,6 +160,7 @@ may be left out.
 | `preferred_node` | string | Optional. A registering trunk is registered from that node whenever it is running. |
 | `outbound_via_owner` | boolean | Optional, false. Only for a trunk that registers. |
 | `carries_extensions` | boolean | Optional, false. Not for an `inbound` trunk. |
+| `proxy` | string | Optional outbound proxy: a SIP URI such as `sip:sbc.example.com:5060;transport=udp` (`sips:` is TLS), no user part, no parameter but `transport`. Every request of the trunk is sent there while `host` stays the registrar and account domain, for a carrier whose domain has no DNS record. Resolved by A/AAAA, never SRV: with no port it goes to 5060 (5061 over TLS), so give a port when the carrier's is not that. Empty or null: none. Changing it on a trunk that holds a password needs `trunks:secrets`. |
 
 **The password.** A `digest` trunk needs one when it is created. On a change, a body with no `password` (or an
 empty one) keeps the stored password. A body with a `password` replaces it. A change to `ip` authentication clears

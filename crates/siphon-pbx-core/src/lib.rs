@@ -79,6 +79,7 @@ pub mod operator_tokens;
 pub mod operators;
 pub mod organisation;
 pub mod originate;
+pub mod outbound_proxy;
 pub mod outbox;
 pub mod passkeys;
 pub mod password;

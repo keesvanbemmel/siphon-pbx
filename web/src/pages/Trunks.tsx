@@ -478,6 +478,12 @@ function TrunkDetail({
             <dd className="mono">{trunkAddress(trunk)}</dd>
             <dt>Transport</dt>
             <dd className="mono">{transport}</dd>
+            {trunk.proxy ? (
+              <>
+                <dt>Outbound proxy</dt>
+                <dd className="mono">{trunk.proxy}</dd>
+              </>
+            ) : null}
             <dt>Forwarded calls say so with</dt>
             <dd>{DIVERSION_HEADER_SETS.find((entry) => entry.value === trunk.diversion_headers)?.label}</dd>
             <dt>Media</dt>
@@ -792,6 +798,18 @@ function TrunkEditor({ stored, onSaved, onClose }: { stored: Trunk | null; onSav
               />
             </Field>
           </div>
+          <Field
+            label="Outbound proxy"
+            hint="Optional. Every request goes here while the host above stays the account domain. Found by A/AAAA, not SRV: give a port unless it is 5060 (5061 for TLS)."
+          >
+            <input
+              className="input mono"
+              value={form.proxy}
+              onChange={(event) => update({ proxy: event.target.value })}
+              placeholder="sip:sbc.example.com:5060;transport=udp"
+              spellCheck={false}
+            />
+          </Field>
         </div>
 
         <div className="stack-tight">

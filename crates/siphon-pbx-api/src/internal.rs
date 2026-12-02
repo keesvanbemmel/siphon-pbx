@@ -716,6 +716,11 @@ struct GatewayRow {
     /// authority their certificates chain to; a trunk's row leaves it to siphon-sip's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     verify_server: Option<bool>,
+    /// The outbound proxy every request to this destination is sent to, a SIP URI (siphon-sip's `proxy` key,
+    /// which wins over `address` and leaves the Request-URI as `uri`). Written only for a trunk that has
+    /// one, so every other row is exactly what it was before the field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<String>,
     enabled: bool,
 }
 
@@ -750,6 +755,7 @@ fn teams_gateways(teams: &siphon_pbx_core::config::TeamsConfig) -> Vec<GatewayRo
             username: None,
             password: None,
             verify_server: teams.verifies_microsoft().then_some(true),
+            proxy: None,
             enabled: true,
         })
         .collect()
@@ -783,23 +789,7 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
             return unavailable();
         }
     };
-    let mut gateways: Vec<GatewayRow> = trunks
-        .into_iter()
-        .map(|trunk| GatewayRow {
-            group: trunk.id.to_string(),
-            uri: format!("sip:{}", trunks::sip_authority(&trunk.host, trunk.port)),
-            transport: trunk.transport.as_str().to_owned(),
-            priority: None,
-            probe: None,
-            probe_interval_secs: None,
-            probe_from_domain: None,
-            // Its own credential, whether or not it registers: see `GatewayRow`.
-            username: trunk.username,
-            password: trunk.password,
-            verify_server: None,
-            enabled: true,
-        })
-        .collect();
+    let mut gateways: Vec<GatewayRow> = trunks.into_iter().map(trunk_gateway_row).collect();
     // After the trunks, so a trunk's group keeps its place whatever this deployment is.
     gateways.extend(teams_gateways(&state.teams));
     axum::Json(GatewayList {
@@ -807,6 +797,30 @@ pub async fn gateways(State(state): State<AppState>, headers: HeaderMap) -> Resp
         gateways,
     })
     .into_response()
+}
+
+/// A trunk as the destination siphon-sip's gateway source reads. The `uri` is the trunk's host and port,
+/// which stays the Request-URI of a call out; a trunk with an outbound proxy also names it, and siphon-sip
+/// sends the call there instead.
+fn trunk_gateway_row(trunk: trunks::OutboundTrunk) -> GatewayRow {
+    GatewayRow {
+        group: trunk.id.to_string(),
+        uri: format!("sip:{}", trunks::sip_authority(&trunk.host, trunk.port)),
+        transport: trunk.transport.as_str().to_owned(),
+        priority: None,
+        probe: None,
+        probe_interval_secs: None,
+        probe_from_domain: None,
+        // Its own credential, whether or not it registers: see `GatewayRow`.
+        username: trunk.username,
+        password: trunk.password,
+        verify_server: None,
+        proxy: trunk
+            .proxy
+            .as_deref()
+            .map(siphon_pbx_core::outbound_proxy::rendered),
+        enabled: true,
+    }
 }
 
 /// The version of siphon-sip's provisioning contracts these routes answer in.
@@ -844,6 +858,11 @@ struct RegistrantRow {
     /// that took it over. Left out of the lookup's row, which is of a trunk siphon-sip no longer serves.
     #[serde(skip_serializing_if = "Option::is_none")]
     hold_secs: Option<u32>,
+    /// The outbound proxy every request of the trunk is sent to, a SIP URI (siphon-sip's `proxy` key): the
+    /// REGISTER's Request-URI stays `registrar` and To and From stay `aor`. Written only for a trunk that
+    /// has one, so every other row is exactly what it was before the field existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<String>,
 }
 
 impl std::fmt::Debug for RegistrantRow {
@@ -859,6 +878,7 @@ impl std::fmt::Debug for RegistrantRow {
             .field("transport", &self.transport)
             .field("enabled", &self.enabled)
             .field("hold_secs", &self.hold_secs)
+            .field("proxy", &self.proxy)
             .finish()
     }
 }
@@ -967,6 +987,10 @@ fn registrant_row(trunk: trunks::RegisteringTrunk) -> RegistrantRow {
         transport: trunk.transport.as_str().to_owned(),
         enabled: trunk.registers,
         hold_secs: trunk.hold_secs,
+        proxy: trunk
+            .proxy
+            .as_deref()
+            .map(siphon_pbx_core::outbound_proxy::rendered),
     }
 }
 
@@ -1102,6 +1126,7 @@ mod tests {
             transport: "udp".to_owned(),
             enabled: true,
             hold_secs: None,
+            proxy: None,
         };
         let printed = format!("{row:?}");
         assert!(
@@ -1134,6 +1159,7 @@ mod tests {
                 transport: "udp".to_owned(),
                 enabled: true,
                 hold_secs: Some(25),
+                proxy: None,
             }],
         };
         let body = serde_json::to_string(&list).expect("a row of strings and numbers serialises");
@@ -1142,6 +1168,138 @@ mod tests {
         // A realm nobody set is left out rather than sent as null, which the contract reads as "from the
         // challenge" instead of as a realm named "null".
         assert!(!body.contains("realm"), "{body}");
+    }
+
+    fn registering_trunk(proxy: Option<&str>) -> trunks::RegisteringTrunk {
+        trunks::RegisteringTrunk {
+            id: siphon_pbx_core::TrunkId::new("11111111-2222-3333-4444-555555555555".to_owned()),
+            tenant: siphon_pbx_core::TenantId::new(
+                "66666666-7777-8888-9999-000000000000".to_owned(),
+            ),
+            name: "Carrier".to_owned(),
+            host: "carrier.invalid".to_owned(),
+            port: None,
+            transport: trunks::Transport::Udp,
+            username: "office-pbx".to_owned(),
+            password: "correct horse battery staple".to_owned(),
+            realm: None,
+            interval_secs: 3600,
+            contact_user: "0123456789abcdef0123456789abcdef".to_owned(),
+            proxy: proxy.map(str::to_owned),
+            registers: true,
+            hold_secs: None,
+        }
+    }
+
+    fn outbound_trunk(proxy: Option<&str>) -> trunks::OutboundTrunk {
+        trunks::OutboundTrunk {
+            id: siphon_pbx_core::TrunkId::new("11111111-2222-3333-4444-555555555555".to_owned()),
+            tenant: siphon_pbx_core::TenantId::new(
+                "66666666-7777-8888-9999-000000000000".to_owned(),
+            ),
+            name: "Carrier".to_owned(),
+            host: "carrier.invalid".to_owned(),
+            port: None,
+            transport: trunks::Transport::Udp,
+            username: Some("office-pbx".to_owned()),
+            password: Some("correct horse battery staple".to_owned()),
+            proxy: proxy.map(str::to_owned),
+        }
+    }
+
+    /// The registrar and the address-of-record stay on the trunk's domain, and the proxy rides beside
+    /// them: the domain is what the REGISTER names, the proxy is only where it is sent.
+    #[test]
+    fn a_registrant_row_carries_the_proxy_beside_the_domain() {
+        let row = serde_json::to_value(registrant_row(registering_trunk(Some(
+            "sip:sbc.example.com:5060;transport=udp",
+        ))))
+        .expect("serialises");
+        assert_eq!(row["proxy"], "sip:sbc.example.com:5060;transport=udp");
+        assert_eq!(row["registrar"], "sip:carrier.invalid");
+        assert_eq!(row["aor"], "sip:office-pbx@carrier.invalid");
+    }
+
+    /// The control beside it: with no proxy the key is not there at all, so a siphon-sip that predates the
+    /// field reads exactly what it always read.
+    #[test]
+    fn a_registrant_row_without_a_proxy_has_no_proxy_key() {
+        let row =
+            serde_json::to_value(registrant_row(registering_trunk(None))).expect("serialises");
+        assert!(row.get("proxy").is_none(), "{row}");
+        assert_eq!(row["registrar"], "sip:carrier.invalid");
+    }
+
+    #[test]
+    fn a_gateway_row_carries_the_proxy_and_keeps_the_domain_as_its_uri() {
+        let row = serde_json::to_value(trunk_gateway_row(outbound_trunk(Some(
+            "sips:sbc.example.com",
+        ))))
+        .expect("serialises");
+        assert_eq!(row["proxy"], "sips:sbc.example.com:5061");
+        assert_eq!(row["uri"], "sip:carrier.invalid");
+        assert_eq!(row["username"], "office-pbx");
+    }
+
+    #[test]
+    fn a_gateway_row_without_a_proxy_has_no_proxy_key() {
+        let row =
+            serde_json::to_value(trunk_gateway_row(outbound_trunk(None))).expect("serialises");
+        assert!(row.get("proxy").is_none(), "{row}");
+        assert_eq!(row["uri"], "sip:carrier.invalid");
+    }
+
+    /// siphon-sip resolves a proxy by A/AAAA only, so a proxy stored with no port is served with its
+    /// transport's default, in both rows, and one stored with a port is served as it is.
+    #[test]
+    fn a_portless_proxy_is_served_with_its_transports_default_port_and_a_given_port_is_kept() {
+        for (stored, served) in [
+            ("sip:sbc.example.com", "sip:sbc.example.com:5060"),
+            (
+                "sip:sbc.example.com;transport=tcp",
+                "sip:sbc.example.com:5060;transport=tcp",
+            ),
+            (
+                "sip:sbc.example.com;transport=tls",
+                "sip:sbc.example.com:5061;transport=tls",
+            ),
+            ("sips:sbc.example.com", "sips:sbc.example.com:5061"),
+            ("sip:sbc.example.com:5080", "sip:sbc.example.com:5080"),
+        ] {
+            let registrant = serde_json::to_value(registrant_row(registering_trunk(Some(stored))))
+                .expect("serialises");
+            let gateway = serde_json::to_value(trunk_gateway_row(outbound_trunk(Some(stored))))
+                .expect("serialises");
+            assert_eq!(registrant["proxy"], served, "{stored}");
+            assert_eq!(gateway["proxy"], served, "{stored}");
+        }
+    }
+
+    /// Two SBCs of one carrier are two trunks on one domain: each keeps its own proxy and its own group, so
+    /// siphon-sip can fail over between them.
+    #[test]
+    fn two_trunks_on_one_domain_with_different_proxies_are_two_rows_each_with_its_own() {
+        let first = trunk_gateway_row(outbound_trunk(Some("sip:sbc-a.example.com")));
+        let mut other = outbound_trunk(Some("sip:sbc-b.example.com"));
+        other.id = siphon_pbx_core::TrunkId::new("11111111-2222-3333-4444-666666666666".to_owned());
+        let second = trunk_gateway_row(other);
+        assert_eq!(first.uri, second.uri);
+        assert_ne!(first.group, second.group);
+        assert_eq!(first.proxy.as_deref(), Some("sip:sbc-a.example.com:5060"));
+        assert_eq!(second.proxy.as_deref(), Some("sip:sbc-b.example.com:5060"));
+    }
+
+    #[test]
+    fn a_registrant_rows_debug_names_the_proxy_and_still_hides_the_password() {
+        let printed = format!(
+            "{:?}",
+            registrant_row(registering_trunk(Some("sip:sbc.example.com")))
+        );
+        assert!(printed.contains("sip:sbc.example.com"), "{printed}");
+        assert!(
+            !printed.contains("correct horse battery staple"),
+            "{printed}"
+        );
     }
 }
 

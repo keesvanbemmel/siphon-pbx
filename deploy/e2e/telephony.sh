@@ -13654,6 +13654,99 @@ head -n -1 <<<"$recreated" | jq -e --arg id "$provisioned_id" '.id != $id and .d
   fail "provisioning the deleted organisation's reference answered the deleted organisation: $recreated"
 
 fi
+if step 2 "a trunk with an outbound proxy registers and places a call through the proxy while its domain, which resolves nowhere, stays in the Request-URI, To and From"; then
+# **AWAITS the siphon-sip release that reads `proxy`** in the registrant and gateway rows. Until the stack
+# pins it this step cannot pass: siphon-sip ignores the key and tries to send to the domain, which does not
+# resolve. It is written now so the pin bump only has to run it.
+#
+# The trunk's host is `carrier.invalid`, a name nothing resolves (RFC 6761), so the only way anything reaches
+# the SIPp SBC below is the trunk's `proxy`. The registrar is the domain, the address of record is on the
+# domain, and the call's Request-URI is on the domain: all of that must survive, on the wire, while the
+# datagram goes to the proxy. A step that only saw requests arrive would pass for a proxy that rewrote the
+# domain away, so the lines the SBC received are asserted, not just that something came.
+cp "$here/proxy_uas.xml" "$work/scenarios/proxy_uas.xml"
+cp "$here/invite_out_final_uac.xml" "$work/scenarios/invite_out_final_uac.xml"
+api_call PUT /organisation/dialling-plan \
+  '{"plan":{"country_code":"1","national_prefix":"1","international_prefix":"011"}}' >/dev/null
+mkdir -p "$work/proxy-sbc"
+rm -f "$work"/proxy-sbc/proxy_uas_*_messages.log
+cp "$here/proxy_uas.xml" "$work/proxy-sbc/proxy_uas.xml"
+# `-m 10` as the other carriers here: siphon-sip may probe the destination with an OPTIONS on this port, which
+# SIPp aborts a call instance for rather than answering.
+proxy_sbc="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/proxy-sbc:/carrier" --workdir /carrier \
+  "$sipp_image" -sf /carrier/proxy_uas.xml \
+  -i "$stack_address" -p 5097 -mi "$stack_address" -mp 6097 -m 10 -timeout 180s -trace_msg)"
+proxy_trunk="$(api_call POST /trunks "$(jq -cn --arg proxy "sip:$stack_address:5097;transport=udp" '{
+  name: "Carrier behind an SBC",
+  direction: "both",
+  host: "carrier.invalid",
+  transport: "udp",
+  authentication: "digest",
+  username: "office-pbx",
+  password: "carrier secret for the office",
+  realm: "carrier.invalid",
+  registers: true,
+  proxy: $proxy,
+  source_networks: []
+}')" | jq -r .id)"
+[ -n "$proxy_trunk" ] && [ "$proxy_trunk" != null ] || fail "the trunk with a proxy was not created"
+api_call GET "/trunks/$proxy_trunk" | jq -e '.host == "carrier.invalid" and (.proxy | startswith("sip:"))' >/dev/null ||
+  fail "the trunk with a proxy was not stored with its domain and its proxy"
+# The REGISTER reaches the SBC, with the registrar and the address of record on the domain.
+proxy_received=""
+for _ in $(seq 60); do
+  proxy_received="$(cat "$work"/proxy-sbc/proxy_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+  grep -q '^REGISTER ' <<<"$proxy_received" && break
+  sleep 2
+done
+grep -q '^REGISTER sip:carrier.invalid' <<<"$proxy_received" || {
+  docker logs "$proxy_sbc" 2>&1 | tail -n 20 >&2 || true
+  fail "the REGISTER never reached the proxy with the domain as its Request-URI: $proxy_received"
+}
+grep -qiE '^(To|t):.*sip:office-pbx@carrier.invalid' <<<"$proxy_received" ||
+  fail "the REGISTER's To is not the address of record on the domain: $proxy_received"
+grep -qiE '^(From|f):.*sip:office-pbx@carrier.invalid' <<<"$proxy_received" ||
+  fail "the REGISTER's From is not the address of record on the domain: $proxy_received"
+printf '   (the REGISTER reached the proxy, naming the domain in its Request-URI, To and From)\n'
+
+# A call out through the trunk: the Request-URI is on the domain, the INVITE arrives at the proxy.
+proxy_flow="$(publish_flow "$(jq -cn --arg trunk "$proxy_trunk" '{
+  name: "Calls out through the SBC",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "carrier", position: {x: 200, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}}
+  ],
+  edges: [{from: "start", port: "next", to: "carrier"}]
+}')")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$proxy_flow" '{flow_id: $flow}')" >/dev/null
+call_id="e2e-proxy-$run@example.invalid"
+sed "s/EXPECTED_STATUS/486/" "$here/invite_out_final_uac.xml" >"$work/scenarios/invite_out_486_uac.xml"
+if ! docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_out_486_uac.xml \
+  -i "$stack_address" -p 5086 -mi "$stack_address" -mp 6086 \
+  -s +15550194 -cid_str "$call_id" -key caller_extension "$media_extension" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$call_id.log" 2>&1; then
+  tail -n 30 "$work/sipp-$call_id.log" >&2
+  docker logs "$proxy_sbc" 2>&1 | tail -n 20 >&2 || true
+  compose logs --no-color siphon-sip | tail -n 30 >&2 || true
+  fail "the call out through the trunk with a proxy did not end in the SBC's 486"
+fi
+proxy_received="$(cat "$work"/proxy-sbc/proxy_uas_*_messages.log 2>/dev/null | tr -d '\r' || true)"
+grep -qE '^INVITE sip:\+15550194@carrier.invalid' <<<"$proxy_received" ||
+  fail "the INVITE did not reach the proxy with the trunk's domain as its Request-URI: $proxy_received"
+printf '   (the INVITE reached the proxy, naming the domain in its Request-URI)\n'
+
+# Put back what the suite had.
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$media_previous_flow" '{flow_id: $flow}')" >/dev/null
+api_call DELETE "/trunks/$proxy_trunk" >/dev/null || fail "the trunk with a proxy could not be removed"
+docker rm --force "$proxy_sbc" >/dev/null 2>&1 || true
+
+fi
 if step 2 "a trunk's health is what siphon-sip's OPTIONS probes see: healthy while its carrier answers, down once it stops"; then
 # One trunk, both halves. The carrier answers every probe, so the health endpoint reads the trunk healthy;
 # the same carrier is then removed and the same trunk must go down, after siphon-sip has missed

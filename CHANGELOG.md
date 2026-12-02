@@ -26,6 +26,17 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **A trunk can send its requests through an outbound proxy.** For a carrier whose registrar domain has no DNS
+  record and whose requests must reach its SBC, a trunk takes an optional `proxy`, a SIP URI such as
+  `sip:sbc.example.com:5060;transport=udp` (`sips:` is TLS; a `sip:` or `sips:` URI with a host, an optional port
+  and a `transport` of `udp`, `tcp` or `tls`, no user part, no other parameter), on the trunk form ("Outbound
+  proxy"), in the trunk API and the operator trunk API (`trunks:write`; changing it on a trunk that holds a
+  password needs `trunks:secrets`, as changing the host does) and in migration 0130. The host stays the registrar
+  and address-of-record domain, so a REGISTER and a call out keep the domain in their Request-URI, To and From
+  while they are sent to the proxy; it is served to siphon-sip as `proxy` in the registrant and gateway rows
+  (siphon-sip 1.22.0, which the telephony stack now pins) and used as the `next_hop` of a dial. The proxy host is found by
+  A/AAAA records, never SRV, so a URI with no port is sent to 5060 (5061 over TLS): give a port when the
+  carrier's is not that. Left empty, nothing changes.
 - **Cap and meter translated calls.** The operator can limit how many calls may be translated at once, for the whole
   deployment and for each organisation (none means unlimited, 0 allows none), from the Translator page of the console
   or with `GET`/`PUT /operator/translation-limits` and `PUT /operator/organisations/{id}/translation-limit` (an operator

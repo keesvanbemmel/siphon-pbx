@@ -1,6 +1,7 @@
 import { createElement, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import trunkProxyFixture from "./api/trunk-proxy.fixture.json";
 import type { Reading, Trunk, TrunkHealth, TrunkRegistration } from "./api/types";
 import { clearDirectory, emptyDirectory, refresh, useDirectory } from "./directory";
 import {
@@ -69,6 +70,7 @@ const storedRegistrar: Trunk = {
   outbound_via_owner: true,
   carries_extensions: true,
   presented_number: null,
+  proxy: null,
 };
 
 describe("a trunk form as settings", () => {
@@ -99,6 +101,7 @@ describe("a trunk form as settings", () => {
       preferred_node: null,
       outbound_via_owner: false,
       carries_extensions: false,
+      proxy: null,
     });
   });
 
@@ -111,6 +114,28 @@ describe("a trunk form as settings", () => {
     expect(trunkForm(storedRegistrar).carriesExtensions).toBe(true);
     expect(trunkForm({ ...storedRegistrar, carries_extensions: false }).carriesExtensions).toBe(false);
     expect(blankTrunkForm().carriesExtensions).toBe(false);
+  });
+
+  it("sends the outbound proxy trimmed, blank as none, and keeps a stored one through an edit", () => {
+    expect(trunkSettings({ ...digestForm, proxy: "  sip:sbc.example.com:5060;transport=udp " }).proxy).toBe(
+      "sip:sbc.example.com:5060;transport=udp",
+    );
+    // Blank is none: it is what clears a proxy the trunk had.
+    expect(trunkSettings({ ...digestForm, proxy: "   " }).proxy).toBeNull();
+    expect(trunkSettings(blankTrunkForm()).proxy).toBeNull();
+    const stored: Trunk = { ...storedRegistrar, proxy: "sips:sbc.example.com" };
+    expect(trunkForm(stored).proxy).toBe("sips:sbc.example.com");
+    expect(trunkSettings(trunkForm(stored)).proxy).toBe("sips:sbc.example.com");
+    expect(trunkForm(storedRegistrar).proxy).toBe("");
+  });
+
+  it("reads a trunk with a proxy as the server emitted it (api/trunk-proxy.fixture.json) and sends it back", () => {
+    const emitted = trunkProxyFixture as Trunk;
+    expect(emitted.proxy).toBe("sip:other-sbc.example.com");
+    expect(emitted.host).toBe("carrier.invalid");
+    expect(trunkForm(emitted).proxy).toBe("sip:other-sbc.example.com");
+    expect(trunkSettings(trunkForm(emitted)).proxy).toBe("sip:other-sbc.example.com");
+    expect(trunkSettings(trunkForm(emitted)).host).toBe("carrier.invalid");
   });
 
   it("sends calls out from the registering node only for a trunk that registers", () => {
@@ -202,6 +227,7 @@ describe("a stored trunk as a form", () => {
       preferredNode: "pbx-node-a",
       outboundViaOwner: true,
       carriesExtensions: true,
+      proxy: "",
     });
   });
 
@@ -260,6 +286,7 @@ describe("a stored trunk as a form", () => {
       preferred_node: "pbx-node-a",
       outbound_via_owner: true,
       carries_extensions: true,
+      proxy: null,
     });
   });
 
@@ -279,6 +306,18 @@ describe("a stored trunk as a form", () => {
 });
 
 describe("what keeps a trunk form from being sent", () => {
+  it("asks for a SIP URI as the outbound proxy, and accepts one or none", () => {
+    const refused = ["sbc.example.com", "tel:+15550100", "sip:", "http://sbc.example.com"];
+    for (const proxy of refused) {
+      expect(trunkProblems({ ...digestForm, proxy }, null)).toEqual([
+        "Give the outbound proxy as a SIP URI, such as sip:sbc.example.com:5060;transport=udp.",
+      ]);
+    }
+    for (const proxy of ["", "sip:sbc.example.com", "SIPS:sbc.example.com:5061", "sip:[2001:db8::1]:5060;transport=tcp"]) {
+      expect(trunkProblems({ ...digestForm, proxy }, null)).toEqual([]);
+    }
+  });
+
   it("is nothing for a complete trunk of either kind", () => {
     expect(trunkProblems(addressForm, null)).toEqual([]);
     expect(trunkProblems(digestForm, null)).toEqual([]);
