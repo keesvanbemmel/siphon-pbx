@@ -330,7 +330,7 @@ if [ "$acme" = 1 ]; then
   }
   docker rm "$pebble_container" >/dev/null 2>&1 || true
   chmod 0644 "$work/minica.pem"
-  export SIPHON_PBX_E2E_PEBBLE_MINICA="$work/minica.pem"
+  export E2E_PEBBLE_MINICA_FILE="$work/minica.pem"
 fi
 
 # The image goes by the project's name too, so a stack never starts from an image another run built. Which

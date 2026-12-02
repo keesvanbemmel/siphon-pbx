@@ -29,7 +29,7 @@ services:
     environment:
       SSL_CERT_FILE: /pebble/minica.pem
     volumes:
-      - ${SIPHON_PBX_E2E_PEBBLE_MINICA:?set by deploy/e2e/tls.sh}:/pebble/minica.pem:ro
+      - ${E2E_PEBBLE_MINICA_FILE:?set by deploy/e2e/tls.sh}:/pebble/minica.pem:ro
     networks:
       default:
         aliases:
