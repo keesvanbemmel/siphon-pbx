@@ -48,7 +48,9 @@ Content-Length: 0
 ]]>
   </send>
 
-  <recv request="ACK" optional="true" />
+  <!-- A 486 is acknowledged hop by hop (RFC 3261 17.1.1.3), so the ACK comes back here, through the proxy. SIPp
+       also refuses an optional receive just before the nop below. -->
+  <recv request="ACK" timeout="30000" />
 
   <nop next="done" />
 
