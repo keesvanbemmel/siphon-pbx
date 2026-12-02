@@ -13,7 +13,7 @@ import { externalRefIsOpen, readExternalRef } from "../externalRef";
 import { day } from "../format";
 import { inviteNotice } from "../invites";
 import { toHostname } from "../hostname";
-import { serviceActions } from "../organisationState";
+import { canActAs, serviceActions } from "../organisationState";
 import { Link, navigate } from "../router";
 import { timeZones } from "../timezones";
 import { AccessCard } from "./AccessCard";
@@ -412,7 +412,7 @@ export function OrganisationPage({ id }: { id: string }) {
             {/* Acting as the organisation. Deliberately not a link the operator is sent down automatically:
                 entering somebody else's organisation is a decision, and the link says plainly what it does,
                 what it cannot do there, and how long it lasts. */}
-            {record.has_administrator && record.hostnames.length > 0 ? (
+            {canActAs(record) ? (
               <div className="card panel stack">
                 <div className="panel-head">
                   <h2>Act as this organisation</h2>

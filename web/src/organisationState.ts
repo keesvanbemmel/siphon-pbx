@@ -9,9 +9,16 @@ import type { OrganisationRecord } from "./api/types";
 export function progress(organisation: OrganisationRecord): { className: string; label: string } {
   if (organisation.disabled_at) return { className: "pill crit", label: "Disabled" };
   if (organisation.hostnames.length === 0) return { className: "pill warn", label: "No hostname" };
-  if (organisation.has_administrator) return { className: "pill ok", label: "Set up" };
+  if (organisation.has_administrator) return { className: "pill ok", label: "Has administrator" };
   if (organisation.open_invite) return { className: "pill live", label: "Invited" };
-  return { className: "pill idle", label: "Not invited" };
+  return { className: "pill idle", label: "No administrator yet" };
+}
+
+/** Whether the console offers to act as the organisation. The server needs a hostname to open the view on
+ *  and nothing more: an organisation an operator provisioned and runs has no administrator, and is entered
+ *  the same way. */
+export function canActAs(organisation: OrganisationRecord): boolean {
+  return organisation.hostnames.length > 0;
 }
 
 /** What the console offers to do with an organisation's service. Deleting takes two deliberate steps, as the
