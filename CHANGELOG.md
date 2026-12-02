@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Fixed
 
+- **With TURN over TLS on, a new hostname gets its certificate.** The site that holds the on-demand certificate
+  policy when 443 belongs to the layer4 server was bound to a unix socket, and Caddy uses a site's bind as the
+  address its ACME challenge listeners open: the listen failed, every HTTP-01 and TLS-ALPN-01 challenge failed
+  before the authority was asked, and a hostname given to an organisation (or the operator address, on a fresh
+  install) hung on its first TLS handshake. Names that already had a certificate were unaffected. The site is
+  bound to 127.0.0.1 now, so the challenges are answered on 80 and 443 as without TURN. **After upgrading, restart
+  Caddy once (`docker compose restart caddy`) if a name failed while TURN over TLS was on:** a certificate request
+  that started under the old configuration keeps retrying with it until Caddy restarts. A new end to end
+  issues real certificates from Pebble with 443 on layer4.
 - **An operator can act as an organisation that has no administrator yet.** The console offered "Act as this
   organisation" only once somebody had accepted the organisation's first-admin invite, although the server needs
   only a hostname to open the view. An organisation provisioned and run through the operator API is now entered

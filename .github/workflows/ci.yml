@@ -587,6 +587,31 @@ jobs:
         if: always()
         run: deploy/e2e/teardown.sh siphon-pbx-tls-turns-e2e-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # A new organisation hostname gets a real certificate from Pebble (Let's Encrypt's test CA, which validates the
+  # challenges for real) while 443 is owned by layer4. tls-turns uses Caddy's own authority, so it never asks an
+  # ACME server for anything: a render that broke the challenge listeners passed it. See ACME=1 in deploy/e2e/tls.sh.
+  tls-turns-acme:
+    name: tls proxy (ACME from Pebble, 443 shared with TURN over TLS)
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
+    timeout-minutes: 45
+    needs: image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: siphon-pbx-image
+      - name: load the image
+        run: gunzip --stdout siphon-pbx-image.tar.gz | docker load
+      - run: deploy/e2e/tls.sh
+        env:
+          TURNS: "1"
+          ACME: "1"
+          SIPHON_PBX_E2E_PREBUILT_IMAGE: siphon-pbx:ci-${{ github.run_id }}-${{ github.run_attempt }}
+          SIPHON_PBX_E2E_PROJECT: siphon-pbx-tls-turns-acme-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: tear the stack down
+        if: always()
+        run: deploy/e2e/teardown.sh siphon-pbx-tls-turns-acme-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+
   # A browser phone end to end: headless Chromium (from Debian) running the console's pinned JsSIP registers
   # over WSS through Caddy and holds calls with a desk phone, a SIP caller and a voice bot, while tshark
   # decodes the DTLS handshake, the ICE checks and the RTP from inside the stack's network namespace. No
@@ -806,6 +831,7 @@ jobs:
         ims,
         tls,
         tls-turns,
+        tls-turns-acme,
         browser,
         browser-turns-only,
         mcp-client,
