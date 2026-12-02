@@ -479,9 +479,14 @@ pub const TURNS_HTTP_PORT: u16 = 8480;
 /// The port of the anchors that hold the certificate policies, which nothing connects to.
 const TURNS_ANCHOR_PORT: u16 = 8444;
 
-/// Where the anchors listen: a unix socket, because a `bind` to an address would make Caddy bind its ACME
-/// challenge solvers there as well, and a socket nothing opens listens on no interface at all.
-const TURNS_ANCHOR_SOCKET: &str = "unix//tmp/siphon-pbx-turns-anchor.sock";
+/// Where the anchors listen: loopback, so nothing outside the machine reaches them.
+///
+/// It must be a TCP address. Caddy copies a site's `bind` into its ACME issuer as the address the HTTP-01 and
+/// TLS-ALPN-01 solvers listen on, and certmagic only falls back to the server already holding a port when its
+/// own listen fails with "address already in use". On 127.0.0.1 it does (port 80's site and layer4's 443 hold
+/// both ports on every interface), so those servers answer the challenges. A unix socket here, which this once
+/// was, made the listen a host lookup that fails: every challenge failed and no new name got a certificate.
+const TURNS_ANCHOR_BIND: &str = "127.0.0.1";
 
 /// The global options for a node that serves `turns:`: the plain site takes the PROXY header layer4 writes (and
 /// from loopback only), speaks HTTP/1.1 and h2c, and Caddy's own redirect from 80 is replaced by the explicit one in
@@ -561,7 +566,7 @@ fn turns_sites(
     ));
     out.push_str(&site_body(rules, console));
     out.push_str(&format!(
-        "\n# What layer4's certificates are issued by: a policy for any name, on demand, behind the same ask as ever.\n# Nothing connects to this site; it exists so the policy does.\nhttps://:{TURNS_ANCHOR_PORT} {{\n\tbind {TURNS_ANCHOR_SOCKET}\n\ttls {{\n\t\ton_demand\n\t}}\n\trespond 421\n}}\n"
+        "\n# What layer4's certificates are issued by: a policy for any name, on demand, behind the same ask as ever.\n# Nothing connects to this site; it exists so the policy does.\nhttps://:{TURNS_ANCHOR_PORT} {{\n\tbind {TURNS_ANCHOR_BIND}\n\ttls {{\n\t\ton_demand\n\t}}\n\trespond 421\n}}\n"
     ));
     if let Some(wildcard) = wildcard {
         out.push('\n');
@@ -576,11 +581,11 @@ fn turns_sites(
 /// The wildcard certificate's anchor: the site that makes Caddy obtain and keep it, and nothing more.
 fn wildcard_anchor(wildcard: &Wildcard, issuer: CertificateIssuer) -> String {
     let site = wildcard_site(wildcard, issuer);
-    // wildcard_site opens the site at its address; the anchor keeps it off 443 and off every interface.
+    // wildcard_site opens the site at its address; the anchor keeps it off 443 and on loopback.
     let anchored = site.replacen(
         &format!("{} {{\n", wildcard.site()),
         &format!(
-            "https://{}:{TURNS_ANCHOR_PORT} {{\n\tbind {TURNS_ANCHOR_SOCKET}\n",
+            "https://{}:{TURNS_ANCHOR_PORT} {{\n\tbind {TURNS_ANCHOR_BIND}\n",
             wildcard.site()
         ),
         1,
@@ -1187,7 +1192,7 @@ mod tests {
         assert!(text.contains("allow 127.0.0.0/8"), "{rendered}");
         // The on-demand policy lives on an anchor nothing connects to, and 80 redirects with 308.
         assert!(
-            text.contains("https://:8444 {\n\tbind unix//tmp/siphon-pbx-turns-anchor.sock\n\ttls {\n\t\ton_demand"),
+            text.contains("https://:8444 {\n\tbind 127.0.0.1\n\ttls {\n\t\ton_demand"),
             "{rendered}"
         );
         assert!(text.contains("redir https://{host}{uri} 308"), "{rendered}");
@@ -1198,6 +1203,32 @@ mod tests {
         assert!(!text.contains("https:// {"), "{rendered}");
         // 5061 is unchanged.
         assert!(text.contains(":5061 {"), "{rendered}");
+    }
+
+    /// Caddy copies a site's first `bind` into its ACME issuer as the address the HTTP-01 and TLS-ALPN-01
+    /// solvers listen on (`challenges.bind_host`). certmagic then listens on `<bind>:80` and `<bind>:443`, and
+    /// only "address already in use" lets it fall back to the server that already holds the port. A unix socket
+    /// there is a lookup failure instead, so every challenge failed and no new name got a certificate while
+    /// `turns:` was on. Every site of the render is checked, so a future anchor cannot bring it back.
+    #[test]
+    fn with_the_switch_no_site_binds_a_unix_socket_so_acme_challenges_can_be_answered() {
+        for wildcard in [None, Some(cloudflare_wildcard())] {
+            let rendered = render_turns(&AddressRules::default(), wildcard.as_ref(), true);
+            let binds: Vec<&str> = rendered
+                .lines()
+                .filter_map(|line| line.strip_prefix("\tbind "))
+                .collect();
+            assert!(
+                binds.iter().all(|bind| !bind.starts_with("unix/")),
+                "{binds:?}\n{rendered}"
+            );
+            // Positive control: the on-demand anchor is still there, on loopback, and holds the policy.
+            assert!(
+                code_lines(&rendered)
+                    .contains("https://:8444 {\n\tbind 127.0.0.1\n\ttls {\n\t\ton_demand"),
+                "{rendered}"
+            );
+        }
     }
 
     #[test]

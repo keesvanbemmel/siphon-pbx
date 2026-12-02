@@ -154,7 +154,7 @@ http://:8480 {
 # What layer4's certificates are issued by: a policy for any name, on demand, behind the same ask as ever.
 # Nothing connects to this site; it exists so the policy does.
 https://:8444 {
-	bind unix//tmp/siphon-pbx-turns-anchor.sock
+	bind 127.0.0.1
 	tls {
 		on_demand
 	}
