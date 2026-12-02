@@ -42,6 +42,14 @@
 # the console, the redirect, the certificates, the address rules, the rate limit and the WebSocket path unchanged
 # on that 443.
 #
+# ACME=1 swaps Caddy's own authority for Pebble, Let's Encrypt's test CA (docker-compose.acme.yml), which validates
+# every name for real: it fetches the HTTP-01 token or opens the TLS-ALPN-01 handshake on the proxy's own 80 and 443.
+# It is a separate, shorter run, not a variant of the steps above: it asserts that the operator address and a hostname
+# given to an organisation afterwards each get a certificate Pebble issued (chaining to the root Pebble publishes), and
+# that Caddy logs the challenge server starting and the certificate obtained, then stops. Valid with TURNS=1, which is
+# the point: with 443 owned by layer4, a render that made Caddy bind its challenge solvers somewhere that cannot be
+# listened on failed every challenge, and no new name got a certificate. Not with HOST_NETWORK=1 or TEAMS=1.
+#
 # A certificate from Let's Encrypt itself needs a name the internet resolves to the machine, so that is
 # checked where siphon-pbx is deployed, not here.
 #
@@ -70,6 +78,7 @@ project="${SIPHON_PBX_E2E_PROJECT:-siphon-pbx-tls-e2e}"
 host_network="${HOST_NETWORK:-0}"
 teams="${TEAMS:-0}"
 turns="${TURNS:-0}"
+acme="${ACME:-0}"
 sipp_image="ctaloi/sipp:latest@sha256:c459f2340443ddcc159227efc798217dbdaad0dbe88b76b78b1a876aa271986a"
 
 export SIPHON_PBX_SIP_ADDRESS=127.0.0.1
@@ -97,6 +106,11 @@ export SIPHON_PBX_NETWORK_SUBNET="$network_prefix.0/24"
 export SIPHON_PBX_NETWORK_IP_RANGE="$network_prefix.128/25"
 export SIPHON_PBX_TLS_PROXY_ADDRESS="$network_prefix.10"
 export SIPHON_PBX_CERTIFICATE_ISSUER=internal
+if [ "$acme" = 1 ]; then
+  [ "$host_network" = 1 ] && { printf 'FAIL: ACME=1 runs in the published-port shape only\n' >&2; exit 1; }
+  [ "$teams" = 1 ] && { printf 'FAIL: ACME=1 does not run with TEAMS=1\n' >&2; exit 1; }
+  export SIPHON_PBX_CERTIFICATE_ISSUER="acme https://pebble:14000/dir"
+fi
 https_port=""
 http_port=""
 sips_port=""
@@ -121,6 +135,9 @@ if [ "$turns" = 1 ]; then
   if [ "$host_network" = 1 ]; then
     layers+=(-f "$deploy/docker-compose.turns-only-host.yml")
   fi
+fi
+if [ "$acme" = 1 ]; then
+  layers+=(-f "$deploy/e2e/docker-compose.acme.yml")
 fi
 image="siphon-pbx:$project"
 # The render of a deployment that configures nothing: with TURNS=1 the one that serves turns on 443, which has a
@@ -300,6 +317,22 @@ if [ "$teams" = 1 ]; then
   export SIPHON_PBX_TEAMS_PROXIES=127.0.0.1:9
 fi
 
+if [ "$acme" = 1 ]; then
+  # Pebble's directory is HTTPS under its own test CA, which only the image holds (it has no shell, so the file is
+  # copied out of a created container). Caddy trusts that and nothing else for the directory: SSL_CERT_FILE.
+  pebble_image="$(sed -n 's/^    image: \(ghcr.io\/letsencrypt\/pebble:.*\)$/\1/p' "$deploy/e2e/docker-compose.acme.yml")"
+  [ -n "$pebble_image" ] || fail "could not read Pebble's image from docker-compose.acme.yml"
+  docker pull --quiet "$pebble_image" >/dev/null || fail "could not pull $pebble_image"
+  pebble_container="$(docker create "$pebble_image")" || fail "could not create a container of $pebble_image"
+  docker cp "$pebble_container:/test/certs/pebble.minica.pem" "$work/minica.pem" >/dev/null || {
+    docker rm "$pebble_container" >/dev/null 2>&1 || true
+    fail "Pebble's image has no test CA at /test/certs/pebble.minica.pem"
+  }
+  docker rm "$pebble_container" >/dev/null 2>&1 || true
+  chmod 0644 "$work/minica.pem"
+  export SIPHON_PBX_E2E_PEBBLE_MINICA="$work/minica.pem"
+fi
+
 # The image goes by the project's name too, so a stack never starts from an image another run built. Which
 # services get it is read from the layers by image_override.py (see telephony.sh), not listed here. It runs after the
 # Teams variables are set, because the Teams layer refuses to load without them.
@@ -331,6 +364,57 @@ published="$(compose port caddy 5061)"
 sips_port="${published##*:}"
 fi
 
+if [ "$acme" = 1 ]; then
+  step "trusting the root Pebble publishes"
+  published="$(compose port pebble 15000)"
+  # The management API is HTTPS under the same test CA. The root is per run: Pebble makes it at start.
+  for _ in $(seq 60); do
+    if curl --silent --fail --cacert "$work/minica.pem" --resolve "pebble:${published##*:}:127.0.0.1" \
+      "https://pebble:${published##*:}/roots/0" >"$root" 2>/dev/null && [ -s "$root" ]; then
+      break
+    fi
+    sleep 1
+  done
+  [ -s "$root" ] || fail "Pebble publishes no root"
+  openssl x509 -in "$root" -noout -subject >/dev/null 2>&1 || fail "what Pebble published as its root is not a certificate"
+
+  # issued_by_pebble <name>: the issuer of the certificate the published 443 presents for the name, when the
+  # handshake verifies against Pebble's root alone. The first handshake of a name is what asks Caddy to obtain it,
+  # so this waits for the obtain to finish rather than reading a certificate that is not there yet.
+  issued_by_pebble() {
+    local name="$1" issuer=""
+    for _ in $(seq 90); do
+      if echo | openssl s_client -connect "127.0.0.1:$https_port" -servername "$name" -CAfile "$root" \
+        -verify_return_error -verify_hostname "$name" >"$work/handshake-$name.log" 2>&1; then
+        issuer="$(openssl s_client -connect "127.0.0.1:$https_port" -servername "$name" </dev/null 2>/dev/null |
+          openssl x509 -noout -issuer 2>/dev/null)" || true
+        case "$issuer" in
+          *"Pebble Intermediate CA"*)
+            printf '%s\n' "$issuer"
+            return 0
+            ;;
+        esac
+        printf 'the certificate for %s was not issued by Pebble: %s\n' "$name" "$issuer" >&2
+        return 1
+      fi
+      sleep 1
+    done
+    return 1
+  }
+
+  # caddy_challenge_failure: Caddy's own account of why a name got no certificate, for the failure message.
+  caddy_challenge_failure() {
+    compose logs --no-color --no-log-prefix caddy 2>&1 |
+      grep -E 'could not start listener for challenge server|solving challenge|failed to obtain|ACME' | tail -n 5
+  }
+
+  step "the operator address gets a certificate from Pebble, with 443 as it is rendered"
+  issuer="$(issued_by_pebble pbx.test)" || {
+    printf 'FAIL: pbx.test got no certificate from Pebble\n%s\n' "$(caddy_challenge_failure)" >&2
+    exit 1
+  }
+  printf '%s\n' "$issuer"
+else
 step "trusting the certificate authority Caddy issues from"
 for _ in $(seq 60); do
   if compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$root" 2>/dev/null &&
@@ -340,6 +424,7 @@ for _ in $(seq 60); do
   sleep 1
 done
 [ -s "$root" ] || fail "Caddy has no certificate authority to issue from"
+fi
 
 step "setting siphon-pbx up over HTTPS: the first operator, then an organisation on office.test by invite"
 code=""
@@ -379,6 +464,34 @@ names="$(certificate_names)"
 for name in pbx.test office.test; do
   grep -qxF "$name" <<<"$names" || fail "Caddy holds no certificate for $name, only: $names"
 done
+
+if [ "$acme" = 1 ]; then
+  step "a hostname given to an organisation afterwards gets a certificate from Pebble on its first visit"
+  if grep -qxF fresh.test <<<"$(certificate_names)"; then
+    fail "Caddy held a certificate for fresh.test before anyone asked for it"
+  fi
+  operator_call POST "/operator/organisations/$organisation/hostnames" '{"hostname": "fresh.test"}' >/dev/null
+  issuer="$(issued_by_pebble fresh.test)" || {
+    printf 'FAIL: fresh.test got no certificate from Pebble\n%s\n' "$(caddy_challenge_failure)" >&2
+    exit 1
+  }
+  printf '%s\n' "$issuer"
+  grep -qxF fresh.test <<<"$(certificate_names)" || fail "Caddy stored no certificate for fresh.test"
+
+  step "Caddy's log shows the challenges answered and the certificates obtained, and no challenge server that could not start"
+  caddy_log="$work/caddy.log"
+  compose logs --no-color --no-log-prefix caddy >"$caddy_log" 2>&1
+  if grep -q 'could not start listener for challenge server' "$caddy_log"; then
+    fail "Caddy could not start a listener for its challenge server: $(grep -m 1 'could not start listener for challenge server' "$caddy_log")"
+  fi
+  for name in pbx.test office.test fresh.test; do
+    grep -E '"msg":"certificate obtained successfully"' "$caddy_log" | grep -q "\"identifier\":\"$name\"" ||
+      fail "Caddy did not log a certificate obtained for $name"
+  done
+  grep -q 'validations succeeded\|authorization finalized' "$caddy_log" || fail "Caddy logged no ACME challenge answered"
+  printf 'ACME run passed: pbx.test, office.test and fresh.test issued by Pebble\n'
+  exit 0
+fi
 
 step "office.test, the organisation's first hostname, serves its related origins document through the proxy"
 headers="$work/webauthn-headers"

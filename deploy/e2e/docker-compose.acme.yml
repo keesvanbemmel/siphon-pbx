@@ -1,0 +1,40 @@
+# End-to-end only, never part of a deployment: Pebble, Let's Encrypt's own test CA, as the ACME server the proxy
+# issues from, for tls.sh with ACME=1. Nothing is faked: Pebble validates every name for real, by fetching the
+# HTTP-01 token from port 80 or opening the TLS-ALPN-01 handshake on port 443 of whatever the name resolves to,
+# so a certificate only comes out if the proxy answered the challenge. PEBBLE_VA_ALWAYS_VALID is NOT set.
+#
+# Pebble resolves names through Docker's own resolver (-dnsserver 127.0.0.11:53), so the aliases on the proxy are
+# what make pbx.test, office.test and the names the run gives an organisation reach Caddy from inside the stack.
+# Caddy trusts Pebble's directory (HTTPS, signed by Pebble's test CA, which the run extracts from the image) through
+# SSL_CERT_FILE, and is told to issue from it by SIPHON_PBX_CERTIFICATE_ISSUER="acme https://pebble:14000/dir".
+#
+# The image is the official one, pinned by digest (release 2.10.3). It holds only the binary and its test
+# certificates, no shell.
+services:
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
+    command: ["-config", "/config/pebble-config.json", "-dnsserver", "127.0.0.11:53"]
+    environment:
+      # No sleep between a challenge and its check, and no random "bad nonce" rejections: a run is deterministic.
+      PEBBLE_VA_NOSLEEP: "1"
+      PEBBLE_WFE_NONCEREJECT: "0"
+    ports:
+      # Pebble's management API, from which the run reads the root its certificates chain to.
+      - "127.0.0.1::15000"
+    volumes:
+      - ./e2e/pebble-config.json:/config/pebble-config.json:ro
+    restart: "no"
+
+  caddy:
+    environment:
+      SSL_CERT_FILE: /pebble/minica.pem
+    volumes:
+      - ${SIPHON_PBX_E2E_PEBBLE_MINICA:?set by deploy/e2e/tls.sh}:/pebble/minica.pem:ro
+    networks:
+      default:
+        aliases:
+          - pbx.test
+          - office.test
+          - fresh.test
+    depends_on:
+      - pebble
