@@ -189,10 +189,15 @@ export interface TrunkForm {
   outboundViaOwner: boolean;
   /** Whether numbers shaped like extensions that no extension here answers go out over it. */
   carriesExtensions: boolean;
+  /** An outbound proxy, a SIP URI; blank for none. */
+  proxy: string;
 }
 
 /** A host with a port after it: a name or an IPv4 address, or an IPv6 address in brackets. */
 const HOST_WITH_PORT = /^([^\s:[\]]+|\[[^\]]*\]):\d+$/;
+/** What an outbound proxy looks like at a glance: a `sip:` or `sips:` URI with something after it. The server
+ *  checks the host, the port and the transport. */
+const PROXY_SHAPE = /^sips?:\S+$/i;
 /** What a network looks like at a glance: address characters, then perhaps a prefix. Whether it is
  *  one is the server's to say. */
 const NETWORK_SHAPE = /^[0-9a-f.:]+(\/\d{1,3})?$/i;
@@ -217,6 +222,7 @@ export function blankTrunkForm(): TrunkForm {
     preferredNode: "",
     outboundViaOwner: false,
     carriesExtensions: false,
+    proxy: "",
   };
 }
 
@@ -243,6 +249,7 @@ export function trunkForm(trunk: Trunk): TrunkForm {
     preferredNode: trunk.preferred_node ?? "",
     outboundViaOwner: trunk.outbound_via_owner,
     carriesExtensions: trunk.carries_extensions,
+    proxy: trunk.proxy ?? "",
   };
 }
 
@@ -315,6 +322,8 @@ export function trunkSettings(form: TrunkForm): TrunkSettings {
     outbound_via_owner: registers && form.outboundViaOwner,
     // A trunk that only takes calls places none, and the server refuses the setting on one.
     carries_extensions: form.direction !== "inbound" && form.carriesExtensions,
+    // Blank is none, which clears a proxy the trunk had.
+    proxy: filled(form.proxy),
   };
 }
 
@@ -326,6 +335,10 @@ export function trunkProblems(form: TrunkForm, stored: Trunk | null): string[] {
   const host = form.host.trim();
   if (!host) problems.push("Give the host: a DNS name or an IP address.");
   else if (HOST_WITH_PORT.test(host)) problems.push("Give the port in its own field, not after the host.");
+  const proxy = form.proxy.trim();
+  if (proxy && !PROXY_SHAPE.test(proxy)) {
+    problems.push("Give the outbound proxy as a SIP URI, such as sip:sbc.example.com:5060;transport=udp.");
+  }
   const port = wholeNumber(form.port);
   if (form.port.trim() && (port === null || port < 1 || port > 65_535)) {
     problems.push("The port is a whole number from 1 to 65535.");

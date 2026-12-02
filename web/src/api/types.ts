@@ -1104,6 +1104,11 @@ export interface TrunkSettings {
   /** Whether numbers shaped like extensions that no extension here answers go out over this trunk, for
    *  linking to another phone system. Not on a trunk that only takes calls; false when left out. */
   carries_extensions?: boolean;
+  /** An outbound proxy: a SIP URI such as `sip:sbc.example.com:5060;transport=udp` (`sips:` is TLS) that every
+   *  request of the trunk is sent to, while `host` stays the registrar and address-of-record domain. Its host is
+   *  found by A/AAAA, never SRV, so a URI with no port is sent to 5060 (5061 over TLS). Null, empty or left out:
+   *  requests go to the host. */
+  proxy?: string | null;
 }
 
 /** A trunk as read back: whether it has a password, never the password. */
@@ -1144,6 +1149,9 @@ export interface Trunk {
   /** The number a call out shows when a flow's caller ID is "the trunk's own number": one of the numbers
    *  assigned to it. Null leaves the number to the carrier. */
   presented_number: string | null;
+  /** The outbound proxy the trunk's requests are sent to, as the server normalised it; null sends them to the
+   *  host. */
+  proxy: string | null;
 }
 
 /** A number the organisation owns, or a block of consecutive numbers (`from` and `to` are the same for a single

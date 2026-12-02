@@ -463,6 +463,9 @@ pub struct Trunk {
     /// The number a call out over it shows when a flow's caller ID is "the trunk's own number": one of the
     /// numbers assigned to it ([`crate::numbers`]). None leaves the number to the carrier.
     pub presented_number: Option<String>,
+    /// The SIP URI every request of the trunk is sent to, as [`crate::outbound_proxy`] normalises it, while
+    /// [`Self::host`] stays the registrar and address-of-record domain. None sends them to the host.
+    pub proxy: Option<String>,
 }
 
 /// A trunk as created or changed.
@@ -520,6 +523,13 @@ pub struct TrunkSettings {
     /// not given: they are refused as wrong extensions, as before this was a setting.
     #[serde(default)]
     pub carries_extensions: bool,
+    /// An outbound proxy: a SIP URI such as `sip:sbc.example.com:5060;transport=udp` (`sips:` is TLS) that
+    /// every request of the trunk is sent to, with [`Self::host`] still the registrar and address-of-record
+    /// domain. For a carrier whose domain has no DNS record. The proxy's host is found by A/AAAA, never SRV, so
+    /// a URI with no port is sent to the transport's default (5060, or 5061 over TLS): give a port when the
+    /// carrier's is not that. None or empty if not given: requests go to the host.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 /// A host as typed: a DNS name or an IPv4 address, kept as [`Hostname`] keeps them, or an IPv6
@@ -705,6 +715,7 @@ struct Checked<'a> {
     preferred_node: Option<String>,
     outbound_via_owner: bool,
     carries_extensions: bool,
+    proxy: Option<String>,
 }
 
 /// Check every setting on its own, then that they fit together: a trunk by IP has no credentials and
@@ -722,6 +733,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
     let realm = checked_realm(settings.realm.as_deref())?;
     let source_networks = checked_source_networks(&settings.source_networks)?;
     let preferred_node = checked_preferred_node(settings.preferred_node.as_deref())?;
+    let proxy = crate::outbound_proxy::checked(settings.proxy.as_deref())?;
     if preferred_node.is_some() && !settings.registers {
         return Err(Error::Invalid(
             "only a trunk that registers is registered from a node, so only one that registers can prefer one"
@@ -791,6 +803,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         preferred_node,
         outbound_via_owner: settings.outbound_via_owner,
         carries_extensions: settings.carries_extensions,
+        proxy,
     })
 }
 
@@ -856,7 +869,7 @@ const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.ho
           ORDER BY trunk_source_networks.network),
     trunks.created_at, trunks.updated_at, trunks.owner_node, trunks.handoff_node,
     trunks.preferred_node, trunks.outbound_via_owner, trunks.carries_extensions,
-    trunks.presented_number";
+    trunks.presented_number, trunks.proxy";
 
 fn from_row(row: &Row) -> Result<Trunk> {
     let corrupt = |reason: String| Error::Corrupt {
@@ -898,6 +911,7 @@ fn from_row(row: &Row) -> Result<Trunk> {
         outbound_via_owner: row.get(22),
         carries_extensions: row.get(23),
         presented_number: row.get(24),
+        proxy: row.get(25),
     })
 }
 
@@ -1056,6 +1070,8 @@ pub struct RegisteringTrunk {
     pub realm: Option<String>,
     pub interval_secs: u32,
     pub contact_user: String,
+    /// The proxy its REGISTERs are sent to ([`Trunk::proxy`]), none to send them to the host.
+    pub proxy: Option<String>,
     /// Whether the trunk is set to register. Always true for [`registering_served_by`]; a trunk found by
     /// [`registering_by_aor`] may have had registering turned off since siphon-sip registered it.
     pub registers: bool,
@@ -1081,6 +1097,7 @@ impl std::fmt::Debug for RegisteringTrunk {
             .field("realm", &self.realm)
             .field("interval_secs", &self.interval_secs)
             .field("contact_user", &self.contact_user)
+            .field("proxy", &self.proxy)
             .field("registers", &self.registers)
             .field("hold_secs", &self.hold_secs)
             .finish()
@@ -1121,7 +1138,7 @@ pub async fn registering_served_by(
         .query(
             &format!(
                 "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
-                        registration_interval, contact_user, password, registers,
+                        registration_interval, contact_user, password, registers, proxy,
                         CASE WHEN owner_node = $1
                              THEN coalesce(extract(epoch FROM owner_expires_at - now()), 0)
                              ELSE least(coalesce(extract(epoch FROM handoff_started_at
@@ -1141,7 +1158,7 @@ pub async fn registering_served_by(
         .await?;
     rows.iter()
         .map(|row| {
-            let remaining: f64 = row.get(12);
+            let remaining: f64 = row.get(13);
             opened(row, key, Some(crate::trunk_ownership::hold_secs(remaining)))
         })
         .collect()
@@ -1170,7 +1187,7 @@ pub async fn registering_by_aor(
     let rows = connection
         .query(
             "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
-                    registration_interval, contact_user, password, registers
+                    registration_interval, contact_user, password, registers, proxy
              FROM trunks
              WHERE trunks.authentication = 'digest'
                AND trunks.username IS NOT NULL AND trunks.password IS NOT NULL
@@ -1225,6 +1242,7 @@ fn opened(row: &Row, key: &MasterKey, hold_secs: Option<u32>) -> Result<Register
             .map_err(|_| corrupt("the registration interval is out of range".to_owned()))?,
         contact_user: row.get(9),
         registers: row.get(11),
+        proxy: row.get(12),
         hold_secs,
         password,
         id,
@@ -1538,6 +1556,8 @@ pub struct OutboundTrunk {
     /// `None` for a trunk that authenticates by source address, which answers no challenge.
     pub username: Option<String>,
     pub password: Option<String>,
+    /// The proxy a call out is sent to ([`Trunk::proxy`]), none to send it to the host.
+    pub proxy: Option<String>,
 }
 
 /// Every organisation's trunks that can place a call out, with their passwords opened under the master
@@ -1547,7 +1567,7 @@ pub async fn outbound(database: &Database, key: &MasterKey) -> Result<Vec<Outbou
     let connection = database.get().await?;
     let rows = connection
         .query(
-            "SELECT id::text, tenant_id::text, name, host, port, transport, username, password
+            "SELECT id::text, tenant_id::text, name, host, port, transport, username, password, proxy
              FROM trunks
              WHERE direction IN ('outbound', 'both')
              ORDER BY tenant_id, name",
@@ -1591,6 +1611,7 @@ fn opened_outbound(row: &Row, key: &MasterKey) -> Result<OutboundTrunk> {
         transport: Transport::from_stored(row.get(5))?,
         username,
         password,
+        proxy: row.get(8),
         host: row.get(3),
         id,
     })
@@ -1632,9 +1653,9 @@ pub async fn create(
             "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
                                  authentication, carrier_identifies_us_by, diversion_headers,
                                  media, username, password, realm, registers, registration_interval,
-                                 preferred_node, outbound_via_owner, carries_extensions)
+                                 preferred_node, outbound_via_owner, carries_extensions, proxy)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                     $14, $15, $16, $17, $18, $19)",
+                     $14, $15, $16, $17, $18, $19, $20)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1655,6 +1676,7 @@ pub async fn create(
                 &checked.preferred_node,
                 &checked.outbound_via_owner,
                 &checked.carries_extensions,
+                &checked.proxy,
             ],
         )
         .await
@@ -1688,19 +1710,20 @@ pub async fn update(
     let mut transaction = connection.transaction().await?;
     let stored = transaction
         .query_opt(
-            "SELECT password IS NOT NULL, host, port, transport FROM trunks
+            "SELECT password IS NOT NULL, host, port, transport, proxy FROM trunks
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await?
         .ok_or(Error::NotFound("trunk"))?;
     let has_password: bool = stored.get(0);
-    // Its host, port and transport are where the password goes, so a change of any of them, or of
+    // Its host, port, transport and proxy are where the password goes, so a change of any of them, or of
     // authentication to IP, which clears it, is a change to the secret like any other.
     let moves_it = checked.authentication == Authentication::Ip
         || stored.get::<_, String>(1) != checked.host.as_str()
         || stored.get::<_, Option<i32>>(2) != checked.port
-        || stored.get::<_, String>(3) != checked.transport.as_str();
+        || stored.get::<_, String>(3) != checked.transport.as_str()
+        || stored.get::<_, Option<String>>(4) != checked.proxy;
     secrets.may_write(
         "the trunk",
         has_password,
@@ -1721,7 +1744,7 @@ pub async fn update(
                  media = $11, username = $12,
                  password = CASE WHEN $13::boolean THEN password ELSE $14::bytea END,
                  realm = $15, registers = $16, registration_interval = $17, preferred_node = $18,
-                 outbound_via_owner = $19, carries_extensions = $20, updated_at = now()
+                 outbound_via_owner = $19, carries_extensions = $20, proxy = $21, updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1744,6 +1767,7 @@ pub async fn update(
                 &checked.preferred_node,
                 &checked.outbound_via_owner,
                 &checked.carries_extensions,
+                &checked.proxy,
             ],
         )
         .await
@@ -1910,6 +1934,7 @@ mod tests {
             realm: Some("carrier.example".to_owned()),
             interval_secs: 3600,
             contact_user: "0123456789abcdef0123456789abcdef".to_owned(),
+            proxy: None,
             registers: true,
             hold_secs: Some(25),
         };
@@ -1963,6 +1988,7 @@ mod tests {
             preferred_node: None,
             outbound_via_owner: false,
             carries_extensions: false,
+            proxy: None,
             name: "Carrier".to_owned(),
             direction: Direction::Both,
             host: "sip.example.com".to_owned(),

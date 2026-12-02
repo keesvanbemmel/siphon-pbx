@@ -302,6 +302,7 @@ impl FlowResolver for FakeResolver {
         };
         Box::pin(async move {
             Ok(Some(TrunkRoute {
+                proxy_hop: None,
                 next_hop: format!("sip:{host}:5060;transport=udp"),
                 identity: Some("account".to_owned()),
                 carrier_identifies_us_by: siphon_pbx_core::trunks::Identification::PresentedNumber,

@@ -1784,6 +1784,7 @@ async fn carrier_on(
             preferred_node: None,
             outbound_via_owner: false,
             carries_extensions: false,
+            proxy: None,
             name: name.to_owned(),
             direction: Direction::Both,
             host: host.to_owned(),
@@ -2084,6 +2085,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
             preferred_node: None,
             outbound_via_owner: false,
             carries_extensions: false,
+            proxy: None,
             name: "Carrier by network".to_owned(),
             direction: Direction::Both,
             host: "carrier.example.com".to_owned(),
@@ -2122,6 +2124,7 @@ async fn a_number_nothing_claims_is_owed_a_response_only_where_the_source_is_kno
             preferred_node: None,
             outbound_via_owner: false,
             carries_extensions: false,
+            proxy: None,
             name: "Carrier by address".to_owned(),
             direction: Direction::Both,
             host: "192.0.2.50".to_owned(),
@@ -2326,6 +2329,7 @@ async fn a_carrier_known_only_by_a_name_is_owed_a_response_until_its_addresses_a
             preferred_node: None,
             outbound_via_owner: false,
             carries_extensions: false,
+            proxy: None,
             name: "Carrier by name".to_owned(),
             direction: Direction::Both,
             host: "carrier.example.test".to_owned(),
@@ -2507,6 +2511,7 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
         preferred_node: None,
         outbound_via_owner: false,
         carries_extensions: false,
+        proxy: None,
         name: "Registrar".to_owned(),
         direction: Direction::Outbound,
         host: "registrar.example.com".to_owned(),
@@ -2585,6 +2590,37 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
     assert_eq!(
         route.next_hop,
         "sip:registrar.example.com:5080;transport=udp"
+    );
+    assert_eq!(route.proxy_hop, None, "no proxy, no separate hop");
+
+    // With an outbound proxy the trunk's domain stays the address the call names, and the INVITE goes to
+    // the proxy, its port written out because siphon-sip resolves it by A/AAAA only.
+    trunks::update(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &TrunkSettings {
+            proxy: Some("sip:sbc.example.com".to_owned()),
+            ..settings(Identification::TrunkAccount)
+        },
+    )
+    .await
+    .expect("update");
+    let route = resolver
+        .trunk_route(&tenant, trunk.id.as_str(), jiff::Timestamp::now())
+        .await
+        .expect("look the trunk up")
+        .expect("a trunk that exists");
+    assert_eq!(
+        route.next_hop, "sip:registrar.example.com;transport=udp",
+        "the domain is still the trunk's"
+    );
+    assert_eq!(
+        route.proxy_hop.as_deref(),
+        Some("sip:sbc.example.com:5060;transport=udp")
     );
 
     test.finish().await.expect("cleanup");
@@ -4985,6 +5021,7 @@ async fn a_call_out_through_a_trunk_another_node_owns_leaves_from_that_node_alon
         preferred_node: None,
         outbound_via_owner,
         carries_extensions: false,
+        proxy: None,
         name: "Registered carrier".to_owned(),
         direction: Direction::Both,
         host: "carrier.example.com".to_owned(),
@@ -5922,6 +5959,7 @@ async fn a_short_number_nobody_owns_reaches_the_outbound_flow_while_a_trunk_carr
         preferred_node: None,
         outbound_via_owner: false,
         carries_extensions,
+        proxy: None,
         name: "Other system".to_owned(),
         direction: Direction::Both,
         host: "link.example.com".to_owned(),

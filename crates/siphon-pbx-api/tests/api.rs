@@ -33847,8 +33847,11 @@ async fn a_trunk_password_needs_the_secrets_scope_and_a_digest_trunk_stays_where
     other_port["port"] = json!(5080);
     let mut other_transport = carrier_by_name("carrier.example", 900);
     other_transport["transport"] = json!("tcp");
+    // A proxy is where every request goes, so it moves the password as the host does.
+    let mut other_proxy = carrier_by_name("carrier.example", 900);
+    other_proxy["proxy"] = json!("sip:collector.example.net");
     elsewhere["realm"] = json!("carrier.example");
-    for moved in [elsewhere.clone(), other_port, other_transport] {
+    for moved in [elsewhere.clone(), other_port, other_transport, other_proxy] {
         let refused = operator
             .as_a_program("PUT", &by_name, &plain, Some(moved.clone()))
             .await;
@@ -43041,5 +43044,289 @@ async fn the_operator_sets_the_caps_on_translated_calls_by_session_or_token_and_
     assert!(entries.iter().any(|(subject, _)| subject == "2 at once"));
     assert!(entries.iter().any(|(subject, _)| subject == "3 at once"));
     assert!(entries.iter().any(|(subject, _)| subject == "unlimited"));
+    test.finish().await.expect("cleanup");
+}
+
+// ── a trunk's outbound proxy ─────────────────────────────────────────────────────────────────────────
+
+/// A registering, outbound-capable trunk whose host is a SIP domain with no DNS record, so every request
+/// has to go to the proxy.
+fn proxied_trunk(name: &str, username: &str, proxy: Option<&str>) -> Value {
+    let mut trunk = json!({
+        "name": name,
+        "direction": "both",
+        "host": "carrier.invalid",
+        "transport": "udp",
+        "authentication": "digest",
+        "username": username,
+        "password": "the carrier's shared secret",
+        "registers": true,
+        "source_networks": []
+    });
+    if let Some(proxy) = proxy {
+        trunk["proxy"] = json!(proxy);
+    }
+    trunk
+}
+
+/// The proxy is stored as normalised, read back, served to siphon-sip in both the registrant row and the
+/// gateway row beside the domain it does not replace, and cleared by an empty one.
+#[tokio::test]
+async fn a_trunks_proxy_is_normalised_read_back_and_served_beside_the_domain() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+
+    // The control: a trunk with no proxy reads back null and is served with no proxy key at all.
+    let plain = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            proxied_trunk("Plain", "plain-account", None),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::CREATED, "{}", plain.body);
+    assert_eq!(plain.body["proxy"], Value::Null);
+
+    let proxied = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            proxied_trunk(
+                "Proxied",
+                "proxied-account",
+                Some(" SIP:SBC.Example.COM:5060;Transport=UDP "),
+            ),
+        )
+        .await;
+    assert_eq!(proxied.status, StatusCode::CREATED, "{}", proxied.body);
+    assert_eq!(
+        proxied.body["proxy"],
+        "sip:sbc.example.com:5060;transport=udp"
+    );
+    assert_eq!(proxied.body["host"], "carrier.invalid");
+    let id = proxied.body["id"].as_str().expect("id").to_owned();
+    let read = office.get(&format!("/api/v1/trunks/{id}")).await;
+    assert_eq!(read.body, proxied.body);
+
+    let mut server = office.with_registration_token("t0ken");
+    server.beat_for_trunks().await;
+    let registrants = server
+        .fetch("/internal/registrants", Some("t0ken"), false)
+        .await;
+    assert_eq!(registrants.status, StatusCode::OK, "{}", registrants.body);
+    let row = |body: &Value, key: &str, field: &str, value: &str| {
+        body[key]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|entry| entry[field] == value)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {key} row with {field} {value}: {body}"))
+    };
+    let proxied_row = row(
+        &registrants.body,
+        "registrants",
+        "aor",
+        "sip:proxied-account@carrier.invalid",
+    );
+    assert_eq!(
+        proxied_row["proxy"],
+        "sip:sbc.example.com:5060;transport=udp"
+    );
+    assert_eq!(proxied_row["registrar"], "sip:carrier.invalid");
+    let plain_row = row(
+        &registrants.body,
+        "registrants",
+        "aor",
+        "sip:plain-account@carrier.invalid",
+    );
+    assert!(plain_row.get("proxy").is_none(), "{plain_row}");
+
+    let gateways = server
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    assert_eq!(gateways.status, StatusCode::OK, "{}", gateways.body);
+    let gateway = row(&gateways.body, "gateways", "group", &id);
+    assert_eq!(gateway["proxy"], "sip:sbc.example.com:5060;transport=udp");
+    assert_eq!(gateway["uri"], "sip:carrier.invalid");
+    let plain_id = plain.body["id"].as_str().expect("id");
+    let plain_gateway = row(&gateways.body, "gateways", "group", plain_id);
+    assert!(plain_gateway.get("proxy").is_none(), "{plain_gateway}");
+
+    // A second SBC of the same carrier: same domain, another proxy given with no port. Both are served, each
+    // with its own proxy (siphon-sip fails over between them), the portless one with its transport's default.
+    let second = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            proxied_trunk(
+                "Proxied B",
+                "proxied-b-account",
+                Some("sip:sbc-b.example.com"),
+            ),
+        )
+        .await;
+    assert_eq!(second.status, StatusCode::CREATED, "{}", second.body);
+    assert_eq!(
+        second.body["proxy"], "sip:sbc-b.example.com",
+        "stored as given"
+    );
+    let second_id = second.body["id"].as_str().expect("id").to_owned();
+    let gateways = server
+        .fetch("/internal/gateways", Some("t0ken"), false)
+        .await;
+    let first_gateway = row(&gateways.body, "gateways", "group", &id);
+    let second_gateway = row(&gateways.body, "gateways", "group", &second_id);
+    assert_eq!(first_gateway["uri"], second_gateway["uri"]);
+    assert_eq!(
+        first_gateway["proxy"],
+        "sip:sbc.example.com:5060;transport=udp"
+    );
+    assert_eq!(second_gateway["proxy"], "sip:sbc-b.example.com:5060");
+    server.beat_for_trunks().await;
+    let registrants = server
+        .fetch("/internal/registrants", Some("t0ken"), false)
+        .await;
+    let second_row = row(
+        &registrants.body,
+        "registrants",
+        "aor",
+        "sip:proxied-b-account@carrier.invalid",
+    );
+    assert_eq!(second_row["proxy"], "sip:sbc-b.example.com:5060");
+    assert_eq!(second_row["registrar"], "sip:carrier.invalid");
+
+    // An empty proxy clears it.
+    let mut cleared = proxied_trunk("Proxied", "proxied-account", Some(""));
+    cleared["password"] = Value::Null;
+    let updated = office
+        .json("PUT", &format!("/api/v1/trunks/{id}"), cleared)
+        .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["proxy"], Value::Null);
+    test.finish().await.expect("cleanup");
+}
+
+/// Each way a proxy can be wrong is a `422 invalid` saying why, and the same trunk without it is accepted:
+/// the refusal is the proxy's, not the trunk's.
+#[tokio::test]
+async fn a_malformed_proxy_is_refused_and_the_same_trunk_without_it_is_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_, mut office) = onboard(&test).await;
+    for (proxy, fragment) in [
+        ("sbc.example.com", "starts with sip: or sips:"),
+        ("sip:user@sbc.example.com", "no user part"),
+        ("sip:sbc.example.com:0", "between 1 and 65535"),
+        ("sip:sbc.example.com;transport=sctp", "udp, tcp or tls"),
+        ("sips:sbc.example.com;transport=udp", "sips: is TLS"),
+        ("sip:sbc.example.com;lr", "only parameter"),
+    ] {
+        let refused = office
+            .json(
+                "POST",
+                "/api/v1/trunks",
+                proxied_trunk("Carrier", "account", Some(proxy)),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{proxy}: {}",
+            refused.body
+        );
+        assert_eq!(error_code(&refused), "invalid");
+        let message = refused.body["error"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(message.contains(fragment), "{proxy}: {message}");
+    }
+    let listed = office.get("/api/v1/trunks").await;
+    assert_eq!(
+        listed.body.as_array().map(Vec::len),
+        Some(0),
+        "nothing was created"
+    );
+    let accepted = office
+        .json(
+            "POST",
+            "/api/v1/trunks",
+            proxied_trunk("Carrier", "account", None),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{}", accepted.body);
+    test.finish().await.expect("cleanup");
+}
+
+/// An operator token with `trunks:write` sets the proxy by name, a trunk that holds a password is moved
+/// only with the secrets scope when its proxy changes (the password goes to the new place), and the pinned
+/// shape is the one the web app reads (`web/src/api/trunk-proxy.fixture.json`). Regenerate with
+/// SIPHON_PBX_WRITE_FIXTURES=1.
+#[tokio::test]
+async fn an_operator_sets_a_trunks_proxy_by_name_and_it_is_the_shape_the_web_app_reads() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (secrets, _) = operator_token(
+        &mut operator,
+        "Trunk provisioner",
+        &["trunks:write", "trunks:secrets"],
+    )
+    .await;
+    let (writer, _) = operator_token(&mut operator, "Trunk writer", &["trunks:write"]).await;
+    let by_name = trunk_by_name(&id, "Carrier");
+
+    let created = operator
+        .as_a_program(
+            "PUT",
+            &by_name,
+            &secrets,
+            Some(proxied_trunk(
+                "Carrier",
+                "office-pbx",
+                Some("sip:sbc.example.com:5060;transport=udp"),
+            )),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(
+        created.body["proxy"],
+        "sip:sbc.example.com:5060;transport=udp"
+    );
+    // The organisation's own route answers the same.
+    let trunk_id = created.body["id"].as_str().expect("id").to_owned();
+    let own = office.get(&format!("/api/v1/trunks/{trunk_id}")).await;
+    assert_eq!(own.body, created.body);
+
+    // Moving the password to another proxy needs the secrets scope, as moving the host does; the control
+    // is the same body from the token that has it.
+    let mut moved = proxied_trunk("Carrier", "office-pbx", Some("sip:other-sbc.example.com"));
+    moved["password"] = Value::Null;
+    let refused = operator
+        .as_a_program("PUT", &by_name, &writer, Some(moved.clone()))
+        .await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.body);
+    let allowed = operator
+        .as_a_program("PUT", &by_name, &secrets, Some(moved))
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert_eq!(allowed.body["proxy"], "sip:other-sbc.example.com");
+
+    // The fixture: what the server emits for a trunk with a proxy, ids and times made steady.
+    let mut shape = allowed.body.clone();
+    shape["id"] = json!("00000000-0000-4000-8000-000000000001");
+    shape["contact_user"] = json!("00000000000040008000000000000001");
+    shape["created_at"] = json!("2026-12-01T10:00:00Z");
+    shape["updated_at"] = json!("2026-12-01T10:00:00Z");
+    let expected = format!("{}\n", serde_json::to_string_pretty(&shape).expect("json"));
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/trunk-proxy.fixture.json");
+    if std::env::var_os("SIPHON_PBX_WRITE_FIXTURES").is_some() {
+        std::fs::write(&path, &expected).expect("write fixture");
+    }
+    let actual = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "web/src/api/trunk-proxy.fixture.json is stale; regenerate it with SIPHON_PBX_WRITE_FIXTURES=1\n{expected}"
+    );
     test.finish().await.expect("cleanup");
 }

@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+
+<!--
+  A carrier's SBC taking everything a trunk sends it: a REGISTER is answered 200, an INVITE is refused 486
+  (a final answer is all the test needs, so no media is involved).
+
+  The trunk this serves has a host that resolves nowhere, so the only way a request reaches this process is
+  the trunk's outbound proxy. telephony.sh reads the request lines and headers SIPp logs (`-trace_msg`) and
+  asserts that the Request-URI, To and From still name the trunk's domain, which is what a registrar behind
+  the SBC needs to see.
+
+  Either request may be the one that starts a call instance: the REGISTER is optional, so an INVITE that
+  arrives first matches the next step.
+-->
+<scenario name="Carrier SBC answers a REGISTER and refuses an INVITE">
+
+  <recv request="REGISTER" optional="true" next="register" timeout="120000" />
+
+  <recv request="INVITE" timeout="120000" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 100 Trying
+[last_Via:]
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+[last_CSeq:]
+Content-Length: 0
+
+]]>
+  </send>
+
+  <send retrans="500">
+    <![CDATA[
+
+SIP/2.0 486 Busy Here
+[last_Via:]
+[last_From:]
+[last_To:];tag=sbc[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+User-Agent: siphon-pbx-e2e-sbc
+Content-Length: 0
+
+]]>
+  </send>
+
+  <recv request="ACK" optional="true" />
+
+  <nop next="done" />
+
+  <label id="register" />
+
+  <send>
+    <![CDATA[
+
+SIP/2.0 200 OK
+[last_Via:]
+[last_From:]
+[last_To:];tag=sbc[call_number]
+[last_Call-ID:]
+[last_CSeq:]
+Contact: <sip:office-pbx@[local_ip]:[local_port]>;expires=3600
+Expires: 3600
+User-Agent: siphon-pbx-e2e-sbc
+Content-Length: 0
+
+]]>
+  </send>
+
+  <label id="done" />
+
+</scenario>

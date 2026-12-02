@@ -591,8 +591,13 @@ pub struct LiveFlowVersion {
 /// How to reach a trunk, and who the call says it is coming from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrunkRoute {
-    /// The next hop the INVITE goes to: `sip:<host>:<port>;transport=<proto>`.
+    /// The trunk's own address, `sip:<host>:<port>;transport=<proto>`: the domain a call's Request-URI and
+    /// the identities name. Where the INVITE goes is this too, unless [`Self::proxy_hop`] is set.
     pub next_hop: String,
+    /// Where the INVITE goes instead of [`Self::next_hop`] when the trunk has an outbound proxy, as the
+    /// control plane's `next_hop` (`sip:<host>:<port>;transport=<proto>`, the port written out). The Request-URI
+    /// stays on the trunk's domain.
+    pub proxy_hop: Option<String>,
     /// The user part the trunk authenticates as, when it has one.
     ///
     /// A carrier looks its account up by the `From` user, so a call that presents the extension —
@@ -940,6 +945,9 @@ impl DatabaseResolver {
         match trunks::get(&self.database, tenant, trunk).await {
             Ok(trunk) => Ok(Some(TrunkRoute {
                 next_hop: trunk_next_hop(trunk.host.as_str(), trunk.port, trunk.transport),
+                proxy_hop: trunk.proxy.as_deref().map(|proxy| {
+                    siphon_pbx_core::outbound_proxy::next_hop(proxy, trunk.transport.as_str())
+                }),
                 identity: trunk.username,
                 carrier_identifies_us_by: trunk.carrier_identifies_us_by,
                 carrier_media: trunk.media.toward_the_carrier(trunk.transport),

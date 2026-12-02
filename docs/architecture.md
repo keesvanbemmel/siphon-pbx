@@ -165,6 +165,20 @@ Every other package is answered `489 Bad Event`, with `Allow-Events` naming the 
   hands over a password in the clear, which is what an outbound registration needs and what keeps the
   sealing in siphon-pbx, so it is served only on the address siphon-sip reaches siphon-pbx on, its
   answer is never cached, and neither the answer nor a password in it is ever logged.
+- **A trunk may have an outbound proxy** (`proxy`, a SIP URI such as `sip:sbc.example.com:5060;transport=udp`,
+  `sips:` meaning TLS), for a carrier whose registrar domain has no DNS record and whose requests must reach
+  its SBC. The trunk's host stays the registrar and address-of-record domain: a REGISTER's Request-URI is the
+  registrar, its To and From are the address of record, and a call out's Request-URI is `sip:<number>@<domain>`,
+  while the datagram goes to the proxy. It is served to siphon-sip as the registrant row's and the gateway
+  row's `proxy` key (left out when a trunk has none), and a call placed through the control plane puts it in
+  the dial's `next_hop` with the Request-URI still on the domain. It is validated on write (a `sip:` or `sips:`
+  URI with a host, an optional port and a `transport` of `udp`, `tcp` or `tls`; no user part, no other
+  parameter) and stored normalised. **siphon-sip resolves the proxy host by A/AAAA only, never SRV**, so the
+  port is written into what it is served when the URI has none (5060, or 5061 for TLS) while the stored URI is
+  kept as given; give a port when the carrier's is not the default. Two trunks on one domain with different
+  proxies are two groups and two registrations, never merged (siphon-sip fails over between them), but two
+  that share a username as well as a domain share an address of record, which siphon-sip keys its
+  registrations on, so give each of them its own account.
 - siphon-sip reads secrets only literally or from its environment, so the **control token and the
   engine secret are in that file**. It is readable by root alone, on a volume only siphon-sip mounts.
 - **SIP credentials** live in siphon-pbx's Postgres. siphon-sip reads them for REGISTER through a
