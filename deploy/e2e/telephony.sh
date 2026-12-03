@@ -13747,12 +13747,32 @@ api_call DELETE "/trunks/$proxy_trunk" >/dev/null || fail "the trunk with a prox
 docker rm --force "$proxy_sbc" >/dev/null 2>&1 || true
 
 fi
-if step 2 "a trunk with a registration number registers as the number in the Request-URI's domain, To and From, and answers the challenge with its username"; then
+if step 2 "a trunk with a registration number registers as the number in the Request-URI's domain, To and From and Contact, answers the challenge with its username, and a call to that Contact reaches the number's flow"; then
 # The carrier keys its accounts by phone number: a REGISTER whose To and From carry the Digest username is
 # answered 404. The trunk's account is `office-pbx`, its registration number `+15550123` (a documentation
 # number), and its host `carrier.invalid`, a name nothing resolves (RFC 6761), so the SIPp registrar below,
 # the trunk's `proxy`, is the only place a request can go. What the registrar received is asserted line by
 # line, because a REGISTER that merely arrived would pass for one that still named the username.
+#
+# The same carrier then dials the Contact it was given. The flow that owns the number is published first, so
+# an answered call is distinguishable from a call that never reaches a flow; it plays a prompt and hangs up.
+# This needs a siphon-sip that renders the registrant row's `contact_user` as the Contact's user part: before
+# it the Contact is the username's and the assertions below fail, which is the point of them.
+number_prompt="$(upload_prompt "Registration number greeting" "$here/prompt.wav")"
+[ -n "$number_prompt" ] && [ "$number_prompt" != null ] || fail "the prompt for the registration number's flow was not created"
+number_flow="$(publish_flow "$(jq -cn --arg prompt "$number_prompt" '{
+  name: "Registration number line",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550123"]}},
+    {id: "greeting", position: {x: 200, y: 0}, block: {type: "announcement", prompt: $prompt}},
+    {id: "bye", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "greeting"},
+    {from: "greeting", port: "next", to: "bye"}
+  ]
+}')")"
+number_call_id="e2e-registration-number-$run@example.invalid"
 cp "$here/register_challenge_uas.xml" "$work/scenarios/register_challenge_uas.xml"
 mkdir -p "$work/number-registrar"
 rm -f "$work"/number-registrar/register_challenge_uas_*_messages.log
@@ -13803,8 +13823,36 @@ grep -qiE '^(From|f):.*sip:\+15550123@carrier.invalid' <<<"$number_received" ||
   fail "a REGISTER still names the username in its To or From: $number_received"
 grep -qiE '^Authorization:.*username="office-pbx"' <<<"$number_received" ||
   fail "the retried REGISTER's Authorization does not carry the account username: $number_received"
-printf '   (the REGISTER named the number in To and From, and the Authorization answered as the username)\n'
+# The Contact's user is the number too, and not the username: this is what the carrier is told to call.
+grep -qiE '^(Contact|m):.*<?sip:\+15550123@' <<<"$number_received" ||
+  fail "the REGISTER's Contact does not carry the registration number as its user: $number_received"
+! grep -qiE '^(Contact|m):.*sip:office-pbx@' <<<"$number_received" ||
+  fail "a REGISTER's Contact still carries the username as its user: $number_received"
+printf '   (the REGISTER named the number in To, From and Contact, and the Authorization answered as the username)\n'
+# The carrier calls exactly the Contact it was given, rnode token and all, from the address it registered
+# through. The registrar is stopped first: the call leaves from the same port.
+number_contact="$(grep -iE '^(Contact|m):.*<?sip:\+15550123@' <<<"$number_received" | tail -n 1 |
+  sed -E 's/^[^:]+:[[:space:]]*<?//; s/[>[:space:]].*$//')"
+[ -n "$number_contact" ] || fail "no Contact with the registration number to call: $number_received"
+docker rm --force "$number_registrar" >/dev/null 2>&1 || true
+cp "$here/invite_contact_hung_up_uac.xml" "$work/scenarios/invite_contact_hung_up_uac.xml"
+docker run --rm $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_contact_hung_up_uac.xml -i "$stack_address" -p 5098 -mi "$stack_address" -mp 6098 \
+  -s "+15550123" -key request_uri "$number_contact" -cid_str "$number_call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060" >"$work/sipp-$number_call_id.log" 2>&1 || {
+  tail -n 40 "$work/sipp-$number_call_id.log" >&2
+  fail "the carrier's call to the REGISTER's Contact $number_contact did not complete"
+}
+# The carrier's call to that Contact reaches the number's flow: answered by the flow, played to, hung up by it.
+number_record="$(call_record "$number_call_id")"
+jq -e --arg flow "$number_flow" '.final_code == 200 and .flow_id == $flow and .direction == "inbound"
+  and .outcome.outcome == "hung_up" and .outcome.node == "bye"
+  and (.trace | map(.node) | any(. == "greeting"))' <<<"$number_record" >/dev/null ||
+  fail "the call to the REGISTER's Contact did not run the registration number's flow: $number_record"
+printf '   (a call to the Contact reached the number'"'"'s flow: answered, announced and hung up by it)\n'
 api_call DELETE "/trunks/$number_trunk" >/dev/null || fail "the trunk with a registration number could not be removed"
+api_call DELETE "/flows/$number_flow" >/dev/null || fail "the registration number's flow could not be removed"
 docker rm --force "$number_registrar" >/dev/null 2>&1 || true
 
 fi

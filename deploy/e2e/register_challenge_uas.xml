@@ -10,6 +10,10 @@
   reads the request lines and headers SIPp logs (`-trace_msg`) and asserts that the Request-URI is the
   registrar domain, that To and From carry the registration number, and that the Authorization's username is
   the account's: the three things a registrar that keys accounts by number needs to see.
+
+  The retried REGISTER's Contact must carry the registration number as its user (`check_it`: a Contact that
+  still carries the username fails the call here as well as in telephony.sh), and the 200 binds exactly that
+  Contact, as a registrar does. telephony.sh then calls it with invite_contact_hung_up_uac.xml.
 -->
 <scenario name="Registrar challenges a REGISTER then accepts the authorised retry">
 
@@ -31,7 +35,11 @@ Content-Length: 0
 ]]>
   </send>
 
-  <recv request="REGISTER" timeout="30000" />
+  <recv request="REGISTER" timeout="30000">
+    <action>
+      <ereg regexp="sip:\+15550123@[^>\r\n]+" search_in="hdr" header="Contact:" check_it="true" assign_to="contact" />
+    </action>
+  </recv>
 
   <send>
     <![CDATA[
@@ -42,7 +50,7 @@ SIP/2.0 200 OK
 [last_To:];tag=registrar[call_number]
 [last_Call-ID:]
 [last_CSeq:]
-Contact: <sip:office-pbx@[local_ip]:[local_port]>;expires=3600
+Contact: <[$contact]>;expires=3600
 Expires: 3600
 User-Agent: siphon-pbx-e2e-registrar
 Content-Length: 0

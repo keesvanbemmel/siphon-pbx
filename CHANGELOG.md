@@ -6,6 +6,8 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.3] - 2026-12-03
+
 ### Added
 
 - **A trunk can register under a number of its own.** A carrier that answers a REGISTER with 404 because the
@@ -13,7 +15,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   while the username is used only in the Digest `Authorization`. A trunk takes an optional registration number
   (`registration_user`, the console's "Registration number", a SIP user part such as `+15550123`) that is the
   address of record's user part in the registrant row, in the lookup siphon-sip uses to de-register, and in
-  matching a reported registration state to its trunk. The Digest username is unchanged, and so is the Contact.
+  matching a reported registration state to its trunk. The Digest username is unchanged. The number is also the user part of the REGISTER's Contact (the
+  registrant row's `contact_user`), so a call the carrier sends to the Contact it was given arrives for the
+  number and reaches the flow that owns it.
   Changing it on a trunk that holds a password needs `trunks:secrets`, as changing the host does. Migration 0131
   adds the nullable column, so every trunk keeps registering under its username.
 
