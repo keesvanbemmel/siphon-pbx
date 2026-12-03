@@ -466,6 +466,9 @@ pub struct Trunk {
     /// The SIP URI every request of the trunk is sent to, as [`crate::outbound_proxy`] normalises it, while
     /// [`Self::host`] stays the registrar and address-of-record domain. None sends them to the host.
     pub proxy: Option<String>,
+    /// The user part of the address-of-record the trunk registers under, when it is not [`Self::username`]:
+    /// the number the carrier knows the account by. None registers under the username.
+    pub registration_user: Option<String>,
 }
 
 /// A trunk as created or changed.
@@ -530,6 +533,14 @@ pub struct TrunkSettings {
     /// carrier's is not that. None or empty if not given: requests go to the host.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// The registration number: the user part of the address-of-record the trunk registers under
+    /// (`sip:<registration number>@<host>`, the To and From of its REGISTER and the key of its registration),
+    /// for a carrier that wants a phone number there while the account [`Self::username`] is used only in the
+    /// Digest `Authorization`. A SIP user part (RFC 3261 section 25.1): letters, digits, `-_.!~*'()&=+$,?/`
+    /// and `%HH` escapes, so a leading `+` and digits are fine. None or empty if not given: the username is
+    /// the user part, as before this was a setting. Only for a digest trunk.
+    #[serde(default)]
+    pub registration_user: Option<String>,
 }
 
 /// A host as typed: a DNS name or an IPv4 address, kept as [`Hostname`] keeps them, or an IPv6
@@ -716,6 +727,7 @@ struct Checked<'a> {
     outbound_via_owner: bool,
     carries_extensions: bool,
     proxy: Option<String>,
+    registration_user: Option<String>,
 }
 
 /// Check every setting on its own, then that they fit together: a trunk by IP has no credentials and
@@ -734,6 +746,8 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
     let source_networks = checked_source_networks(&settings.source_networks)?;
     let preferred_node = checked_preferred_node(settings.preferred_node.as_deref())?;
     let proxy = crate::outbound_proxy::checked(settings.proxy.as_deref())?;
+    let registration_user =
+        crate::registration_user::checked(settings.registration_user.as_deref())?;
     if preferred_node.is_some() && !settings.registers {
         return Err(Error::Invalid(
             "only a trunk that registers is registered from a node, so only one that registers can prefer one"
@@ -764,6 +778,15 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         Authentication::Ip if username.is_some() || password.is_some() || realm.is_some() => {
             return Err(Error::Invalid(
                 "a trunk authenticated by IP address has no username, password or realm".to_owned(),
+            ));
+        }
+        // A trunk by IP does not register, so there is no address-of-record for a number to name. A
+        // digest trunk keeps its number while it is set not to register: siphon-sip may still hold its
+        // registration, and de-registering it looks the trunk up by this address-of-record.
+        Authentication::Ip if registration_user.is_some() => {
+            return Err(Error::Invalid(
+                "a trunk authenticated by IP address does not register, so it has no registration number"
+                    .to_owned(),
             ));
         }
         // There is no account to put in the `From` user of a call out, so the setting would be a
@@ -804,6 +827,7 @@ fn checked(settings: &TrunkSettings) -> Result<Checked<'_>> {
         outbound_via_owner: settings.outbound_via_owner,
         carries_extensions: settings.carries_extensions,
         proxy,
+        registration_user,
     })
 }
 
@@ -869,7 +893,7 @@ const COLUMNS: &str = "trunks.id::text, trunks.name, trunks.direction, trunks.ho
           ORDER BY trunk_source_networks.network),
     trunks.created_at, trunks.updated_at, trunks.owner_node, trunks.handoff_node,
     trunks.preferred_node, trunks.outbound_via_owner, trunks.carries_extensions,
-    trunks.presented_number, trunks.proxy";
+    trunks.presented_number, trunks.proxy, trunks.registration_user";
 
 fn from_row(row: &Row) -> Result<Trunk> {
     let corrupt = |reason: String| Error::Corrupt {
@@ -912,6 +936,7 @@ fn from_row(row: &Row) -> Result<Trunk> {
         carries_extensions: row.get(23),
         presented_number: row.get(24),
         proxy: row.get(25),
+        registration_user: row.get(26),
     })
 }
 
@@ -1072,6 +1097,8 @@ pub struct RegisteringTrunk {
     pub contact_user: String,
     /// The proxy its REGISTERs are sent to ([`Trunk::proxy`]), none to send them to the host.
     pub proxy: Option<String>,
+    /// The registration number ([`Trunk::registration_user`]), none to register under the username.
+    pub registration_user: Option<String>,
     /// Whether the trunk is set to register. Always true for [`registering_served_by`]; a trunk found by
     /// [`registering_by_aor`] may have had registering turned off since siphon-sip registered it.
     pub registers: bool,
@@ -1098,6 +1125,7 @@ impl std::fmt::Debug for RegisteringTrunk {
             .field("interval_secs", &self.interval_secs)
             .field("contact_user", &self.contact_user)
             .field("proxy", &self.proxy)
+            .field("registration_user", &self.registration_user)
             .field("registers", &self.registers)
             .field("hold_secs", &self.hold_secs)
             .finish()
@@ -1107,14 +1135,17 @@ impl std::fmt::Debug for RegisteringTrunk {
 /// The address-of-record a registering trunk registers under.
 ///
 /// The registration is keyed on it, and siphon-sip reports the registration's state back by it, which
-/// [`crate::registrations`] matches to the trunk by its username and host. One function, so the AoR
+/// [`crate::registrations`] matches to the trunk by its effective user and host. One function, so the AoR
 /// served and the AoR matched cannot be spelled two ways.
+///
+/// The user part is the trunk's registration number ([`Trunk::registration_user`]) when it has one, else
+/// its `username`. The Digest username never changes: it stays the account's.
 ///
 /// The egress destination served to siphon-sip's gateway source no longer names it in `registers`: with
 /// several nodes the registration lives in one of them only, so each destination carries its own
 /// credential instead (`GatewayRow` in the API's internal routes).
-pub fn registration_aor(username: &str, host: &str) -> String {
-    format!("sip:{username}@{host}")
+pub fn registration_aor(username: &str, registration_user: Option<&str>, host: &str) -> String {
+    format!("sip:{}@{host}", registration_user.unwrap_or(username))
 }
 
 /// The registering trunks `node` serves its siphon-sip: those it owns and those being handed to it
@@ -1139,6 +1170,7 @@ pub async fn registering_served_by(
             &format!(
                 "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
                         registration_interval, contact_user, password, registers, proxy,
+                        registration_user,
                         CASE WHEN owner_node = $1
                              THEN coalesce(extract(epoch FROM owner_expires_at - now()), 0)
                              ELSE least(coalesce(extract(epoch FROM handoff_started_at
@@ -1158,7 +1190,7 @@ pub async fn registering_served_by(
         .await?;
     rows.iter()
         .map(|row| {
-            let remaining: f64 = row.get(13);
+            let remaining: f64 = row.get(14);
             opened(row, key, Some(crate::trunk_ownership::hold_secs(remaining)))
         })
         .collect()
@@ -1169,12 +1201,13 @@ pub async fn registering_served_by(
 /// answers: siphon-sip asks for the credentials of a registration it holds but no longer serves, to
 /// de-register it.
 ///
-/// The match is on the AoR exactly as [`registration_aor`] forms it (`sip:username@host`, the host as
+/// The match is on the AoR exactly as [`registration_aor`] forms it (`sip:user@host`, user being the
+/// registration number if the trunk has one, else its username; the host as
 /// stored, which is lower case), compared in SQL as the same concatenation and then confirmed against
 /// [`registration_aor`] itself, so a spelling that differs from the served one never matches. A username
 /// may itself contain `@`, so the AoR is not taken apart.
 ///
-/// Nothing guarantees an AoR names one trunk: no constraint spans `(username, host)`, so two
+/// Nothing guarantees an AoR names one trunk: no constraint spans the effective user and host, so two
 /// organisations (or two trunks of one) may share it. The answer is then deterministic: a trunk set to
 /// register first, then by organisation and name, which is the order of [`registering_served_by`], then
 /// by id.
@@ -1187,18 +1220,24 @@ pub async fn registering_by_aor(
     let rows = connection
         .query(
             "SELECT id::text, tenant_id::text, name, host, port, transport, username, realm,
-                    registration_interval, contact_user, password, registers, proxy
+                    registration_interval, contact_user, password, registers, proxy,
+                    registration_user
              FROM trunks
              WHERE trunks.authentication = 'digest'
                AND trunks.username IS NOT NULL AND trunks.password IS NOT NULL
-               AND 'sip:' || trunks.username || '@' || trunks.host = $1
+               AND 'sip:' || coalesce(trunks.registration_user, trunks.username) || '@' || trunks.host = $1
              ORDER BY trunks.registers DESC, tenant_id, name, id",
             &[&aor],
         )
         .await?;
     for row in &rows {
         let trunk = opened(row, key, None)?;
-        if registration_aor(&trunk.username, &trunk.host) == aor {
+        if registration_aor(
+            &trunk.username,
+            trunk.registration_user.as_deref(),
+            &trunk.host,
+        ) == aor
+        {
             return Ok(Some(trunk));
         }
     }
@@ -1243,6 +1282,7 @@ fn opened(row: &Row, key: &MasterKey, hold_secs: Option<u32>) -> Result<Register
         contact_user: row.get(9),
         registers: row.get(11),
         proxy: row.get(12),
+        registration_user: row.get(13),
         hold_secs,
         password,
         id,
@@ -1653,9 +1693,10 @@ pub async fn create(
             "INSERT INTO trunks (id, tenant_id, name, direction, host, port, transport,
                                  authentication, carrier_identifies_us_by, diversion_headers,
                                  media, username, password, realm, registers, registration_interval,
-                                 preferred_node, outbound_via_owner, carries_extensions, proxy)
+                                 preferred_node, outbound_via_owner, carries_extensions, proxy,
+                                 registration_user)
              VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-                     $14, $15, $16, $17, $18, $19, $20)",
+                     $14, $15, $16, $17, $18, $19, $20, $21)",
             &[
                 &id.as_str(),
                 &tenant.as_str(),
@@ -1677,6 +1718,7 @@ pub async fn create(
                 &checked.outbound_via_owner,
                 &checked.carries_extensions,
                 &checked.proxy,
+                &checked.registration_user,
             ],
         )
         .await
@@ -1710,20 +1752,22 @@ pub async fn update(
     let mut transaction = connection.transaction().await?;
     let stored = transaction
         .query_opt(
-            "SELECT password IS NOT NULL, host, port, transport, proxy FROM trunks
+            "SELECT password IS NOT NULL, host, port, transport, proxy, registration_user FROM trunks
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid FOR UPDATE",
             &[&tenant.as_str(), &id.as_str()],
         )
         .await?
         .ok_or(Error::NotFound("trunk"))?;
     let has_password: bool = stored.get(0);
-    // Its host, port, transport and proxy are where the password goes, so a change of any of them, or of
+    // Its host, port, transport and proxy are where the password goes, and its registration number is the
+    // address-of-record the carrier is asked to accept it for, so a change of any of them, or of
     // authentication to IP, which clears it, is a change to the secret like any other.
     let moves_it = checked.authentication == Authentication::Ip
         || stored.get::<_, String>(1) != checked.host.as_str()
         || stored.get::<_, Option<i32>>(2) != checked.port
         || stored.get::<_, String>(3) != checked.transport.as_str()
-        || stored.get::<_, Option<String>>(4) != checked.proxy;
+        || stored.get::<_, Option<String>>(4) != checked.proxy
+        || stored.get::<_, Option<String>>(5) != checked.registration_user;
     secrets.may_write(
         "the trunk",
         has_password,
@@ -1744,7 +1788,8 @@ pub async fn update(
                  media = $11, username = $12,
                  password = CASE WHEN $13::boolean THEN password ELSE $14::bytea END,
                  realm = $15, registers = $16, registration_interval = $17, preferred_node = $18,
-                 outbound_via_owner = $19, carries_extensions = $20, proxy = $21, updated_at = now()
+                 outbound_via_owner = $19, carries_extensions = $20, proxy = $21,
+                 registration_user = $22, updated_at = now()
              WHERE tenant_id = $1::text::uuid AND id = $2::text::uuid",
             &[
                 &tenant.as_str(),
@@ -1768,6 +1813,7 @@ pub async fn update(
                 &checked.outbound_via_owner,
                 &checked.carries_extensions,
                 &checked.proxy,
+                &checked.registration_user,
             ],
         )
         .await
@@ -1903,18 +1949,31 @@ mod tests {
     #[test]
     fn the_address_of_record_is_the_username_at_the_carriers_host() {
         assert_eq!(
-            registration_aor("office-pbx", "carrier.example"),
+            registration_aor("office-pbx", None, "carrier.example"),
             "sip:office-pbx@carrier.example"
         );
         // A host written as an address, and one written as a bracketed IPv6 literal as the trunks table
         // keeps it, go in whole: a registrar URI takes either.
         assert_eq!(
-            registration_aor("6001", "198.51.100.7"),
+            registration_aor("6001", None, "198.51.100.7"),
             "sip:6001@198.51.100.7"
         );
         assert_eq!(
-            registration_aor("6001", "[2001:db8::1]"),
+            registration_aor("6001", None, "[2001:db8::1]"),
             "sip:6001@[2001:db8::1]"
+        );
+    }
+
+    /// A registration number is the user part instead of the username, never beside it.
+    #[test]
+    fn the_address_of_record_uses_the_registration_number_when_there_is_one() {
+        assert_eq!(
+            registration_aor("office-pbx", Some("+15550123"), "carrier.invalid"),
+            "sip:+15550123@carrier.invalid"
+        );
+        assert_eq!(
+            registration_aor("office-pbx", None, "carrier.invalid"),
+            "sip:office-pbx@carrier.invalid"
         );
     }
 
@@ -1935,6 +1994,7 @@ mod tests {
             interval_secs: 3600,
             contact_user: "0123456789abcdef0123456789abcdef".to_owned(),
             proxy: None,
+            registration_user: None,
             registers: true,
             hold_secs: Some(25),
         };
@@ -1989,6 +2049,7 @@ mod tests {
             outbound_via_owner: false,
             carries_extensions: false,
             proxy: None,
+            registration_user: None,
             name: "Carrier".to_owned(),
             direction: Direction::Both,
             host: "sip.example.com".to_owned(),
