@@ -139,7 +139,18 @@ describe("how the directory loads", () => {
     expect(listedParts(member("flows"))).toEqual([]);
     // The trunks section owns the numbers beside the trunks.
     expect(listedParts(member("trunks"))).toEqual(["trunks", "numbers"]);
-    expect(listedParts(EVERYTHING)).toHaveLength(13);
+    expect(listedParts(EVERYTHING)).toHaveLength(14);
+  });
+
+  it("lists the endpoint the operator provides beside the bot it provides", () => {
+    // Left out, the designer never loads it and a remote announcement block cannot name it.
+    expect(listedParts(EVERYTHING)).toContain("providedAnnouncementEndpoint");
+    expect(listedParts(member("data_sharing"))).toEqual([
+      "voiceBots",
+      "announcementEndpoints",
+      "providedVoiceBot",
+      "providedAnnouncementEndpoint",
+    ]);
   });
 });
 
