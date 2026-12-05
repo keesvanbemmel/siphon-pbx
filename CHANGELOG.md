@@ -13,6 +13,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   not allow; the hold, music-on-hold and transfer end-to-end runs check that on this pin. It also adds WebRTC data
   channels, which nothing in siphon-pbx uses yet.
 
+### Fixed
+
+- **A remote announcement block can name the announcement endpoint the operator provides.** The flow designer
+  never loaded it, so the block said "No announcement endpoints yet" while the organisation's Announcement
+  endpoints page listed it under "Provided by the operator", and a default-flow template, which may only take a
+  remote announcement from the operator's endpoint, could not be built with one. It now loads beside the
+  operator's voice bot, for administrators, an operator acting as an organisation, and members who hold data
+  sharing.
+
 ## [1.0.4] - 2026-12-04
 
 ### Added
