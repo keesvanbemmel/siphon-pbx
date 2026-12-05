@@ -22,6 +22,7 @@ export type DirectoryPart =
   | "voiceBots"
   | "announcementEndpoints"
   | "providedVoiceBot"
+  | "providedAnnouncementEndpoint"
   | "transferDestinations";
 
 const ALL_PARTS: DirectoryPart[] = [
@@ -37,6 +38,7 @@ const ALL_PARTS: DirectoryPart[] = [
   "voiceBots",
   "announcementEndpoints",
   "providedVoiceBot",
+  "providedAnnouncementEndpoint",
   "transferDestinations",
 ];
 
@@ -197,7 +199,7 @@ const PARTS_OF: Record<Section, DirectoryPart[]> = {
   trunks: ["trunks", "numbers"],
   settings: [],
   integrations: ["transferDestinations"],
-  data_sharing: ["voiceBots", "announcementEndpoints", "providedVoiceBot"],
+  data_sharing: ["voiceBots", "announcementEndpoints", "providedVoiceBot", "providedAnnouncementEndpoint"],
 };
 
 /** The parts of the directory `access` may read from their own lists: all for an administrator, and for a
