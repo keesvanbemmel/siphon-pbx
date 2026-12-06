@@ -5655,8 +5655,10 @@ mkdir -p "$work/default-outbound-carrier"
 rm -f "$work"/default-outbound-carrier/carrier_uas_*_messages.log
 cp "$here/carrier_uas.xml" "$work/default-outbound-carrier/carrier_uas.xml"
 # `-m 10` for the reason the first call out gives: siphon-sip probes a gateway with an OPTIONS on this port.
+# The scenarios are mounted because carrier_uas.xml plays /scenarios/voicemail.pcap: without it SIPp exits
+# at start-up and nothing answers on this port.
 default_outbound_carrier="$(docker run --detach $(sipp_network) \
-  --volume "$work/default-outbound-carrier:/carrier" --workdir /carrier \
+  --volume "$work/scenarios:/scenarios:ro" --volume "$work/default-outbound-carrier:/carrier" --workdir /carrier \
   "$sipp_image" -sf /carrier/carrier_uas.xml \
   -i "$stack_address" -p 5090 -mi "$stack_address" -mp 6090 -m 10 -timeout 120s -trace_msg)"
 call_id="e2e-default-outbound-$run@example.invalid"
