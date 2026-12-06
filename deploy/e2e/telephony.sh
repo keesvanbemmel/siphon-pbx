@@ -7646,14 +7646,19 @@ unsettled_call PUT "/flows/$their_catch_all/draft" '{"revision": 1, "flow": {
 }}' | jq -e '.validation.issues == []' >/dev/null || fail "the second organisation's catch-all does not validate"
 unsettled_call POST "/flows/$their_catch_all/publish" '{"revision": 2}' |
   jq -e '.result == "published"' >/dev/null || fail "the second organisation's catch-all was not published"
-for owned in "+15550232:$catch_all_flow" "+15560233:$their_catch_all"; do
-  number="${owned%%:*}"
-  owner_flow="${owned##*:}"
+# Each call is read back from its owner's own call log: a call one organisation took is in no other's.
+for owned in "+15550232:$catch_all_flow:api_call" "+15560233:$their_catch_all:unsettled_call"; do
+  IFS=: read -r number owner_flow owner_call <<<"$owned"
   call_id="e2e-shared-carrier-$number-$run@example.invalid"
   place_call "$number" 480 "$call_id"
-  record="$(call_record "$call_id")"
-  jq -e --arg flow "$owner_flow" '.final_code == 480 and .flow_id == $flow' <<<"$record" >/dev/null ||
-    fail "$number from the shared carrier did not reach its owner's catch-all: $record"
+  record=""
+  for _ in $(seq 20); do
+    record="$("$owner_call" GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')"
+    [ -n "$record" ] && break
+    sleep 0.5
+  done
+  jq -e --arg flow "$owner_flow" '.final_code == 480 and .flow_id == $flow' <<<"${record:-null}" >/dev/null ||
+    fail "$number from the shared carrier did not reach its owner's catch-all: ${record:-no record in the owning organisation call log}"
 done
 # The refusal, with the two above as its control: a number neither organisation owns reaches neither
 # catch-all, though both have one.
