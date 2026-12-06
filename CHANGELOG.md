@@ -28,6 +28,16 @@ All notable changes to siphon-pbx are documented here. The format follows
   /operator/organisations/{id}/transfer-destinations` (`organisations:read` / `organisations:write`), including
   `allow_any_number`, which lets an organisation's voice bot transfer to a number it names, have been part of the API
   since 1.0.0 but were documented only in the OpenAPI document.
+- **A bill of materials on every release.** The crate graph as SPDX and CycloneDX and the web packages as
+  CycloneDX are attached to each GitHub release, generated from the tagged commit. Until now they were only
+  CI run artifacts.
+
+### Fixed
+
+- **A call out over a trunk the carrier knows by its account now carries the number the trunk registers
+  under.** A trunk set to be recognised by its account put its digest username in the `From`, so a carrier that
+  knows the account by its registration number refused the call before any challenge. The registration number
+  is used when the trunk has one, and the username otherwise.
 
 ## [1.0.5] - 2026-12-05
 

@@ -2713,6 +2713,29 @@ async fn a_trunks_route_carries_what_its_carrier_recognises_the_call_by() {
         );
     }
 
+    // A trunk that registers under a number of its own is known to the carrier by that number, not by
+    // the username that only signs its digest: a From of the username matches no line and is refused.
+    trunks::update(
+        database,
+        by,
+        SecretAuthority::Granted,
+        &tenant,
+        Some(&key),
+        &trunk.id,
+        &TrunkSettings {
+            registration_user: Some("15550123".to_owned()),
+            ..settings(Identification::TrunkAccount)
+        },
+    )
+    .await
+    .expect("update");
+    let route = resolver
+        .trunk_route(&tenant, trunk.id.as_str(), jiff::Timestamp::now())
+        .await
+        .expect("look the trunk up")
+        .expect("a trunk that exists");
+    assert_eq!(route.identity.as_deref(), Some("15550123"));
+
     // The positive control: the same trunk with a port written down keeps it in the next hop.
     trunks::update(
         database,
