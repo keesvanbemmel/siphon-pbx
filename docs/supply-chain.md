@@ -6,14 +6,17 @@ covered yet.
 
 ## Bill of materials
 
-Every CI run produces a bill of materials from the exact dependency graphs that build the artifact,
-uploaded as the `sbom` artifact of the run:
+Every release carries a bill of materials of its tagged commit, attached to the
+[GitHub release](https://github.com/siphon-project/siphon-pbx/releases) beside the notes:
 
 | Document | Format | Covers |
 |---|---|---|
-| `siphon-pbx.spdx.json` | SPDX 2.3 (JSON) | the Rust crate graph, from `Cargo.lock` |
-| `siphon-pbx.cdx.json` | CycloneDX 1.4 (JSON) | the same graph, for vulnerability scanners |
-| `siphon-pbx-web.cdx.json` | CycloneDX (JSON) | the web packages, runtime only, from `web/package-lock.json` |
+| `siphon-pbx-<tag>.spdx.json` | SPDX 2.3 (JSON) | the Rust crate graph, from `Cargo.lock` |
+| `siphon-pbx-<tag>.cdx.json` | CycloneDX 1.4 (JSON) | the same graph, for vulnerability scanners |
+| `siphon-pbx-web-<tag>.cdx.json` | CycloneDX (JSON) | the web packages, runtime only, from `web/package-lock.json` |
+
+The release refuses to publish a document that lists no components. Every CI run produces the same
+three documents too, without the tag in the name, as the `sbom` artifact of the run.
 
 Two formats for the crate graph because tools differ: SPDX is what most licence compliance tooling
 expects, CycloneDX is what Grype, Trivy and Dependency-Track ingest natively.
@@ -100,15 +103,15 @@ no npm package beyond the console's own.
 
 ## The DNS resolver
 
-`hickory-resolver` 0.26.3 asks for the SRV records of a carrier that publishes no address record, which
-`tokio::net::lookup_host` cannot (`crates/siphon-pbx-core/src/trunk_hosts.rs`). It is the same crate at the
-same version siphon-sip ships. Features `tokio` and `system-config` only: plain UDP and TCP to the
+`hickory-resolver` 0.26.4 asks for the SRV records of a carrier that publishes no address record, which
+`tokio::net::lookup_host` cannot (`crates/siphon-pbx-core/src/trunk_hosts.rs`). It is the same crate siphon-sip
+ships, one patch release ahead of it at the time of writing (siphon-sip is on 0.26.3). Features `tokio` and `system-config` only: plain UDP and TCP to the
 resolvers in the machine's own configuration, with none of DNSSEC, DNS over TLS or HTTPS, or QUIC.
 
 - **Publisher.** The Hickory DNS project (`hickory-dns/hickory-dns`), MIT OR Apache-2.0. Its resolver,
   `hickory-proto` and `hickory-net` are released together at one version.
 - **Unsafe and build scripts.** None in `hickory-resolver`, `hickory-proto` or `hickory-net` on Linux
-  (searched in the 0.26.3 sources; the Android and Apple system-configuration files are the only ones that
+  (searched in the 0.26.3 sources when the crate was added, not repeated for the 0.26.4 patch; the Android and Apple system-configuration files are the only ones that
   mention it, and they are not compiled here). No `build.rs` in any of the three.
 - **New to the tree on Linux: 16 crates.** `hickory-resolver`, `hickory-proto`, `hickory-net`; `moka` with
   `crossbeam-channel`, `crossbeam-epoch`, `crossbeam-utils`, `tagptr`, `equivalent`, `uuid`, `portable-atomic`
@@ -174,8 +177,6 @@ unmodified.
 
 Stated honestly, because a supply-chain page that overclaims is worse than none:
 
-- **No release workflow yet**, so the documents live as CI artifacts rather than release assets. When
-  releases start, they attach there as they do for siphon-sip and siphon-rtp.
 - **No container image bill of materials or build provenance.** The documents describe the crate and
   web graphs, not the image layers under them. Scan the image with your registry scanner until
   `docker buildx --sbom --provenance` is wired.
