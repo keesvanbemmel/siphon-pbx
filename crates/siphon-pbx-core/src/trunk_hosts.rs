@@ -1071,7 +1071,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_proxied_trunk_is_recognised_by_its_proxy_and_a_registrar_with_no_record_is_not_unresolved() {
+    async fn a_proxied_trunk_is_known_by_its_proxy_and_a_registrar_with_no_record_is_not_unresolved()
+     {
         // The registrar domain has no record at all; the proxy has one.
         let dns = FakeDns::default().with_addresses("sbc.carrier.test", &["192.0.2.70"]);
         let resolved = sweep(
@@ -1131,7 +1132,10 @@ mod tests {
             );
         }
         // Positive control: an address neither name is at is no trunk's.
-        assert_eq!(hosts.peer_at(address("192.0.2.82"), at(1)), HostPeer::NoTrunk);
+        assert_eq!(
+            hosts.peer_at(address("192.0.2.82"), at(1)),
+            HostPeer::NoTrunk
+        );
     }
 
     #[tokio::test]
