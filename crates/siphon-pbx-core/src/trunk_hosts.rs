@@ -396,18 +396,38 @@ fn describe_unresolved(named_host: &NamedHost) -> String {
 
 /// Look up each host that is a name.
 ///
-/// **A trunk with an outbound proxy is looked up by its proxy, never by its host.** Every request of such a
-/// trunk is sent to the proxy, so the proxy is where the carrier's requests come from; its host is the
-/// registrar and address-of-record domain, which commonly has no DNS record at all (that is what a proxy is
-/// for), and counting it as unresolved would leave every organisation unsettled for as long as the trunk
-/// exists. The proxy is resolved by A/AAAA only, as siphon-sip reaches it; a proxy that is an address is
-/// that address with no lookup.
+/// **A trunk with an outbound proxy is known by its proxy, and by its host when that resolves.** Every
+/// request of such a trunk is sent to the proxy, so the proxy is where the carrier's requests come from, and
+/// only the proxy failing to resolve leaves the trunk unresolved. Its host is the registrar and
+/// address-of-record domain, which commonly has no DNS record at all (that is what a proxy is for), so its
+/// failing says nothing; but a carrier that sends calls in from a separate SBC can send them from the host's
+/// address, so when the host does resolve its addresses are the trunk's too. The proxy is resolved by A/AAAA
+/// only, as siphon-sip reaches it; a proxy that is an address is that address with no lookup.
 async fn sweep(dns: &impl Dns, hosts: &[NamedHost], now: Timestamp) -> Resolved {
     let mut addresses: BTreeMap<IpAddr, Vec<(TenantId, TrunkId)>> = BTreeMap::new();
     let mut unresolved: Vec<String> = Vec::new();
     let mut unresolved_trunks: Vec<String> = Vec::new();
     let mut named = 0_usize;
     for named_host in hosts {
+        if named_host.proxy.is_some() && trunks::host_address(&named_host.host).is_none() {
+            match lookup(dns, named_host).await {
+                Ok(found) => {
+                    for address in found {
+                        add_trunk(
+                            &mut addresses,
+                            address,
+                            &named_host.tenant,
+                            &named_host.trunk,
+                        );
+                    }
+                }
+                Err(error) => tracing::debug!(
+                    host = named_host.host,
+                    %error,
+                    "a proxied trunk's own host would not resolve; it is known by its proxy"
+                ),
+            }
+        }
         let host = named_host
             .proxy
             .as_deref()
@@ -1051,7 +1071,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_proxied_trunk_is_recognised_by_its_proxy_and_its_registrar_is_not_looked_up() {
+    async fn a_proxied_trunk_is_recognised_by_its_proxy_and_a_registrar_with_no_record_is_not_unresolved() {
         // The registrar domain has no record at all; the proxy has one.
         let dns = FakeDns::default().with_addresses("sbc.carrier.test", &["192.0.2.70"]);
         let resolved = sweep(
@@ -1085,6 +1105,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_carrier_sending_calls_from_its_host_and_taking_them_at_its_proxy_is_known_at_both() {
+        // Separate SBCs: calls out go to the proxy, calls in come from the host's address.
+        let dns = FakeDns::default()
+            .with_addresses("sbc-out.carrier.test", &["192.0.2.80"])
+            .with_addresses("sbc-in.carrier.test", &["192.0.2.81"]);
+        let resolved = sweep(
+            &dns,
+            &[proxied("sbc-in.carrier.test", "sbc-out.carrier.test")],
+            at(0),
+        )
+        .await;
+        assert_eq!(resolved.unresolved, 0);
+        let hosts = TrunkHosts::default();
+        hosts.install(resolved);
+        let (tenant, trunk) = carrier();
+        for source in ["192.0.2.80", "192.0.2.81"] {
+            assert_eq!(
+                hosts.peer_at(address(source), at(1)),
+                HostPeer::Trunk {
+                    tenant: tenant.clone(),
+                    trunk: trunk.clone()
+                },
+                "{source}"
+            );
+        }
+        // Positive control: an address neither name is at is no trunk's.
+        assert_eq!(hosts.peer_at(address("192.0.2.82"), at(1)), HostPeer::NoTrunk);
+    }
+
+    #[tokio::test]
     async fn a_proxy_that_is_an_address_is_that_address_with_no_lookup() {
         let dns = FakeDns::default();
         let resolved = sweep(
@@ -1105,9 +1155,13 @@ mod tests {
         let dns = FakeDns::default().with_addresses("registrar.carrier.test", &["192.0.2.72"]);
         let host = proxied("registrar.carrier.test", "sbc.unresolvable.invalid");
         let resolved = sweep(&dns, std::slice::from_ref(&host), at(0)).await;
-        // The registrar resolving does not stand in for the proxy: the proxy is where calls come from.
+        // The registrar resolving does not stand in for the proxy: the proxy is where calls come from, so the
+        // trunk is still unresolved, though the registrar's own address is the trunk's.
         assert_eq!(resolved.unresolved, 1);
-        assert!(resolved.addresses.is_empty());
+        assert_eq!(
+            resolved.addresses.keys().copied().collect::<Vec<_>>(),
+            [address("192.0.2.72")]
+        );
         assert_eq!(
             describe_unresolved(&host),
             "Office/Carrier (proxy sbc.unresolvable.invalid)"
