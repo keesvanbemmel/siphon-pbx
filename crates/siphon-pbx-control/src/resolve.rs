@@ -603,7 +603,8 @@ pub struct TrunkRoute {
     /// A carrier looks its account up by the `From` user, so a call that presents the extension —
     /// which is what the framework puts there when nobody says otherwise — matches no account and is
     /// challenged however correct the digest is. The identity the trunk registers with is the one the
-    /// carrier knows; the number to show the called party rides `P-Asserted-Identity` beside it.
+    /// carrier knows: its registration number when it has one, else its username. The number to show
+    /// the called party rides `P-Asserted-Identity` beside it.
     pub identity: Option<String>,
     /// Which of the two the carrier recognises the call by, and so what goes in the `From` user: the
     /// number the flow presents, or [`Self::identity`]. The trunk's own setting, because it is a
@@ -948,7 +949,8 @@ impl DatabaseResolver {
                 proxy_hop: trunk.proxy.as_deref().map(|proxy| {
                     siphon_pbx_core::outbound_proxy::next_hop(proxy, trunk.transport.as_str())
                 }),
-                identity: trunk.username,
+                // The account the carrier knows is the one the trunk registers as.
+                identity: trunk.registration_user.or(trunk.username),
                 carrier_identifies_us_by: trunk.carrier_identifies_us_by,
                 carrier_media: trunk.media.toward_the_carrier(trunk.transport),
                 diversion_headers: trunk.diversion_headers,
