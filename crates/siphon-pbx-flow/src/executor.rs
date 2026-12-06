@@ -1317,6 +1317,16 @@ fn unwritable_reason(number: &str, unwritable: numbers::Unwritable) -> String {
 /// trunk set to carry extensions, to another phone system, and an empty answer means none of the named
 /// trunks does. Any other number goes over every trunk named. The same reading the resolver uses to refuse a
 /// phone's own dial of such a number, so a flow cannot send out what the phone could not.
+/// The trunks a dial out offers the call to: its own list, or every trunk of the organisation that
+/// carries calls out, in the order the call's directory holds them.
+fn dial_out_trunks(block: &crate::model::DialOut, directory: &dyn Directory) -> Vec<TrunkId> {
+    if block.every_outbound_trunk {
+        directory.forwarding_trunks().to_vec()
+    } else {
+        block.trunks.clone()
+    }
+}
+
 fn trunks_taking(directory: &dyn Directory, dialled: &str, trunks: &[TrunkId]) -> Vec<TrunkId> {
     let reaches_an_extension = directory.number_plan().is_some_and(|plan| {
         numbers::read(plan, dialled).destination == numbers::Destination::Internal
@@ -2107,8 +2117,18 @@ impl CallExecutor {
                 }
                 Block::DialOut(block) => {
                     let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
-                    let trunks = trunks_taking(directory, &dialled, &block.trunks);
-                    if trunks.is_empty() {
+                    let offered = dial_out_trunks(block, directory);
+                    let trunks = trunks_taking(directory, &dialled, &offered);
+                    if offered.is_empty() {
+                        self.follow(
+                            &node.id,
+                            port::NO_ROUTE,
+                            "the organisation has no trunk that carries calls out, so the call was never placed"
+                                .to_owned(),
+                            now,
+                            out,
+                        )
+                    } else if trunks.is_empty() {
                         self.follow(
                             &node.id,
                             port::NO_ROUTE,
