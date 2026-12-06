@@ -14,6 +14,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   supply-chain pages are published there too. It is published from each release tag; the README keeps a short
   quick start and links to it.
 
+### Fixed
+
+- **A call out over a trunk the carrier knows by its account now carries the number the trunk registers
+  under.** A trunk set to be recognised by its account put its digest username in the `From`, so a carrier that
+  knows the account by its registration number refused the call before any challenge. The registration number
+  is used when the trunk has one, and the username otherwise.
+
 ## [1.0.5] - 2026-12-05
 
 ### Changed
