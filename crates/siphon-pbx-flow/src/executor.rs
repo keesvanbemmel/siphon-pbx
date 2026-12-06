@@ -1311,12 +1311,6 @@ fn unwritable_reason(number: &str, unwritable: numbers::Unwritable) -> String {
     }
 }
 
-/// The trunks of `trunks` a call to `dialled` may be placed over.
-///
-/// A number the organisation's plan reads as an extension is not a number to dial: it goes only over a
-/// trunk set to carry extensions, to another phone system, and an empty answer means none of the named
-/// trunks does. Any other number goes over every trunk named. The same reading the resolver uses to refuse a
-/// phone's own dial of such a number, so a flow cannot send out what the phone could not.
 /// The trunks a dial out offers the call to: its own list, or every trunk of the organisation that
 /// carries calls out, in the order the call's directory holds them.
 fn dial_out_trunks(block: &crate::model::DialOut, directory: &dyn Directory) -> Vec<TrunkId> {
@@ -1327,6 +1321,12 @@ fn dial_out_trunks(block: &crate::model::DialOut, directory: &dyn Directory) -> 
     }
 }
 
+/// The trunks of `trunks` a call to `dialled` may be placed over.
+///
+/// A number the organisation's plan reads as an extension is not a number to dial: it goes only over a
+/// trunk set to carry extensions, to another phone system, and an empty answer means none of the named
+/// trunks does. Any other number goes over every trunk named. The same reading the resolver uses to refuse a
+/// phone's own dial of such a number, so a flow cannot send out what the phone could not.
 fn trunks_taking(directory: &dyn Directory, dialled: &str, trunks: &[TrunkId]) -> Vec<TrunkId> {
     let reaches_an_extension = directory.number_plan().is_some_and(|plan| {
         numbers::read(plan, dialled).destination == numbers::Destination::Internal
