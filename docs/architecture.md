@@ -755,7 +755,9 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   over the internal gateway route as the `teams` group, in that order, over TLS, and probed with OPTIONS
   once a minute from `<base>`. Each row names the Teams listener as its `probe_listener` (the address the
   rendered file binds it at), so the probe leaves from it and advertises `<base>` in Via and Contact: the first
-  TLS listener is the phones' one, and Microsoft refuses a probe that names a bare address.
+  TLS listener is the phones' one, and Microsoft refuses a probe that names a bare address. Each row also
+  names it as its `listener`, which pins every call of the group, with its ACK and BYE, to the same listener
+  (siphon-sip 1.23.2): without it a call toward Teams could leave with the phones' identity.
 - **Media.** Toward Teams, SDES-SRTP with the caller answered in its own transport (`teams`, or
   `phone_to_teams` for one of our phones behind NAT, whose half takes the source hint); from Teams out
   through a plain trunk, the carrier offered plain RTP and Teams answered in SRTP (`teams_to_trunk`); from
@@ -813,7 +815,11 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   Microsoft's chain ends at when it is deployed, and be updated if Microsoft moves to another. Unset, the
   connection is encrypted and not authenticated, as before, and siphon-pbx says so once at start.
 - **Known limits.**
-  - Transfers: a REFER from a Teams leg is declined `603` at once.
+  - Transfers: a REFER from a Teams leg is declined `603` at once. A desk phone's blind transfer to a
+    Teams-bound extension is declined at once too: the transfer rings the extension's registrar address,
+    where it has no contact.
+  - A call placed through the API to a Teams-bound extension is refused for the same reason: the placed
+    call rings the registrar address first.
   - Pickup from Teams: a Teams user may dial the organisation's feature codes, but a Pick up block reached
     from a call that came in from Teams takes its `failed` port and asks no ringing call, for the same
     reason a transfer is declined. The other way works: a call ringing a Teams-bound extension is in the

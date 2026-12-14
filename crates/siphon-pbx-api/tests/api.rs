@@ -127,6 +127,10 @@ impl App {
                     siphon_pbx_core::instances::NodeId::default(),
                 ),
             ),
+            // Nobody is busy and no queue has a line until a test says so: the ordinary state of a node that
+            // is not clustered and runs no queue.
+            cluster_busy: Arc::new(siphon_pbx_core::cluster_busy::ClusterBusySlot::default()),
+            queue_lines: Arc::new(siphon_pbx_core::queue_lines::QueueLinesSlot::default()),
             dialog_presence: Arc::default(),
             // No voice runtime, so this server runs no bots of its own — the ordinary state of a stack
             // without the voice overlay. The tests that need one build it with `running_voice_bots`.
@@ -9677,6 +9681,7 @@ async fn a_teams_sbc_serves_microsofts_proxies_as_a_probed_group_beside_the_trun
             "probe_interval_secs": 60,
             "probe_from_domain": "sbc.example.com",
             "probe_listener": "192.0.2.30:5068",
+            "listener": "192.0.2.30:5068",
             "enabled": true,
         })
     };
@@ -26486,6 +26491,185 @@ async fn a_voice_bot(app: &mut App, name: &str) -> String {
     bot.body["id"].as_str().expect("id").to_owned()
 }
 
+/// A flow of the office's, made and published through the API: outbound or inbound, with an announcement
+/// (when `outbound`) or the starter's own hang-up. Returns its id.
+async fn a_published_flow(office: &mut App, name: &str, direction: &str, publish: bool) -> String {
+    let created = office
+        .json(
+            "POST",
+            "/api/v1/flows",
+            json!({ "name": name, "direction": direction }),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow_id = created.body["id"].as_str().expect("id").to_owned();
+    if inbound_needs_a_number(direction) {
+        let saved = office
+            .json(
+                "PUT",
+                &format!("/api/v1/flows/{flow_id}/draft"),
+                json!({ "revision": 1, "flow": {
+                    "name": name,
+                    "nodes": [
+                        { "id": "in", "position": { "x": 0, "y": 0 }, "block": { "type": "inbound", "numbers": ["+15550177"] } },
+                        { "id": "bye", "position": { "x": 200, "y": 0 }, "block": { "type": "hang_up" } }
+                    ],
+                    "edges": [ { "from": "in", "port": "next", "to": "bye" } ]
+                } }),
+            )
+            .await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    }
+    if publish {
+        let revision =
+            office.get(&format!("/api/v1/flows/{flow_id}")).await.body["revision"].clone();
+        let published = office
+            .json(
+                "POST",
+                &format!("/api/v1/flows/{flow_id}/publish"),
+                json!({ "revision": revision }),
+            )
+            .await;
+        assert_eq!(published.status, StatusCode::OK, "{}", published.body);
+    }
+    flow_id
+}
+
+fn inbound_needs_a_number(direction: &str) -> bool {
+    direction == "inbound"
+}
+
+#[tokio::test]
+async fn a_call_placed_with_a_flow_runs_one_published_outbound_flow_of_the_organisation_and_no_other()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, office) = onboard(&test).await;
+    let (mut other, _other_id) =
+        onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let placer = Arc::new(RecordingPlacer::default());
+    let mut office = office.placing_calls(Arc::clone(&placer));
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let token = token_with(&mut office, "Backend", json!(["calls:originate"])).await;
+
+    let outbound = a_published_flow(&mut office, "Announce and talk", "outbound", true).await;
+    let draft_only = a_published_flow(&mut office, "Not yet", "outbound", false).await;
+    let inbound = a_published_flow(&mut office, "A line", "inbound", true).await;
+    let theirs = a_published_flow(&mut other, "Theirs", "outbound", true).await;
+    let place =
+        |destination: serde_json::Value| json!({ "to": "+15550100", "destination": destination });
+
+    // The accepted one: reaches the placer as a flow destination, nothing else attached.
+    let accepted = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(place(json!({ "flow": outbound }))),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_eq!(
+        placer.asked()[0].destination,
+        siphon_pbx_core::originate::Destination::Flow {
+            flow: siphon_pbx_core::FlowId::new(&outbound)
+        }
+    );
+    let placed_so_far = placer.asked().len();
+
+    // Each refusal, with the status that says what is wrong.
+    for (destination, status, what) in [
+        (
+            json!({ "flow": theirs }),
+            StatusCode::NOT_FOUND,
+            "another organisation's flow",
+        ),
+        (
+            json!({ "flow": "not-a-flow" }),
+            StatusCode::NOT_FOUND,
+            "no such flow",
+        ),
+        (
+            json!({ "flow": draft_only }),
+            StatusCode::CONFLICT,
+            "a flow never published",
+        ),
+        (
+            json!({ "flow": inbound }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "an inbound flow",
+        ),
+        (
+            json!({ "flow": outbound, "voice_bot": bot }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a flow and a bot",
+        ),
+        (
+            json!({ "flow": outbound, "extension": "201" }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "a flow and an extension",
+        ),
+        (
+            json!({ "flow": outbound, "instructions": "Hello." }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "instructions beside a flow",
+        ),
+        (
+            json!({ "flow": outbound, "max_secs": 60 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "max_secs beside a flow",
+        ),
+    ] {
+        let refused = office
+            .as_a_backend(
+                "POST",
+                "/api/v1/calls",
+                Some(&token),
+                Some(place(destination)),
+            )
+            .await;
+        assert_eq!(refused.status, status, "{what}: {}", refused.body);
+    }
+    assert_eq!(
+        placer.asked().len(),
+        placed_so_far,
+        "a refusal places nothing"
+    );
+
+    // The control beside the refusals: the flow that was refused for never being published is accepted
+    // once it is.
+    let revision = office
+        .get(&format!("/api/v1/flows/{draft_only}"))
+        .await
+        .body["revision"]
+        .clone();
+    assert_eq!(
+        office
+            .json(
+                "POST",
+                &format!("/api/v1/flows/{draft_only}/publish"),
+                json!({ "revision": revision })
+            )
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let now_published = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(place(json!({ "flow": draft_only }))),
+        )
+        .await;
+    assert_eq!(
+        now_published.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        now_published.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_and_no_other() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -26538,6 +26722,8 @@ async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_a
         siphon_pbx_core::originate::Destination::VoiceBot {
             bot: siphon_pbx_core::VoiceBotId::new(&bot),
             instructions: "Confirm the delivery.".to_owned(),
+            // Nobody said how long, so it is today's ten minutes.
+            max_secs: siphon_pbx_core::originate::DEFAULT_CONVERSATION_SECS,
         }
     );
     // Audited with the token, under the administrator who issued it, the way an operator token's changes
@@ -26547,6 +26733,95 @@ async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_a
     assert_eq!(log.body[0]["token"], "Backend");
     assert_eq!(log.body[0]["actor_kind"], "user");
     assert_eq!(log.body[0]["actor"], "Alex Morgan");
+
+    // How long the bot may hold the call: the bounds are accepted and reach the placer, and a value outside
+    // them is refused with the rule and places nothing.
+    for (asked_secs, expected) in [(1_i64, 1_u16), (601, 601), (14_400, 14_400)] {
+        let accepted = office
+            .as_a_backend(
+                "POST",
+                "/api/v1/calls",
+                Some(&token),
+                Some(json!({
+                    "to": "+15550100",
+                    "destination": { "voice_bot": bot, "max_secs": asked_secs }
+                })),
+            )
+            .await;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+        let asked = placer.asked();
+        assert!(
+            matches!(
+                &asked.last().expect("placed").destination,
+                siphon_pbx_core::originate::Destination::VoiceBot { max_secs, .. } if *max_secs == expected
+            ),
+            "{asked_secs}"
+        );
+    }
+    let placed_so_far = placer.asked().len();
+    for refused_secs in [
+        json!(0),
+        json!(14_401),
+        json!(-5),
+        json!(65_536),
+        json!("600"),
+        json!(1.5),
+    ] {
+        let refused = office
+            .as_a_backend(
+                "POST",
+                "/api/v1/calls",
+                Some(&token),
+                Some(json!({
+                    "to": "+15550100",
+                    "destination": { "voice_bot": bot, "max_secs": refused_secs }
+                })),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused_secs}: {}",
+            refused.body
+        );
+    }
+    let out_of_range = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(json!({ "to": "+15550100", "destination": { "voice_bot": bot, "max_secs": 14_401 } })),
+        )
+        .await;
+    assert!(
+        out_of_range.body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("1 to 14400")),
+        "{}",
+        out_of_range.body
+    );
+    // An extension is a person: there is no conversation to bound.
+    let for_a_person = office
+        .as_a_backend(
+            "POST",
+            "/api/v1/calls",
+            Some(&token),
+            Some(
+                json!({ "to": "+15550100", "destination": { "extension": "201", "max_secs": 60 } }),
+            ),
+        )
+        .await;
+    assert_eq!(
+        for_a_person.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        for_a_person.body
+    );
+    assert_eq!(
+        placer.asked().len(),
+        placed_so_far,
+        "a refusal places nothing"
+    );
 
     // Its own extension: accepted too.
     let from_desk = office
@@ -26622,8 +26897,12 @@ async fn a_token_that_may_place_calls_asks_for_one_to_its_own_bot_or_extension_a
         theirs_there.body
     );
     let asked = placer.asked();
-    assert_eq!(asked.len(), 3, "only the three accepted calls were placed");
-    assert_eq!(asked[2].tenant.as_str(), other_id);
+    assert_eq!(
+        asked.len(),
+        6,
+        "only the accepted calls were placed: the bot, the three lengths, the desk and the other organisation's own"
+    );
+    assert_eq!(asked[5].tenant.as_str(), other_id);
     test.finish().await.expect("cleanup");
 }
 
@@ -27078,6 +27357,7 @@ mod operator_placed_calls {
             siphon_pbx_core::originate::Destination::VoiceBot {
                 bot: siphon_pbx_core::VoiceBotId::new(&world.bot),
                 instructions: "Confirm the delivery.".to_owned(),
+                max_secs: siphon_pbx_core::originate::DEFAULT_CONVERSATION_SECS,
             }
         );
 
@@ -36218,6 +36498,159 @@ async fn the_live_list_says_where_each_calls_translation_stands_and_whether_ther
     test.finish().await.expect("cleanup");
 }
 
+/// A node's cluster port that counts every connection made to it and either never answers or answers every list
+/// with no calls. Returns its port and the count.
+async fn a_counting_peer(answers: bool) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let counted = Arc::clone(&attempts);
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if answers {
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]",
+                    )
+                    .await;
+            } else {
+                held.push(stream);
+            }
+        }
+    });
+    (port, attempts)
+}
+
+/// A busy view on node A of a two-node cluster whose other node, B, is `peer_port`, reading time from `seconds`.
+async fn a_busy_view_towards(
+    test: &TestDatabase,
+    office: &App,
+    peer_port: u16,
+    seconds: &Arc<std::sync::atomic::AtomicU64>,
+) -> siphon_pbx_api::ClusterBusyView {
+    let node_a = office.as_a_node("node-a", peer_port, CLUSTER_NETWORK);
+    a_live_member(test, "node-a", "127.0.0.1").await;
+    a_live_member(test, "node-b", "127.0.0.1").await;
+    let seconds = Arc::clone(seconds);
+    siphon_pbx_api::ClusterBusyView::with_clock(
+        node_a.state.clone(),
+        Arc::new(siphon_pbx_core::offer_claims::DatabaseOfferClaims::new(
+            test.database.clone(),
+            node_a.state.node.clone(),
+        )),
+        Arc::new(move || {
+            std::time::Duration::from_secs(seconds.load(std::sync::atomic::Ordering::SeqCst))
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_node_that_does_not_answer_is_asked_once_and_not_again_inside_the_window() {
+    use siphon_pbx_core::cluster_busy::ClusterBusy;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let (port, attempts) = a_counting_peer(false).await;
+    let seconds = Arc::new(AtomicU64::new(1000));
+    let view = a_busy_view_towards(&test, &office, port, &seconds).await;
+    let extensions = vec!["201".to_owned()];
+
+    // The first lookup waits out the deadline on the dead node and names it.
+    let started = std::time::Instant::now();
+    let first = view.busy(&tenant, &extensions).await;
+    assert_eq!(first.unreachable, vec!["node-b".to_owned()]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() >= std::time::Duration::from_secs(3));
+
+    // Every lookup after it, inside the window, goes straight to what this node has, and still names it.
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        let again = view.busy(&tenant, &extensions).await;
+        assert_eq!(again.unreachable, vec!["node-b".to_owned()]);
+    }
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "the dead node was asked again inside the window"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+    // Positive control: once the window is over it is asked again.
+    seconds.store(1015, Ordering::SeqCst);
+    let after = view.busy(&tenant, &extensions).await;
+    assert_eq!(after.unreachable, vec!["node-b".to_owned()]);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_node_that_answers_is_asked_on_every_lookup() {
+    use siphon_pbx_core::cluster_busy::ClusterBusy;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let (port, attempts) = a_counting_peer(true).await;
+    let seconds = Arc::new(AtomicU64::new(1000));
+    let view = a_busy_view_towards(&test, &office, port, &seconds).await;
+    let extensions = vec!["201".to_owned()];
+    for _ in 0..4 {
+        let report = view.busy(&tenant, &extensions).await;
+        assert!(report.unreachable.is_empty(), "{:?}", report.unreachable);
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 4);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_claim_still_refuses_a_second_offer_while_a_dead_node_is_skipped() {
+    use siphon_pbx_core::cluster_busy::ClusterBusy;
+    use siphon_pbx_core::offer_claims::{DatabaseOfferClaims, OfferClaims};
+    use std::sync::atomic::AtomicU64;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let (port, attempts) = a_counting_peer(false).await;
+    let seconds = Arc::new(AtomicU64::new(1000));
+    let view = a_busy_view_towards(&test, &office, port, &seconds).await;
+    let extensions = vec!["201".to_owned()];
+    let ttl = std::time::Duration::from_secs(30);
+    let node_a = DatabaseOfferClaims::new(
+        test.database.clone(),
+        siphon_pbx_core::instances::NodeId::parse("node-a").expect("a node id"),
+    );
+    let node_b = DatabaseOfferClaims::new(
+        test.database.clone(),
+        siphon_pbx_core::instances::NodeId::parse("node-b").expect("a node id"),
+    );
+
+    // The dead node is remembered by the first lookup; the second skips it.
+    let _ = view.busy(&tenant, &extensions).await;
+    let skipped = view.busy(&tenant, &extensions).await;
+    assert_eq!(skipped.unreachable, vec!["node-b".to_owned()]);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Both offers pass the busy check, and only one of them gets the agent.
+    assert!(skipped.busy.is_empty());
+    assert!(node_a.claim(&tenant, "201", ttl).await.expect("claim"));
+    assert!(
+        !node_b.claim(&tenant, "201", ttl).await.expect("claim"),
+        "a second node was given an agent the first holds"
+    );
+    // Positive control: the same agent is free to the node once the holder lets go.
+    node_a.release(&tenant, "201").await.expect("release");
+    assert!(node_b.claim(&tenant, "201", ttl).await.expect("claim"));
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn two_nodes_list_each_others_calls_and_a_hang_up_reaches_the_node_that_owns_the_call() {
     use siphon_pbx_core::live_call_registry::{EndReply, LiveCallRegistry};
@@ -39437,6 +39870,452 @@ async fn the_default_flow_is_applied_once_needs_a_voice_bot_and_is_what_flow_def
     test.finish().await.expect("cleanup");
 }
 
+/// The bot the voice block of version `version` of `flow` names, `null` when it names none.
+async fn voice_block_bot(app: &mut App, flow: &str, version: i32) -> Value {
+    voice_block(app, flow, version).await["block"]["bot"].clone()
+}
+
+/// The voice block's node in version `version` of `flow`.
+async fn voice_block(app: &mut App, flow: &str, version: i32) -> Value {
+    let document = app
+        .get(&format!("/api/v1/flows/{flow}/versions/{version}"))
+        .await;
+    assert_eq!(document.status, StatusCode::OK, "{}", document.body);
+    document.body["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|node| node["block"]["type"] == "voice_bot")
+        .expect("a voice block")
+        .clone()
+}
+
+#[tokio::test]
+async fn the_default_flow_takes_an_optional_body_naming_the_operators_bot() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let operators = Some(json!({ "voice_bot": "operator" }));
+
+    // Without a bot in the deployment `operator` is refused as the flow without a body is, and nothing is made.
+    let without = operator
+        .as_a_program(
+            "POST",
+            &default_flow_path(&id),
+            &flows_writer,
+            operators.clone(),
+        )
+        .await;
+    assert_eq!(without.status, StatusCode::CONFLICT, "{}", without.body);
+    assert_eq!(error_code(&without), "no_deployment_voice_bot");
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+    provide_a_voice_bot(&mut operator).await;
+
+    // A value that is neither `operator` nor null, or a field the body does not have, is a 422 and writes nothing.
+    for refused in [
+        json!({ "voice_bot": "assistant" }),
+        json!({ "voice_bot": 7 }),
+        json!({ "voice_bot": "operator", "walked_by_a_test": true }),
+    ] {
+        let answer = operator
+            .as_a_program(
+                "POST",
+                &default_flow_path(&id),
+                &flows_writer,
+                Some(refused.clone()),
+            )
+            .await;
+        assert_eq!(
+            answer.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused}: {}",
+            answer.body
+        );
+    }
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+
+    // The control: with the bot there, the request that was refused as 409 makes a flow naming `operator`.
+    let created = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, operators)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["flow_name"], "Every call to the voice bot");
+    let flow = created.body["flow_id"].as_str().expect("id").to_owned();
+    assert_eq!(voice_block_bot(&mut office, &flow, 1).await, "operator");
+    let own = office.get("/api/v1/flows").await;
+    assert_eq!(own.body[0]["live_version"], 1);
+    assert_eq!(own.body[0]["draft_changed"], false);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_absent_body_an_empty_object_and_a_null_bot_each_make_the_flow_that_names_no_bot() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    provide_a_voice_bot(&mut operator).await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let (mut empty, empty_id) = onboard_other(&mut operator, "empty.test", "b@example.com").await;
+    let (mut null, null_id) = onboard_other(&mut operator, "null.test", "c@example.com").await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let mut named = Vec::new();
+    for (app, id, body) in [
+        (&mut office, office_id, None),
+        (&mut empty, empty_id, Some(json!({}))),
+        (&mut null, null_id, Some(json!({ "voice_bot": null }))),
+    ] {
+        let created = operator
+            .as_a_program("POST", &default_flow_path(&id), &flows_writer, body.clone())
+            .await;
+        assert_eq!(
+            created.status,
+            StatusCode::CREATED,
+            "{body:?}: {}",
+            created.body
+        );
+        let flow = created.body["flow_id"].as_str().expect("id").to_owned();
+        named.push(voice_block(app, &flow, 1).await);
+    }
+    // The block exists in each (so the null is not a missing block), and none names a bot.
+    for block in &named {
+        assert_eq!(block["block"]["type"], "voice_bot");
+        assert!(block["block"]["bot"].is_null(), "{block}");
+    }
+    test.finish().await.expect("cleanup");
+}
+
+/// The default flow made for the organisation, then edited by hand and published again: its instructions
+/// reworded, a hand-drawn node added and its position moved. Returns the flow's id and the version live.
+async fn hand_edited_default_flow(
+    operator: &mut App,
+    office: &mut App,
+    token: &str,
+    id: &str,
+) -> (String, i32) {
+    let created = operator
+        .as_a_program("POST", &default_flow_path(id), token, None)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow = created.body["flow_id"].as_str().expect("id").to_owned();
+    let record = office.get(&format!("/api/v1/flows/{flow}")).await;
+    let mut draft = record.body["draft"].clone();
+    for node in draft["nodes"].as_array_mut().expect("nodes") {
+        if node["block"]["type"] == "voice_bot" {
+            node["block"]["instructions"] = json!("Reworded by hand, with   odd   spacing.");
+            node["block"]["max_secs"] = json!(111);
+            node["position"] = json!({ "x": 4.5, "y": 9.0 });
+            node["label"] = json!("Front desk bot");
+        }
+    }
+    draft["nodes"].as_array_mut().expect("nodes").push(json!(
+        { "id": "spare", "position": { "x": 1.0, "y": 2.0 }, "label": "spare", "block": { "type": "hang_up" } }
+    ));
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": record.body["revision"], "flow": draft }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": saved.body["revision"] }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    assert_eq!(version_count(office, &flow).await, 2);
+    (flow, 2)
+}
+
+#[tokio::test]
+async fn amending_the_default_flow_changes_only_the_bot_and_is_idempotent_and_reversible() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    provide_a_voice_bot(&mut operator).await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let (flow, live) =
+        hand_edited_default_flow(&mut operator, &mut office, &flows_writer, &id).await;
+    let before = office
+        .get(&format!("/api/v1/flows/{flow}/versions/{live}"))
+        .await
+        .body;
+
+    // To the operator's bot: a new version, 201, naming it.
+    let set = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": "operator" })),
+        )
+        .await;
+    assert_eq!(set.status, StatusCode::CREATED, "{}", set.body);
+    assert_eq!(set.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        set.body,
+        json!({ "flow_id": flow, "flow_name": "Every call to the voice bot",
+                "live_version": live + 1, "voice_bot": "operator" })
+    );
+    // Every other node, edge and hand edit is what it was: the new version is the old one with that one field.
+    let after = office
+        .get(&format!("/api/v1/flows/{flow}/versions/{}", live + 1))
+        .await
+        .body;
+    let mut expected = before.clone();
+    for node in expected["nodes"].as_array_mut().expect("nodes") {
+        if node["block"]["type"] == "voice_bot" {
+            node["block"]["bot"] = json!("operator");
+        }
+    }
+    assert_eq!(after, expected);
+    assert_ne!(after, before, "the control: the bot did change");
+    // The draft is the version, so the administrator sees nothing pending.
+    let listed = office.get("/api/v1/flows").await;
+    assert_eq!(listed.body[0]["draft_changed"], false);
+    assert_eq!(listed.body[0]["live_version"], live + 1);
+
+    // The same again: 200, the same version, no second one.
+    let again = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": "operator" })),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["live_version"], live + 1);
+    assert_eq!(version_count(&mut office, &flow).await, 3);
+
+    // And back to the organisation's own bot: one more version, the one before the first change again.
+    let cleared = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": null })),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::CREATED, "{}", cleared.body);
+    assert_eq!(cleared.body["live_version"], live + 2);
+    assert!(cleared.body["voice_bot"].is_null());
+    let restored = office
+        .get(&format!("/api/v1/flows/{flow}/versions/{}", live + 2))
+        .await
+        .body;
+    assert_eq!(restored, before);
+    let cleared_again = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": null })),
+        )
+        .await;
+    assert_eq!(
+        cleared_again.status,
+        StatusCode::OK,
+        "{}",
+        cleared_again.body
+    );
+    assert_eq!(version_count(&mut office, &flow).await, 4);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn amending_the_default_flow_is_refused_with_a_code_for_each_reason_and_each_has_a_control() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let (numbers_writer, _) =
+        operator_token(&mut operator, "Number writer", &["numbers:write"]).await;
+    let body = Some(json!({ "voice_bot": "operator" }));
+
+    // No default flow yet: 404 that says how to make one, and nothing is made.
+    let none = operator
+        .as_a_program("PUT", &default_flow_path(&id), &flows_writer, body.clone())
+        .await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND, "{}", none.body);
+    assert_eq!(error_code(&none), "not_found");
+    assert_eq!(office.get("/api/v1/flows").await.body, json!([]));
+
+    // The operator's bot asked for while the deployment has none: the flow is made without a name first.
+    provide_a_voice_bot(&mut operator).await;
+    let created = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, None)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let flow = created.body["flow_id"].as_str().expect("id").to_owned();
+    let removed = operator.delete("/api/v1/operator/voice-bot").await;
+    assert!(removed.status.is_success(), "{}", removed.body);
+    let no_bot = operator
+        .as_a_program("PUT", &default_flow_path(&id), &flows_writer, body.clone())
+        .await;
+    assert_eq!(no_bot.status, StatusCode::CONFLICT, "{}", no_bot.body);
+    assert_eq!(error_code(&no_bot), "no_deployment_voice_bot");
+    assert_eq!(version_count(&mut office, &flow).await, 1);
+    // ... and clearing the name needs no bot in the deployment: the same route, accepted.
+    let cleared = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &flows_writer,
+            Some(json!({ "voice_bot": null })),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    provide_a_voice_bot(&mut operator).await;
+
+    // The body: a value that is not `operator`, a field left out, one it does not have, none at all: 422.
+    for refused in [
+        Some(json!({ "voice_bot": "assistant" })),
+        Some(json!({})),
+        Some(json!({ "voice_bot": "operator", "walked_by_a_test": true })),
+    ] {
+        let answer = operator
+            .as_a_program(
+                "PUT",
+                &default_flow_path(&id),
+                &flows_writer,
+                refused.clone(),
+            )
+            .await;
+        assert!(
+            answer.status == StatusCode::UNPROCESSABLE_ENTITY
+                || answer.status == StatusCode::BAD_REQUEST,
+            "{refused:?}: {} {}",
+            answer.status,
+            answer.body
+        );
+    }
+    assert_eq!(version_count(&mut office, &flow).await, 1);
+
+    // A scope that is not flows:write.
+    let wrong = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path(&id),
+            &numbers_writer,
+            body.clone(),
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::FORBIDDEN, "{}", wrong.body);
+    assert_eq!(error_code(&wrong), "missing_scope");
+
+    // Unpublished changes in the draft: 409 draft_pending, and nothing published.
+    let record = office.get(&format!("/api/v1/flows/{flow}")).await;
+    let mut draft = record.body["draft"].clone();
+    draft["nodes"][1]["block"]["instructions"] = json!("Edited, not published.");
+    let saved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": record.body["revision"], "flow": draft }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let pending = operator
+        .as_a_program("PUT", &default_flow_path(&id), &flows_writer, body.clone())
+        .await;
+    assert_eq!(pending.status, StatusCode::CONFLICT, "{}", pending.body);
+    assert_eq!(error_code(&pending), "draft_pending");
+    assert_eq!(version_count(&mut office, &flow).await, 1);
+
+    // The voice block removed by the administrator: 409 no_voice_block. (The control is every success above.)
+    let mut without = draft.clone();
+    without["nodes"] = json!([
+        { "id": "inbound", "position": { "x": 0, "y": 0 },
+          "block": { "type": "inbound", "numbers": [], "ranges": [], "catch_all": true } },
+        { "id": "bye", "position": { "x": 200, "y": 0 }, "block": { "type": "hang_up" } }
+    ]);
+    without["edges"] = json!([ { "from": "inbound", "port": "next", "to": "bye" } ]);
+    let resaved = office
+        .json(
+            "PUT",
+            &format!("/api/v1/flows/{flow}/draft"),
+            json!({ "revision": saved.body["revision"], "flow": without }),
+        )
+        .await;
+    assert_eq!(resaved.status, StatusCode::OK, "{}", resaved.body);
+    let published = office
+        .json(
+            "POST",
+            &format!("/api/v1/flows/{flow}/publish"),
+            json!({ "revision": resaved.body["revision"] }),
+        )
+        .await;
+    assert_eq!(published.body["result"], "published", "{}", published.body);
+    let versions = version_count(&mut office, &flow).await;
+    let gone = operator
+        .as_a_program("PUT", &default_flow_path(&id), &flows_writer, body)
+        .await;
+    assert_eq!(gone.status, StatusCode::CONFLICT, "{}", gone.body);
+    assert_eq!(error_code(&gone), "no_voice_block");
+    assert_eq!(version_count(&mut office, &flow).await, versions);
+
+    // An organisation that does not exist.
+    let nobody = operator
+        .as_a_program(
+            "PUT",
+            &default_flow_path("00000000-0000-4000-8000-000000000001"),
+            &flows_writer,
+            Some(json!({ "voice_bot": "operator" })),
+        )
+        .await;
+    assert_eq!(nobody.status, StatusCode::NOT_FOUND, "{}", nobody.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn amending_the_default_flow_is_audited_with_the_token_and_an_unchanged_one_is_not() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let id = organisation_id(&mut operator, "office.test").await;
+    provide_a_voice_bot(&mut operator).await;
+    let (flows_writer, _) = operator_token(&mut operator, "Flow writer", &["flows:write"]).await;
+    let created = operator
+        .as_a_program("POST", &default_flow_path(&id), &flows_writer, None)
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let set = || Some(json!({ "voice_bot": "operator" }));
+    for expected in [StatusCode::CREATED, StatusCode::OK] {
+        let answer = operator
+            .as_a_program("PUT", &default_flow_path(&id), &flows_writer, set())
+            .await;
+        assert_eq!(answer.status, expected, "{}", answer.body);
+    }
+    let log = office.get("/api/v1/audit?limit=100").await;
+    let entries: Vec<(String, String, String)> = log
+        .body
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter(|entry| entry["action"] == "flow.voice_bot_set")
+        .map(|entry| {
+            (
+                entry["actor_kind"].as_str().unwrap_or_default().to_owned(),
+                entry["token"].as_str().unwrap_or_default().to_owned(),
+                entry["subject"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        vec![(
+            "operator".to_owned(),
+            "Flow writer".to_owned(),
+            "operator on Every call to the voice bot".to_owned()
+        )],
+        "one row: the change, and not the retry that changed nothing"
+    );
+    test.finish().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn the_default_flow_is_refused_while_another_flow_holds_every_other_number() {
     let test = TestDatabase::migrated().await.expect("test database");
@@ -41984,6 +42863,15 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         409,
     )
     .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/default-flow"),
+        &me,
+        Some(json!({ "voice_bot": "operator" })),
+        404,
+    )
+    .await;
     let bot = json!({ "name": "Reception bot", "endpoint": "wss://bot.example.com/media", "secret": "a-long-shared-secret", "context": "organisation", "media": "engine_turns", "audio": { "echo_cancellation": true, "ws_vad_engine": "energy" } });
     // Bringing organisations up to the default needs a bot to bring them to.
     api.call(
@@ -42237,6 +43125,25 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         .await;
     api.call(&mut operator, "GET", template, &[], None, 404)
         .await;
+    // The default flow's bot amended, new version and then the same again.
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/default-flow"),
+        &me,
+        Some(json!({ "voice_bot": "operator" })),
+        201,
+    )
+    .await;
+    api.call(
+        &mut operator,
+        "PUT",
+        &format!("{by_id}/default-flow"),
+        &me,
+        Some(json!({ "voice_bot": "operator" })),
+        200,
+    )
+    .await;
     api.call(
         &mut operator,
         "POST",
@@ -42782,6 +43689,7 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
     let placer = Arc::new(RecordingPlacer::default());
     let mut office = office.placing_calls(Arc::clone(&placer));
     let bot = a_voice_bot(&mut office, "Assistant").await;
+    let outbound_flow = a_published_flow(&mut office, "Announce and talk", "outbound", true).await;
     let reader = token_with(&mut office, "Reader", json!(["flows:read"])).await;
     let token = token_with(&mut office, "Backend", json!(["calls:originate"])).await;
     let template = "/calls";
@@ -42817,12 +43725,15 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
         if filled["destination"].get("voice_bot").is_some() {
             filled["destination"]["voice_bot"] = json!(bot);
         }
+        if filled["destination"].get("flow").is_some() {
+            filled["destination"]["flow"] = json!(outbound_flow);
+        }
         let reply = office
             .as_a_backend("POST", path, Some(&token), Some(filled))
             .await;
         api.hold("POST", template, 202, &reply);
     }
-    assert_eq!(placer.asked().len(), 4, "each example was placed");
+    assert_eq!(placer.asked().len(), 5, "each example was placed");
 
     // 202, with the id the record will be written under.
     let placed = office
@@ -42891,6 +43802,7 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
     for destination in [
         json!({ "voice_bot": "00000000-0000-4000-8000-000000000000" }),
         json!({ "extension": "998" }),
+        json!({ "flow": "00000000-0000-4000-8000-000000000000" }),
     ] {
         let refused = office
             .as_a_backend(
@@ -42904,6 +43816,19 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
         record(&refused, &mut codes);
     }
 
+    // 409: a flow of this organisation that has no published version.
+    let unpublished = a_published_flow(&mut office, "Not yet", "outbound", false).await;
+    let refused = office
+        .as_a_backend(
+            "POST",
+            path,
+            Some(&token),
+            Some(json!({ "to": "+15550100", "destination": { "flow": unpublished } })),
+        )
+        .await;
+    api.hold("POST", template, 409, &refused);
+    record(&refused, &mut codes);
+
     // 422: the body is refused, in each way the handler has.
     for body in [
         json!({ "to": "+15550100", "from": "+15550199", "destination": { "voice_bot": bot } }),
@@ -42913,6 +43838,7 @@ async fn every_answer_of_placing_a_call_fits_the_schema_the_document_gives_its_s
         json!({ "to": "+15550100", "destination": { "extension": "201", "instructions": "hi" } }),
         json!({ "destination": { "extension": "201" } }),
         json!({ "to": "+15550100", "destination": { "voice_bot": bot, "instructions": "x".repeat(5000) } }),
+        json!({ "to": "+15550100", "destination": { "flow": outbound_flow, "max_secs": 60 } }),
     ] {
         let refused = office
             .as_a_backend("POST", path, Some(&token), Some(body))
@@ -43605,6 +44531,31 @@ async fn the_interface_is_framed_only_by_the_named_origins_and_by_none_unless_na
 }
 
 #[tokio::test]
+async fn the_self_keyword_frames_the_interface_as_the_keyword() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let framed = App::new(&test).framed_by(&["'self'"]);
+    for path in ["/", "/api/v1/status"] {
+        let reply = framed.at("office.test").get(path).await;
+        assert!(
+            !reply.headers.contains_key(header::X_FRAME_OPTIONS),
+            "{path}"
+        );
+        let policy = reply.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert!(
+            policy.contains("; frame-ancestors 'self';"),
+            "{path}: {policy}"
+        );
+        assert!(
+            !policy.contains("frame-ancestors 'none'"),
+            "{path}: {policy}"
+        );
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn in_single_organisation_mode_every_host_is_the_organisation() {
     let test = TestDatabase::migrated().await.expect("test database");
     let mut operator = App::new(&test);
@@ -43701,6 +44652,21 @@ async fn through_proxy(
     who: &Proxied<'_>,
     body: Option<Value>,
 ) -> Reply {
+    through_proxy_under(app, None, method, path, peer, secret, who, body).await
+}
+
+/// As [`through_proxy`], with the `X-Forwarded-Prefix` the proxy names, when it names one.
+#[allow(clippy::too_many_arguments)]
+async fn through_proxy_under(
+    app: &mut App,
+    prefix: Option<&str>,
+    method: &str,
+    path: &str,
+    peer: &str,
+    secret: Option<&str>,
+    who: &Proxied<'_>,
+    body: Option<Value>,
+) -> Reply {
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
@@ -43709,6 +44675,9 @@ async fn through_proxy(
         .header("x-siphon-pbx-role", who.role);
     if method != "GET" {
         builder = builder.header(REQUESTED_WITH, REQUESTED_WITH_VALUE);
+    }
+    if let Some(prefix) = prefix {
+        builder = builder.header("x-forwarded-prefix", prefix);
     }
     if let Some(secret) = secret {
         builder = builder.header("x-siphon-pbx-proxy-secret", secret);
@@ -43752,6 +44721,273 @@ async fn proxied_organisation(test: &TestDatabase) -> App {
         .at("pbx.example.invalid");
     proxied.provision_by_reference(&token, "install-0042").await;
     proxied
+}
+
+/// The interface's page from `peer`, with the proxy's `secret` and the `X-Forwarded-Prefix` it names, each if any.
+async fn page_through(
+    app: &mut App,
+    peer: &str,
+    secret: Option<&str>,
+    prefix: Option<&str>,
+) -> Reply {
+    let mut builder = app.builder("GET", "/deep/link");
+    if let Some(secret) = secret {
+        builder = builder.header("x-siphon-pbx-proxy-secret", secret);
+    }
+    if let Some(prefix) = prefix {
+        builder = builder.header("x-forwarded-prefix", prefix);
+    }
+    let mut request = builder.body(Body::empty()).unwrap();
+    let peer: std::net::IpAddr = peer.parse().expect("peer address");
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(peer, 40003)));
+    app.send(request).await
+}
+
+/// Whether the interface was built into `web/dist`, which a debug build of the server reads from disk. The test
+/// job of CI does not build it (the web job does), so what the page says is checked where it is there.
+fn the_interface_is_built() -> bool {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/dist/index.html")
+        .exists()
+}
+
+#[tokio::test]
+async fn a_trusted_proxys_path_prefix_is_the_pages_base_and_nobody_elses_is() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut app = proxied_organisation(&test).await;
+
+    // Refused from the proxy when it is no path, whatever the route; the answer carries the usual headers.
+    for prefix in [
+        "/pbx/../x",
+        "/pbx//x",
+        "//x",
+        "/pbx?x=1",
+        "/pbx#x",
+        "/pbx\\x",
+        "pbx",
+        "/pb x",
+        &format!("/{}", "a".repeat(256)),
+    ] {
+        let refused = page_through(&mut app, PROXY_ADDRESS, Some(PROXY_SECRET), Some(prefix)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{prefix}");
+        assert_eq!(error_code(&refused), "forwarded_prefix_invalid", "{prefix}");
+        assert_eq!(refused.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(refused.set_cookie, None);
+    }
+    // From anywhere else the same values are ignored: the page is served as it is without the header.
+    for (peer, secret) in [
+        ("203.0.113.9", Some(PROXY_SECRET)),
+        (PROXY_ADDRESS, Some("not-the-proxys-secret-not-the-proxys")),
+        (PROXY_ADDRESS, None),
+    ] {
+        for prefix in ["/pbx", "/pbx/../x"] {
+            let ignored = page_through(&mut app, peer, secret, Some(prefix)).await;
+            assert_ne!(ignored.status, StatusCode::BAD_REQUEST, "{peer} {prefix}");
+            if the_interface_is_built() {
+                assert_eq!(ignored.status, StatusCode::OK, "{}", ignored.body);
+                assert!(!ignored.body.as_str().expect("page").contains("<base"));
+            }
+        }
+    }
+    if !the_interface_is_built() {
+        test.finish().await.expect("cleanup");
+        return;
+    }
+
+    let plain = page_through(&mut app, PROXY_ADDRESS, Some(PROXY_SECRET), None).await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    let plain_page = plain.body.as_str().expect("page").to_owned();
+    assert!(!plain_page.contains("<base"));
+    // The page differs by the header, so a cache is told to key on it, with or without one.
+    assert_eq!(plain.headers[header::VARY], "x-forwarded-prefix");
+    let plain_policy = plain.headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .expect("ascii")
+        .to_owned();
+    assert!(plain_policy.contains("base-uri 'none'"), "{plain_policy}");
+    // Served from the root, the page names its files from the root, so a deep link finds them.
+    assert!(plain_page.contains("src=\"/theme.js\""), "{plain_page}");
+
+    for given in ["/pbx", "/pbx/"] {
+        let prefixed = page_through(&mut app, PROXY_ADDRESS, Some(PROXY_SECRET), Some(given)).await;
+        assert_eq!(prefixed.status, StatusCode::OK, "{}", prefixed.body);
+        assert_eq!(prefixed.headers[header::VARY], "x-forwarded-prefix");
+        let page = prefixed.body.as_str().expect("page");
+        let head = page.find("<head>").expect("head") + "<head>".len();
+        assert!(
+            page[head..].starts_with("<base href=\"/pbx/\" />"),
+            "{page}"
+        );
+        assert!(page.contains("src=\"theme.js\""), "{page}");
+        // Nothing but the base starts at the root.
+        for marker in ["src=\"/", "href=\"/", "url(\"/"] {
+            assert_eq!(
+                page.matches(marker).count(),
+                usize::from(marker == "href=\"/"),
+                "{marker}\n{page}"
+            );
+        }
+        let policy = prefixed.headers[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .expect("ascii");
+        assert_eq!(
+            policy.replace("base-uri 'self'", "base-uri 'none'"),
+            plain_policy,
+            "only the base differs"
+        );
+        assert!(policy.contains("base-uri 'self'"), "{policy}");
+        assert_eq!(prefixed.set_cookie, None);
+    }
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_redirect_uris_and_links_the_server_writes_carry_a_trusted_proxys_prefix() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let mut app = proxied_organisation(&test)
+        .await
+        .signing_in_through_a_local_provider();
+    let signer = Arc::new(Signer::elliptic_curve());
+    let double =
+        IdentityProviderDouble::start(Arc::clone(&signer), IDP_CLIENT, Some(IDP_SECRET)).await;
+    let admin = Proxied::administrator("local:admin", "admin@pbx.example.invalid");
+    // Seen once, so the account exists; with a password, so saving the provider leaves them a way in.
+    let seen = through_proxy(
+        &mut app,
+        "GET",
+        "/api/v1/session",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.body);
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "UPDATE users SET password_hash = 'placeholder'
+             WHERE email = 'admin@pbx.example.invalid'",
+            &[],
+        )
+        .await
+        .expect("give the account a password");
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute("UPDATE tenants SET sip_domain = 'phones.office.test'", &[])
+        .await
+        .expect("a SIP domain");
+    let extension = through_proxy(
+        &mut app,
+        "POST",
+        "/api/v1/extensions",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        Some(json!({ "number": "201", "name": "Reception", "voicemail": false })),
+    )
+    .await;
+    assert_eq!(extension.status, StatusCode::CREATED, "{}", extension.body);
+    let credential = through_proxy(
+        &mut app,
+        "POST",
+        "/api/v1/extensions/201/credential",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(
+        credential.status,
+        StatusCode::CREATED,
+        "{}",
+        credential.body
+    );
+    // A hostname for the organisation: the redirect URIs are written on it.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "INSERT INTO tenant_hostnames (hostname, tenant_id) SELECT 'office.test', id FROM tenants",
+            &[],
+        )
+        .await
+        .expect("a hostname");
+    let saved = through_proxy(
+        &mut app,
+        "PUT",
+        "/api/v1/identity-provider",
+        PROXY_ADDRESS,
+        Some(PROXY_SECRET),
+        &admin,
+        Some(provider_json(&double, "all", true)),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    // THE POSITIVE CONTROL is the first case: no prefix, nothing changes. A prefix from anyone but the proxy
+    // never gets this far (the request is not signed in) and is tested where it is read.
+    for (prefix, under) in [
+        (None, ""),
+        (Some("/pbx"), "/pbx"),
+        (Some("/api/cores/7/pbx/"), "/api/cores/7/pbx"),
+    ] {
+        let read = through_proxy_under(
+            &mut app,
+            prefix,
+            "GET",
+            "/api/v1/identity-provider",
+            PROXY_ADDRESS,
+            Some(PROXY_SECRET),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+        let uris = read.body["redirect_uris"].as_array().expect("uris");
+        assert!(!uris.is_empty(), "{}", read.body);
+        for uri in uris {
+            let uri = uri.as_str().expect("text");
+            let rest = uri.split_once("://").expect("a scheme").1;
+            let path = &rest[rest.find('/').expect("a path")..];
+            assert_eq!(
+                path,
+                format!("{under}/api/v1/session/oidc/callback"),
+                "{prefix:?}: {uri}"
+            );
+        }
+        let issued = through_proxy_under(
+            &mut app,
+            prefix,
+            "POST",
+            "/api/v1/extensions/201/provisioning",
+            PROXY_ADDRESS,
+            Some(PROXY_SECRET),
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(issued.status, StatusCode::OK, "{}", issued.body);
+        let url = issued.body["url"].as_str().expect("url");
+        let rest = url.split_once("://").expect("a scheme").1;
+        let path = &rest[rest.find('/').expect("a path")..];
+        assert!(
+            path.starts_with(&format!("{under}/provision/")),
+            "{prefix:?}: {url}"
+        );
+        assert_eq!(
+            issued.body["linphone_url"],
+            format!("linphone-config://{url}")
+        );
+    }
+    test.finish().await.expect("cleanup");
 }
 
 #[tokio::test]
@@ -49434,5 +50670,551 @@ async fn a_token_write_is_held_to_the_same_checks_as_the_console_and_changes_not
     }
     let kept = office.as_a_backend("GET", path, Some(&token), None).await;
     assert_eq!(kept.body, owned.body);
+    test.finish().await.expect("cleanup");
+}
+
+// ── a voice bot reads the state of its destinations ─────────────────────────────────────────────────────
+
+/// Which extensions the cluster says are on a call, and what each node's queue lines are: the stand-ins for
+/// the cluster-wide busy view and the queue host.
+struct Scripted {
+    busy: &'static [&'static str],
+    lines: siphon_pbx_core::queue_lines::QueueLine,
+}
+
+impl siphon_pbx_core::cluster_busy::ClusterBusy for Scripted {
+    fn busy<'a>(
+        &'a self,
+        _: &'a siphon_pbx_core::TenantId,
+        extensions: &'a [String],
+    ) -> siphon_pbx_core::cluster_busy::BusyFuture<'a> {
+        Box::pin(async move {
+            siphon_pbx_core::cluster_busy::ClusterBusyReport {
+                busy: extensions
+                    .iter()
+                    .filter(|extension| self.busy.contains(&extension.as_str()))
+                    .map(|extension| {
+                        (
+                            extension.clone(),
+                            siphon_pbx_core::cluster_busy::Busy::OnCall,
+                        )
+                    })
+                    .collect(),
+                unreachable: Vec::new(),
+            }
+        })
+    }
+}
+
+impl siphon_pbx_core::queue_lines::QueueLines for Scripted {
+    fn line<'a>(
+        &'a self,
+        _: &'a siphon_pbx_core::TenantId,
+        _: &'a siphon_pbx_flow::ids::QueueId,
+    ) -> siphon_pbx_core::queue_lines::LineFuture<'a> {
+        Box::pin(async move { self.lines })
+    }
+}
+
+impl App {
+    /// This server where `busy` extensions are on a call and every queue has `lines` on this node.
+    fn where_the_cluster_says(
+        &self,
+        busy: &'static [&'static str],
+        lines: siphon_pbx_core::queue_lines::QueueLine,
+    ) -> Self {
+        let scripted = Arc::new(Scripted { busy, lines });
+        let state = AppState {
+            cluster_busy: Arc::clone(&scripted)
+                as Arc<dyn siphon_pbx_core::cluster_busy::ClusterBusy>,
+            queue_lines: scripted as Arc<dyn siphon_pbx_core::queue_lines::QueueLines>,
+            ..self.state.clone()
+        };
+        Self {
+            router: router(state.clone()),
+            state,
+            host: self.host.clone(),
+            cookie: self.cookie.clone(),
+        }
+    }
+}
+
+/// Phones 201 and 202 registered at node `node`, which must be a live member.
+async fn phones_registered(test: &TestDatabase, node: &str) {
+    use siphon_pbx_core::registrations::{self, AorBindings, Binding};
+    // A registration lands under the organisation whose SIP domain its address of record names.
+    test.database
+        .get()
+        .await
+        .expect("a connection")
+        .execute(
+            "UPDATE tenants SET sip_domain = 'office.test' WHERE name IS NOT NULL",
+            &[],
+        )
+        .await
+        .expect("SIP domain");
+    for (number, address) in [("201", "192.0.2.50"), ("202", "192.0.2.51")] {
+        registrations::record_extension(
+            &test.database,
+            &siphon_pbx_core::instances::NodeId::parse(node).expect("a node id"),
+            &AorBindings {
+                aor: format!("sip:{number}@office.test"),
+                bindings: vec![Binding {
+                    contact: format!("sip:{number}@{address}:5061;transport=tls"),
+                    source: Some(format!("sip:{address}:5061;transport=tls")),
+                    expires_secs: 3600,
+                }],
+            },
+        )
+        .await
+        .expect("record");
+    }
+}
+
+/// The office's extensions 201 to 203, a queue staffed by 201 and 202, and four transfer destinations, one of
+/// each kind. Returns the queue's id.
+async fn four_destinations(office: &mut App) -> String {
+    // Onboarding may already have given the organisation a first range of extensions.
+    for number in ["201", "202", "203"] {
+        let created = office
+            .json(
+                "POST",
+                "/api/v1/extensions",
+                json!({ "number": number, "name": format!("Desk {number}"), "voicemail": false }),
+            )
+            .await;
+        assert!(
+            created.status == StatusCode::CREATED || created.status == StatusCode::CONFLICT,
+            "{}",
+            created.body
+        );
+    }
+    let queue = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            json!({
+                "name": "Sales", "strategy": "linear", "max_wait_secs": 120,
+                "join_when_empty": true, "leave_when_empty": false, "agent_ring_secs": 20,
+                "agent_retry_secs": 5, "wrap_up_secs": 10,
+                "members": [
+                    { "extension": "201", "priority": 1 }, { "extension": "202", "priority": 1 }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(queue.status, StatusCode::CREATED, "{}", queue.body);
+    let queue_id = queue.body["id"].as_str().expect("queue id").to_owned();
+    let written = office
+        .json(
+            "PUT",
+            "/api/v1/settings/transfer-destinations",
+            transfer_settings(
+                json!([
+                    { "name": "support", "description": "Support", "target": { "extension": "201" },
+                      "modes": ["cold"] },
+                    { "name": "desks", "description": "The desks",
+                      "target": { "ring_group": ["201", "202", "203"] }, "modes": ["cold"] },
+                    { "name": "mobile", "description": "A number", "target": { "number": "+15550188" },
+                      "modes": ["cold"] },
+                    { "name": "sales", "description": "The sales queue",
+                      "target": { "queue": queue_id }, "modes": ["cold"] }
+                ]),
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    queue_id
+}
+
+const SECRET: &str = "the-organisations-bot-secret";
+
+#[tokio::test]
+async fn a_bot_reads_the_live_state_of_each_destination_its_block_allows_and_nothing_else() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    use siphon_pbx_flow::ids::TransferDestinationName;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    four_destinations(&mut office).await;
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+    let busy_201 = office.where_the_cluster_says(
+        &["201"],
+        QueueLine {
+            waiting: 3,
+            longest_wait_secs: 42,
+        },
+    );
+    let _reports = open_a_session(&busy_201, "00000000000000d1", &office_id, &bot);
+    let mut office = busy_201;
+    let path = "/voice/sessions/00000000000000d1/destinations";
+
+    let read = office.session_request(path, SECRET, None, None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.cache_control.as_deref(), Some("no-store"));
+    assert_eq!(
+        read.body,
+        json!({
+            "destinations": [
+                { "name": "support", "kind": "extension", "state": "busy" },
+                { "name": "desks", "kind": "ring_group", "available": 1, "size": 3 },
+                { "name": "mobile", "kind": "number", "state": "unknown" },
+                { "name": "sales", "kind": "queue", "waiting": 3, "agents_available": 1,
+                  "longest_wait_secs": 42, "expected_wait_secs": null }
+            ],
+            "partial": false
+        })
+    );
+    // No phone, no registration address, no number the organisation dials out to.
+    let text = read.body.to_string();
+    for leaked in ["192.0.2", "5550188", "sip:", "tls"] {
+        assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+    }
+
+    // The same cluster with nobody on a call is the positive control for "busy": the answer changes with the
+    // cluster's word, and is not a fixed one.
+    let mut free = office.where_the_cluster_says(&[], QueueLine::default());
+    let read = free.session_request(path, SECRET, None, None).await;
+    assert_eq!(read.body["destinations"][0]["state"], "available");
+    assert_eq!(read.body["destinations"][1]["available"], 2);
+    assert_eq!(read.body["destinations"][3]["agents_available"], 2);
+    assert_eq!(read.body["destinations"][3]["waiting"], 0);
+
+    // A block that narrows its bot to one destination lists that one: a destination outside it is not told.
+    free.state.voice_sessions.limit_destinations(
+        &siphon_pbx_core::voice_sessions::SessionToken::new("00000000000000d1"),
+        Some(vec![TransferDestinationName::new("mobile")]),
+    );
+    let narrowed = free.session_request(path, SECRET, None, None).await;
+    assert_eq!(
+        narrowed.body["destinations"],
+        json!([{ "name": "mobile", "kind": "number", "state": "unknown" }])
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_destinations_route_is_authenticated_like_the_transfer_route_and_refuses_what_a_transfer_would()
+ {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    four_destinations(&mut office).await;
+    let mut office = office.where_the_cluster_says(&[], QueueLine::default());
+    let _live = open_a_session(&office, "00000000000000d2", &office_id, &bot);
+    let _consult = open_a_consult(&office, "00000000000000d3", &office_id, &bot);
+    let _preparing = office.state.voice_sessions.open_preparing(
+        siphon_pbx_core::voice_sessions::SessionToken::new("00000000000000d4"),
+        &siphon_pbx_core::voice_sessions::SessionOwner {
+            tenant: siphon_pbx_core::TenantId::new(&office_id),
+            bot: siphon_pbx_core::VoiceBotId::new(&bot),
+        },
+        siphon_pbx_core::voice_sessions::SessionBrief {
+            external_ref: None,
+            call_id: "prepared@example.invalid".to_owned(),
+            instructions: String::new(),
+            options: Vec::new(),
+            deadline_secs: 30,
+            media: siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+            audio: siphon_pbx_core::voice_bot_audio::effective(
+                siphon_pbx_core::voice_bot_media::BotMedia::EngineTurns,
+                &siphon_pbx_core::voice_bot_audio::AudioSettings::default(),
+            ),
+            context: None,
+            kind: siphon_pbx_core::voice_sessions::SessionKind::Call,
+            web_call: None,
+            summary: None,
+        },
+    );
+    // The positive control: the right secret on a live session reads.
+    let read = office
+        .session_request(
+            "/voice/sessions/00000000000000d2/destinations",
+            SECRET,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    // Everything else is the bare 404 every miss is.
+    for (path, secret, why) in [
+        (
+            "/voice/sessions/00000000000000d2/destinations",
+            "not-the-secret",
+            "a wrong secret",
+        ),
+        (
+            "/voice/sessions/00000000000000ff/destinations",
+            SECRET,
+            "an unknown session",
+        ),
+        (
+            "/voice/sessions/00000000000000d3/destinations",
+            SECRET,
+            "a consult, which transfers nobody",
+        ),
+        (
+            "/voice/sessions/00000000000000d4/destinations",
+            SECRET,
+            "a call no block has yet",
+        ),
+    ] {
+        let refused = office.session_request(path, secret, None, None).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{why}: {}",
+            refused.body
+        );
+        assert_eq!(refused.body, Value::Null, "{why}");
+    }
+    // No credential at all, and a page's request (which carries an Origin), are refused too.
+    let anonymous = office
+        .send(
+            Request::builder()
+                .uri("/voice/sessions/00000000000000d2/destinations")
+                .header(header::HOST, &office.host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(anonymous.status, StatusCode::NOT_FOUND);
+    let from_a_page = office
+        .send(
+            Request::builder()
+                .uri("/voice/sessions/00000000000000d2/destinations")
+                .header(header::HOST, &office.host)
+                .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
+                .header(header::ORIGIN, "https://evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(from_a_page.status, StatusCode::NOT_FOUND);
+    // Only a GET reads: a POST there is not a route.
+    let posted = office
+        .session_request(
+            "/voice/sessions/00000000000000d2/destinations",
+            SECRET,
+            Some(json!({})),
+            None,
+        )
+        .await;
+    assert_eq!(posted.status, StatusCode::METHOD_NOT_ALLOWED);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_request_for_destinations_reaching_the_wrong_node_is_answered_by_the_node_holding_the_session()
+ {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    four_destinations(&mut office).await;
+    let node_a = office
+        .where_the_cluster_says(&["202"], QueueLine::default())
+        .as_a_node("node-a", 0, CLUSTER_NETWORK);
+    let port = listening(siphon_pbx_api::cluster_router(node_a.state.clone())).await;
+    let mut node_b = office.as_a_node("node-b", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+    let (token, _reports) = a_minted_session(&node_a, &office_id, &bot);
+    let read = node_b
+        .session_request(
+            &format!("/voice/sessions/{token}/destinations"),
+            SECRET,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.body["destinations"][0]["state"], "available");
+    // 202 is the one node A's cluster says is on a call, so only 201 of the desks and the queue is free.
+    assert_eq!(read.body["destinations"][1]["available"], 1);
+    let wrong = node_b
+        .session_request(
+            &format!("/voice/sessions/{token}/destinations"),
+            "not-the-secret",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(wrong.status, StatusCode::NOT_FOUND);
+    test.finish().await.expect("cleanup");
+}
+
+/// Two nodes, one database. An extension on a call that node B carries reads busy to a bot whose session node
+/// A holds, through the real signed fan-out; the queue's line is node A's callers plus node B's, the longest
+/// wait the longer of the two; and a member that cannot be asked is said in `partial`, the numbers being what
+/// is known.
+#[tokio::test]
+async fn busy_and_queue_lines_are_cluster_wide_and_an_unreachable_node_makes_them_partial() {
+    use siphon_pbx_core::live_call_registry::{EndReply, LiveCallRegistry};
+    use siphon_pbx_core::offer_claims::{DatabaseOfferClaims, OfferClaims};
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    four_destinations(&mut office).await;
+
+    // Node B listens for the other nodes first, so node A can be told where.
+    let mut node_b = office
+        .where_the_cluster_says(
+            &[],
+            QueueLine {
+                waiting: 2,
+                longest_wait_secs: 75,
+            },
+        )
+        .as_a_node("node-b", 0, CLUSTER_NETWORK);
+    node_b.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_b.state.node.clone()));
+    let port = listening(siphon_pbx_api::cluster_router(node_b.state.clone())).await;
+    let mut node_a = office
+        .where_the_cluster_says(
+            &[],
+            QueueLine {
+                waiting: 1,
+                longest_wait_secs: 30,
+            },
+        )
+        .as_a_node("node-a", port, CLUSTER_NETWORK);
+    node_a.state.live_call_registry = Arc::new(LiveCallRegistry::new(node_a.state.node.clone()));
+    // The real busy view on node A: the signed fan-out over the live calls, and the offer claims.
+    let claims: Arc<dyn OfferClaims> = Arc::new(DatabaseOfferClaims::new(
+        test.database.clone(),
+        node_a.state.node.clone(),
+    ));
+    node_a.state.cluster_busy = Arc::new(siphon_pbx_api::ClusterBusyView::new(
+        node_a.state.clone(),
+        claims,
+    ));
+    node_a.router = router(node_a.state.clone());
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+
+    // 201 is on a call that node B carries; node A carries nothing.
+    let _on_b = an_actor_for(
+        &node_b.state.live_call_registry,
+        siphon_pbx_core::live_call_registry::LiveCall {
+            connected_to: Some("201".to_owned()),
+            ..a_live_call(&tenant, "node-b", "on-b@example.invalid", &[])
+        },
+        Some(EndReply::Ended),
+    );
+    let (token, _reports) = a_minted_session(&node_a, &office_id, &bot);
+    let path = format!("/voice/sessions/{token}/destinations");
+    let read = node_a.session_request(&path, SECRET, None, None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(
+        read.body["destinations"][0],
+        json!({ "name": "support", "kind": "extension", "state": "busy" }),
+        "node A's bot sees the call node B carries"
+    );
+    assert_eq!(read.body["destinations"][1]["available"], 1);
+    assert_eq!(
+        read.body["destinations"][3],
+        json!({ "name": "sales", "kind": "queue", "waiting": 3, "agents_available": 1,
+                "longest_wait_secs": 75, "expected_wait_secs": null }),
+        "1 + 2 waiting, the longer of 30 and 75, and only 202 free"
+    );
+    assert_eq!(read.body["partial"], false, "{}", read.body);
+
+    // A member that is live and cannot be reached: what is known is answered, and it says so.
+    a_live_member(&test, "node-c", "127.0.0.2").await;
+    let partial = node_a.session_request(&path, SECRET, None, None).await;
+    assert_eq!(partial.status, StatusCode::OK, "{}", partial.body);
+    assert_eq!(partial.body["partial"], true, "{}", partial.body);
+    // Node B was still asked, so the sums did not fall back to this node's own.
+    assert_eq!(partial.body["destinations"][3]["waiting"], 3);
+    assert!(
+        !partial.body.to_string().contains("node-c"),
+        "a bot is not told the cluster's members: {}",
+        partial.body
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_cluster_request_for_queue_lines_that_is_not_a_nodes_is_not_found_and_reads_nothing() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, office) = onboard(&test).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let node_a = office
+        .where_the_cluster_says(
+            &[],
+            QueueLine {
+                waiting: 9,
+                longest_wait_secs: 9,
+            },
+        )
+        .as_a_node("node-a", 0, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+    let cluster = siphon_pbx_api::cluster_router(node_a.state.clone());
+    let target = format!("/cluster/queues/lines?tenant={tenant}&queues=q1");
+    let ask = |signature: Option<String>| {
+        let mut request = Request::builder().method("GET").uri(&target);
+        if let Some(signature) = signature {
+            request = request.header(siphon_pbx_core::cluster_request::HEADER, signature);
+        }
+        connected(request.body(Body::empty()).unwrap())
+    };
+    let key = siphon_pbx_core::cluster_request::RequestKey::derive(
+        node_a.state.master_key.as_deref().expect("a master key"),
+    );
+    let node = |text: &str| siphon_pbx_core::instances::NodeId::parse(text).expect("node id");
+    let now = jiff::Timestamp::now().as_second();
+    let sign = |key: &siphon_pbx_core::cluster_request::RequestKey, from: &str, target: &str| {
+        key.sign(&node(from), "GET", target, &[], now)
+            .expect("signed")
+    };
+    // Unsigned, signed for another path, signed under another key, and signed by this very node: not found.
+    let elsewhere = siphon_pbx_core::cluster_request::RequestKey::derive(&MasterKey::new([7; 32]));
+    for (signature, why) in [
+        (None, "unsigned"),
+        (
+            Some(sign(
+                &key,
+                "node-b",
+                "/cluster/queues/lines?tenant=x&queues=q1",
+            )),
+            "another request's",
+        ),
+        (Some(sign(&elsewhere, "node-b", &target)), "another key's"),
+        (Some(sign(&key, "node-a", &target)), "this node's own"),
+    ] {
+        let answered = cluster
+            .clone()
+            .oneshot(ask(signature))
+            .await
+            .expect("a response");
+        assert_eq!(answered.status(), StatusCode::NOT_FOUND, "{why}");
+    }
+    // The positive control: another live member, signed under the cluster's own key, is answered.
+    let answered = cluster
+        .clone()
+        .oneshot(ask(Some(sign(&key, "node-b", &target))))
+        .await
+        .expect("a response");
+    assert_eq!(answered.status(), StatusCode::OK);
+    let body = to_bytes(answered.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let lines: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        lines,
+        json!([{ "queue": "q1", "waiting": 9, "longest_wait_secs": 9 }])
+    );
     test.finish().await.expect("cleanup");
 }

@@ -418,6 +418,49 @@ call is still put through. One that does not has nobody to give the caller back 
 opened, the request is still answered with the verdict, and the call leaves the voice block by its
 `unavailable` exit. So do not close the caller's socket yourself during a warm transfer.
 
+### Reading the state of a bot's destinations
+
+`GET /voice/sessions/{token}/destinations` tells a bot, before it commits a caller, whether each place it may send
+the caller is reachable right now: "they are on another call, shall I take a message?", "there are four people
+ahead of you". It is authenticated exactly as a transfer is (the session token in the path and the session's bot's
+own secret as a bearer credential; any miss is the same bare `404`) and it is not in the OpenAPI document, which
+describes `/api/v1` only. A session that is a consult, is still being prepared, or has been narrowed to stopping
+the recording has no destinations and is a `404`.
+
+It lists **only the destinations the bot's voice block lets it transfer to**, in the organisation's order: the
+same list a transfer is checked against, so it reveals nothing the bot cannot already name. **No phone,
+registration address, number or caller** is in it.
+
+```json
+{
+  "destinations": [
+    { "name": "support", "kind": "extension", "state": "busy" },
+    { "name": "desks", "kind": "ring_group", "available": 2, "size": 3 },
+    { "name": "mobile", "kind": "number", "state": "unknown" },
+    { "name": "sales", "kind": "queue", "waiting": 3, "agents_available": 1,
+      "longest_wait_secs": 42, "expected_wait_secs": null }
+  ],
+  "partial": false
+}
+```
+
+- `extension`: `state` is `available` (registered and free), `busy` (on a call, or held in a queue's wrap-up) or
+  `unavailable` (not registered). It is the very state a flow's Extension status block reads, **busy anywhere in
+  the cluster**: an extension on a call another node carries is `busy` here and to that block in a flow alike.
+- `ring_group`: how many members are `available` now, of `size`.
+- `number`: always `unknown`. The PBX cannot know whether somebody outside can take a call.
+- `queue`: `waiting` callers in line, `agents_available` (members free now), `longest_wait_secs` (the caller who
+  has waited longest), summed over every node that runs the queue. `expected_wait_secs` is **always `null` for now**:
+  the queue does not estimate a wait yet, and a made-up number would be worse than none; an estimate will fill it
+  in without changing the shape. A queue's callers are still in one line **per node** until a queue is owned by
+  one node, so the numbers are cluster-wide but the order of callers is not.
+- `partial` is `true` when a live node of the cluster did not answer, so a call it carries or callers waiting on
+  it are not counted: what is listed is what is known, and a count may be short. A bot may say less about it.
+  `false` when every live node answered, and always on a deployment of one node.
+
+A destination that is a queue is listed even though a bot cannot yet transfer into one (a transfer to it is
+refused `queue_not_yet_supported`), so a bot can offer a callback instead of sending the caller in blind.
+
 ## Prompts
 
 A **prompt** is a recording an organisation's flows, its mailboxes and its transfer `hold_prompt` play to a caller,
@@ -863,7 +906,7 @@ the ends as the request wrote them:
 ### `POST /operator/organisations/{organisation}/default-flow`
 
 Scope `flows:write`. **Give the organisation the default flow:** an inbound flow named `Every call to the voice
-bot` that hands every call to the voice bot the deployment provides. No body.
+bot` that hands every call to the voice bot the deployment provides. The body is optional (below).
 
 The flow is the **catch-all** of the organisation, so it takes every number no other flow of the organisation
 claims, and anything an administrator draws later wins over it. It claims no number by name: attach numbers to it
@@ -875,6 +918,12 @@ published as version 1, and the organisation's administrator can edit, publish a
 **It needs a voice bot in the deployment, and no more.** The operator's setting that gives organisations created
 from then on this flow does not govern this route: this is the operator asking for the flow for one organisation,
 so it applies with that setting on or off.
+
+**The body is optional**: none, `{}` and `{"voice_bot": null}` are the same request, and make the flow described
+above, whose voice block names no bot. `{"voice_bot": "operator"}` makes the voice block name the operator's bot
+(the reserved value `operator`), so adding a bot of the organisation's own later does not move this flow's calls
+to it. Any other `voice_bot` is 422 `invalid`. A flow made naming `operator` is no longer the plain default, so
+the operator's update of default flows reports it with no provenance and leaves it alone.
 
 ```json
 { "flow_id": "7c1e9d20-3b5a-4c6d-8e7f-0a1b2c3d4e5f", "flow_name": "Every call to the voice bot" }
@@ -894,6 +943,41 @@ so it applies with that setting on or off.
   voice bots of its own. Nothing is written.
 
 Two requests at once leave one flow: the second is answered 409 `flow_exists`.
+
+### `PUT /operator/organisations/{organisation}/default-flow`
+
+Scope `flows:write`. **Change which bot the organisation's existing default flow hands calls to**, for an
+organisation that has the flow already (where `POST` answers 409 `flow_exists`). The body is required:
+
+```json
+{ "voice_bot": "operator" }
+```
+
+`"operator"` names the operator's bot; `null` goes back to no name, the organisation's own bot. It publishes a
+**new version derived from the live one** (the way attaching a number does) and changes **only the bot** of the
+flow's Voice bot block, and of any Prepare bot block, which has to prepare the bot the conversation is with.
+Every other node, edge, label, position and hand edit is left exactly as it was. The default flow is found by its
+name, `Every call to the voice bot`.
+
+```json
+{ "flow_id": "7c1e9d20-3b5a-4c6d-8e7f-0a1b2c3d4e5f", "flow_name": "Every call to the voice bot", "live_version": 3, "voice_bot": "operator" }
+```
+
+- **201** and the answer: a new version carrying the change is live.
+- **200**, the same answer and no new version: the live version already names that bot. Repeating a request is
+  safe, and this is decided from the live version before the draft is looked at.
+- 403 `missing_scope`: the token lacks `flows:write`.
+- 404 `not_found`: no such organisation, or it has no default flow (apply it with `POST`).
+- 409 `no_voice_block`: the flow has no Voice bot block, for instance because an administrator removed it.
+  Nothing is written.
+- 409 `draft_pending`: the flow has unpublished changes, which publishing would otherwise publish or replace.
+- 409 `no_deployment_voice_bot`: `operator` was asked for and the deployment has no voice bot. Clearing the name
+  (`null`) needs none.
+- 422 `invalid`: a `voice_bot` that is not `operator` or `null`, a body without `voice_bot`, or a field the body
+  does not have; or the new version does not validate. Nothing is written.
+
+The change is audited as `flow.voice_bot_set` against the token that made it. Like any edit, it means the
+operator's update of default flows reports the flow as edited and does not write the plain default over it.
 
 ### `POST /operator/organisations/{organisation}/default-outbound-flow`
 
@@ -1120,7 +1204,7 @@ counted across every node of the deployment. A web call that ends, and one whose
 ## Placed calls
 
 An operator token holding `calls:originate` asks the PBX to call a number for an organisation and hand the call
-to one of the organisation's voice bots or extensions. It is the operator's counterpart of an organisation's own
+to one of the organisation's voice bots or extensions, or runs one of its outbound flows on the answer. It is the operator's counterpart of an organisation's own
 `POST /api/v1/calls` (an organisation API token with `calls:originate`, at its own hostname), with the same body,
 the same checks, the same originator and the same limits: the organisation's own outbound flow decides the trunk,
 the number form and the number shown, so there is no `from` (a body naming one is 422).
@@ -1135,6 +1219,18 @@ the number form and the number shown, so there is no `from` (a body naming one i
 - `destination`: exactly one of `voice_bot` (one of the organisation's bots, or the one the operator provides to
   every organisation) and `extension` (a number of the organisation; its phones ring first and `to` is called once
   one answers). `instructions` (at most 4000 characters) is only beside `voice_bot`.
+- `destination.flow` (instead of `voice_bot` and `extension`): the id of one of the organisation's **published
+  flows that starts with the outbound block**, run once the number answers, for example an announcement, then a
+  recording, then a voice bot. The call is pinned to the flow's live version when it is placed and its record names
+  that flow and version; a flow published afterwards changes nothing for it. The organisation's own outbound flow still
+  routes the call (trunk, number form, number shown); the named flow runs on the answer. The bot, its instructions
+  and its maximum conversation are the flow's voice block's own, so `instructions` and `max_secs` beside a `flow` are
+  422. A flow of another organisation or one that does not exist is 404, one with no published version 409
+  `not_published`, an inbound flow 422. The recording the flow makes is stored with the call like any other.
+- `destination.max_secs` (optional, only beside `voice_bot`): the longest the bot may hold the call, in seconds
+  from the answer, 1 to 14400 (four hours), 600 when absent. When it is reached the PBX ends the conversation even
+  while the bot is talking, and the call's record says `the conversation reached its N s limit`. Outside the range
+  is 422. A voice block's `max_secs` in a flow has the same range and the same default.
 - `destination.external_ref` (optional, either kind of destination): your own label for the call, 1 to 128
   printable ASCII characters with no space at either end (else 422 naming the rule). It is for finding again what
   you set up before placing the call, and it is **not** part of `instructions`, so it never reaches the model
@@ -1147,8 +1243,9 @@ The call counts against the **organisation's** limits on calls placed through th
 unless the deployment says otherwise), the same count its own tokens spend.
 
 - 403 `missing_scope`: the token lacks `calls:originate`.
-- 404 `not_found`: no such organisation, or a bot or extension that is not the organisation's.
-- 422 `invalid`: a malformed body, a `to` that is not a number, a `from`, both or neither destination.
+- 404 `not_found`: no such organisation, or a bot, extension or flow that is not the organisation's.
+- 409 `not_published`: the `flow` has no published version.
+- 422 `invalid`: a malformed body, a `to` that is not a number, a `from`, more than one or no destination, or a `flow` that is inbound.
 - 429 `at_capacity` or `rate_limited` with `Retry-After`: the organisation is at its limit. Nothing was placed.
 - 503 `not_connected`: this PBX is not connected to its SIP core, so it cannot place a call now.
 

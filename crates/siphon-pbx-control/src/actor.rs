@@ -629,12 +629,33 @@ pub struct AdoptedBot {
     pub media: BotMedia,
     pub audio: siphon_pbx_core::voice_bot_audio::AudioSettings,
     pub instructions: String,
-    /// How long the conversation may run before the flow stops waiting for the bot.
+    /// The longest the conversation may last, from the answer: the flow ends it there, whatever the bot is
+    /// saying. The same rule as a voice block's `max_secs` in a flow
+    /// (`validate::check_voice_secs`).
     pub max_secs: u16,
 }
 
-/// A call this PBX placed to a number, answered and already in the hands of a voice bot: what its flow is made
-/// from. See [`run_adopted`].
+/// A flow of the organisation that a call this PBX placed runs once its number answers, as it was live when
+/// the call was placed: the version the call is pinned to, and the directory its blocks resolve against.
+pub struct AdoptedFlow {
+    pub flow_id: siphon_pbx_core::FlowId,
+    pub version: i32,
+    pub flow: Arc<Flow>,
+    pub directory: Arc<StaticDirectory>,
+}
+
+/// What a call this PBX placed runs once its number answers.
+pub enum AdoptedRun {
+    /// A voice bot the engine already dialled on the answer: the call is the bot's from the first moment, and
+    /// the flow is the built-in one around it (`adopted_flow`).
+    Bot(AdoptedBot),
+    /// A flow of the organisation. The far end is answered and anchored at the engine and the flow starts at
+    /// its outbound entry: a prompt, a recording or a voice bot is carried out on that call like on any other.
+    Flow(AdoptedFlow),
+}
+
+/// A call this PBX placed to a number and whose far end answered: what its flow is made from. See
+/// [`run_adopted`].
 pub struct Adoption {
     pub sip_call_id: String,
     pub tenant: TenantId,
@@ -643,7 +664,7 @@ pub struct Adoption {
     /// The address the call was placed to.
     pub request_uri: String,
     pub caller_withheld: bool,
-    pub bot: AdoptedBot,
+    pub run: AdoptedRun,
     /// The id the call's record is written under (the id its request was answered with), which a call this
     /// call's bot asks for names as its root.
     pub call_id: String,
@@ -652,7 +673,10 @@ pub struct Adoption {
 }
 
 pub(crate) struct Adopted<'a> {
-    bot: AdoptedBot,
+    /// The bot already holding the call. `None` for a call that runs a flow of the organisation: its far end
+    /// is answered and its audio anchored at the engine, and the flow's own voice block, if it has one, hands
+    /// the call to a bot the way it does on a call that rang in.
+    bot: Option<AdoptedBot>,
     end: &'a mut Option<AdoptedEnd>,
     call_id: String,
     linked_call_id: Option<String>,
@@ -685,6 +709,11 @@ pub struct AdoptedEnd {
     /// The bot the call was handed to, with what it reported: what the call's record keeps of it, as a call
     /// that rang in keeps it.
     pub voice_bots: Vec<siphon_pbx_flow::executor::VoiceBotVisit>,
+    /// The call's recording, closed off, when its flow recorded: for whatever writes the call's record to
+    /// import once the row exists, as a call that rang in has it imported.
+    pub recording: Option<media_intent::Recording>,
+    /// How many parts of the recording were written, which the record's details and the upload wait on.
+    pub recorded_parts: u32,
 }
 
 /// The flow a call this PBX placed runs once it is answered: a voice block on the bot that holds it, and a
@@ -752,14 +781,26 @@ pub async fn run_adopted(
         number,
         request_uri,
         caller_withheld,
-        bot,
+        run,
         call_id,
         linked_call_id,
     } = adoption;
-    let flow = Arc::new(adopted_flow(&bot));
-    // The one bot, named by the block, so it resolves to nothing else. Everything a bot's transfer is checked
-    // against is read from the organisation's own settings when it asks, never from this.
-    let directory = Arc::new(StaticDirectory::new().with_voice_bot(bot.bot.clone()));
+    let (bot, flow, directory, flow_id, version) = match run {
+        AdoptedRun::Bot(bot) => {
+            let flow = Arc::new(adopted_flow(&bot));
+            // The one bot, named by the block, so it resolves to nothing else. Everything a bot's transfer is
+            // checked against is read from the organisation's own settings when it asks, never from this.
+            let directory = Arc::new(StaticDirectory::new().with_voice_bot(bot.bot.clone()));
+            (Some(bot), flow, directory, None, 0)
+        }
+        AdoptedRun::Flow(adopted) => (
+            None,
+            adopted.flow,
+            adopted.directory,
+            Some(adopted.flow_id),
+            adopted.version,
+        ),
+    };
     let handover = Handover {
         sip_call_id,
         call: IncomingCall {
@@ -791,8 +832,8 @@ pub async fn run_adopted(
             handover,
             number,
             tenant,
-            flow_id: None,
-            version: 0,
+            flow_id,
+            version,
             flow,
             directory,
             // The far end of a call placed to a number is a carrier's, which takes no source hint.
@@ -827,6 +868,8 @@ pub async fn run_adopted(
         final_code: None,
         bot_failure: None,
         voice_bots: Vec::new(),
+        recording: None,
+        recorded_parts: 0,
     })
 }
 
@@ -1197,12 +1240,15 @@ pub(crate) async fn run_flow(
 ) -> CallSummary {
     let (adopted_bot, adopted_end, adopted_ids) = match adopted {
         Some(adopted) => (
-            Some(adopted.bot),
+            adopted.bot,
             Some(adopted.end),
             Some((adopted.call_id, adopted.linked_call_id)),
         ),
         None => (None, None, None),
     };
+    // A call this PBX placed that runs a flow of the organisation: no bot holds it, and its far end has already
+    // answered, so the flow starts on an answered call whose audio the engine anchors.
+    let answered_on_arrival = adopted_end.is_some() && adopted_bot.is_none();
     let Flight {
         handover,
         number,
@@ -1242,13 +1288,13 @@ pub(crate) async fn run_flow(
     };
     // Claimed before the flow runs, so the capture of a call still in progress can already be read,
     // and so can that of a call whose record fails to be written at its end.
-    match if adopted_bot.is_none() {
+    match if adopted_end.is_none() {
         services
             .history
             .claim(&tenant, sip_call_id, started_at)
             .await
     } else {
-        // A call this PBX placed has no capture to claim by its own Call-ID; the record names its legs.
+        // A placed call has no inbound leg; the originate driver and a trunk's owning node claim the legs they place.
         Ok(true)
     } {
         Ok(true) => {}
@@ -1321,13 +1367,16 @@ pub(crate) async fn run_flow(
             .collect(),
         started_at,
     };
-    let (mut executor, first) =
-        CallExecutor::start(flow, info, services.clock.now(), directory.as_ref());
+    let (mut executor, first) = if answered_on_arrival {
+        CallExecutor::start_answered(flow, info, services.clock.now(), directory.as_ref())
+    } else {
+        CallExecutor::start(flow, info, services.clock.now(), directory.as_ref())
+    };
     let mut calling = Calling {
         control,
         sip_call_id,
         timers: Timers::default(),
-        answered: false,
+        answered: answered_on_arrival,
         answered_at: None,
         bridged: false,
         transferred_to: None,
@@ -1341,7 +1390,7 @@ pub(crate) async fn run_flow(
         ended_as_reported: None,
         hangup_cause: None,
         bot_had_the_last_word: false,
-        anchored: false,
+        anchored: answered_on_arrival,
         dial_answer_reported: false,
         ringing: Vec::new(),
         dialled_at: Vec::new(),
@@ -1369,7 +1418,7 @@ pub(crate) async fn run_flow(
         ims,
         call_facts,
         source_address: handover.call.source_address,
-        final_code: None,
+        final_code: answered_on_arrival.then_some(200),
         unsupported: Vec::new(),
         transfer_permit: None,
         consult: None,
@@ -1869,6 +1918,16 @@ pub(crate) async fn run_flow(
     // A call this PBX placed keeps its own record, written by whatever placed it (see [`run_adopted`]), so
     // what the flow did is handed back instead.
     if let Some(slot) = adopted_end {
+        // A recording the flow made is closed off and handed back with the rest, to be imported once the
+        // call's row exists: the same audio a call that rang in has stored, from the same step.
+        let recorded = calling.close_the_recording();
+        let recorded_parts = recorded.as_ref().map_or(0, |recorded| {
+            u32::try_from(recorded.written.len()).unwrap_or(u32::MAX)
+        });
+        let mut trace = executor.trace().to_vec();
+        if let Some(at) = calling.recording_stopped_by_the_bot {
+            recording_stop::note_the_stop(&mut trace, at);
+        }
         let bot_failure = executor
             .voice_bots()
             .last()
@@ -1882,11 +1941,13 @@ pub(crate) async fn run_flow(
             ended_by: Some(calling.ended_by(&outcome)),
             hangup: calling.hangup_cause.take(),
             outcome,
-            trace: executor.trace().to_vec(),
+            trace,
             legs,
             final_code,
             bot_failure,
             voice_bots: executor.voice_bots().to_vec(),
+            recording: recorded,
+            recorded_parts,
         });
         return CallSummary {
             ending,
@@ -6280,6 +6341,11 @@ impl Calling<'_> {
                 tokio::spawn(forward_reports(reports, self.inputs.clone()))
             }
         };
+        // What the bot may be told the state of is what it may transfer to: the block's own subset, read by the
+        // destinations route off the session.
+        services
+            .voice_sessions
+            .limit_destinations(&token, destinations.clone());
         self.voice = Some(ActiveVoice {
             token: token.clone(),
             forwarding,
@@ -8107,6 +8173,8 @@ impl Calling<'_> {
             destination: siphon_pbx_core::originate::Destination::VoiceBot {
                 bot: bot.clone(),
                 instructions: request.instructions.clone(),
+                // A callback is held as long as a call placed through the API is when nobody says.
+                max_secs: siphon_pbx_core::originate::DEFAULT_CONVERSATION_SECS,
             },
             // A bot's callback carries no label of the caller's.
             external_ref: None,
@@ -8767,7 +8835,7 @@ fn said_to(to: &str) -> String {
 /// **A part that cannot be stored leaves the engine's file where it is.** That follows voicemail: a file
 /// kept is a file somebody can still recover, and a file deleted after a failed insert is audio of a real
 /// conversation that is simply gone. The retention sweep clears what is never claimed.
-async fn import_the_recording(
+pub(crate) async fn import_the_recording(
     call_id: &str,
     tenant: &TenantId,
     recorded: media_intent::Recording,
@@ -10325,6 +10393,9 @@ pub(crate) mod tests {
         sessions: Option<Arc<VoiceSessions>>,
         /// The brief behind each address the engine was told to dial for a bot, in order.
         briefs: Mutex<Vec<SessionBrief>>,
+        /// The destinations each of those bots may be told the state of, read off the session the way the
+        /// destinations route reads them: `None` for every one of the organisation's.
+        destination_scopes: Mutex<Vec<Option<Vec<TransferDestinationName>>>>,
         /// How many voice sessions were open each time the engine was asked to stop a recording: what says the
         /// session of a bot whose transfer went through was kept for the stop rather than closed.
         sessions_open_at_stop: Mutex<Vec<usize>>,
@@ -10359,7 +10430,20 @@ pub(crate) mod tests {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(brief);
+                if let Ok(scope) = sessions.destination_scope(&token, &owner) {
+                    self.destination_scopes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(scope);
+                }
             }
+        }
+
+        fn destination_scopes(&self) -> Vec<Option<Vec<TransferDestinationName>>> {
+            self.destination_scopes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
         }
 
         fn briefs(&self) -> Vec<SessionBrief> {
@@ -10410,6 +10494,7 @@ pub(crate) mod tests {
                 cancelled_dial_reports: Mutex::new(plan.after_cancel.clone().into()),
                 sessions: None,
                 briefs: Mutex::new(Vec::new()),
+                destination_scopes: Mutex::new(Vec::new()),
                 sessions_open_at_stop: Mutex::new(Vec::new()),
                 bridge: plan.bridge.clone().map_or(Ok(()), Err),
                 record_stop: plan.record_stop.clone().map_or(Ok(()), Err),
@@ -12165,6 +12250,16 @@ pub(crate) mod tests {
     }
 
     impl FlowResolver for FakeResolver {
+        fn flow_to_run<'a>(
+            &'a self,
+            _tenant: &'a TenantId,
+            _flow: &'a FlowId,
+            _now: jiff::Timestamp,
+        ) -> crate::resolve::OutboundFlowFuture<'a> {
+            // No test of the call's actor places a call with a flow: those are the placing side's.
+            Box::pin(async move { Ok(None) })
+        }
+
         fn outbound_flow<'a>(
             &'a self,
             _tenant: &'a TenantId,
@@ -16834,6 +16929,8 @@ pub(crate) mod tests {
         bot_addresses: Vec<String>,
         /// What the bot at each of those addresses was told, read from the live session as it would read it.
         briefs: Vec<SessionBrief>,
+        /// The destinations the bot at each of those addresses may be told the state of.
+        destination_scopes: Vec<Option<Vec<TransferDestinationName>>>,
         sessions_open_at_stop: Vec<usize>,
         /// Where each read of the organisation's half of a bot's context asked for a trunk to be found.
         context_asks: Vec<Option<std::net::IpAddr>>,
@@ -17270,6 +17367,7 @@ pub(crate) mod tests {
             call_handling_changes: call_handling.changes(),
             bot_addresses: control.bot_addresses(),
             briefs: control.briefs(),
+            destination_scopes: control.destination_scopes(),
             sessions_open_at_stop: control
                 .sessions_open_at_stop
                 .lock()
@@ -23125,6 +23223,39 @@ pub(crate) mod tests {
         // The control is `a_bot_set_to_organisation_is_told_...`: the same call with no subset is told all three.
     }
 
+    /// The session carries the block's own subset, which is what the destinations route lists from: a block that
+    /// narrows its bot to two destinations lets it read the state of those two, and a block that names none lets
+    /// it read every one (the positive control, in the same test).
+    #[tokio::test(start_paused = true)]
+    async fn the_session_a_voice_block_opens_carries_the_destinations_its_block_allows() {
+        let scope_of = |subset: Option<Vec<TransferDestinationName>>| async move {
+            let mut flow = spoken_menu_flow();
+            for node in &mut flow.nodes {
+                if let Block::VoiceMenu(menu) = &mut node.block {
+                    menu.destinations = subset.clone();
+                }
+            }
+            let mut handover = handover(Some(NUMBER));
+            handover.call.source_address = Some("192.0.2.10".parse().expect("address"));
+            let finished = run_call_with(
+                FakeResolver::new(Lookup::Live(flow)).called_in_from_elsewhere(),
+                handover,
+                bot_reporting("sales"),
+                FakeHistory::default(),
+            )
+            .await;
+            finished.destination_scopes
+        };
+        assert_eq!(
+            scope_of(Some(vec!["billing".into(), "support".into()])).await,
+            vec![Some(vec![
+                TransferDestinationName::from("billing"),
+                TransferDestinationName::from("support")
+            ])]
+        );
+        assert_eq!(scope_of(None).await, vec![None]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_bot_set_to_none_is_told_no_destinations_either() {
         // The context setting governs what a bot is told, and destinations are part of it: `none` reads
@@ -25101,13 +25232,88 @@ pub(crate) mod tests {
     }
 
     fn a_valid_hop() -> FakeResolver {
+        a_hop_for(Some(TenantId::new(ORGANISATION)))
+    }
+
+    /// A ring hop whose address-of-record belongs to `tenant`, or to no organisation this node can name.
+    fn a_hop_for(tenant: Option<TenantId>) -> FakeResolver {
         let mut resolver = FakeResolver::new(Lookup::Live(ring_flow()));
         resolver.hop = Some(crate::resolve::HopVerdict::Ring {
             aor: HOP_AOR.to_owned(),
+            tenant,
             from: siphon_pbx_core::instances::NodeId::parse("node-a").expect("node"),
             contact_host: Some("198.51.100.2".to_owned()),
         });
         resolver
+    }
+
+    /// The phone another node's flow call rings is the organisation's own traffic: its leg is claimed for the
+    /// organisation as the leg is created. A peer on an older release names none, and its call still rings
+    /// (the positive control) and claims nothing, rather than being refused.
+    #[tokio::test]
+    async fn a_ring_hop_claims_the_phone_leg_for_the_organisation_that_owns_the_address() {
+        let leg = |ended| {
+            CallInput::Branch(crate::legs::Branch {
+                leg_id: "leg-1".to_owned(),
+                sip_call_id: "b-leg@example.invalid".to_owned(),
+                target: "sip:202@192.0.2.60:5061;transport=tls".to_owned(),
+                aor: Some(HOP_AOR.to_owned()),
+                ended,
+            })
+        };
+        let answered = || {
+            leg(Some(crate::legs::BranchEnd {
+                outcome: LegOutcome::Answered,
+                code: Some(200),
+                reason: None,
+            }))
+        };
+        let named = run_call_with(
+            a_hop_for(Some(TenantId::new(ORGANISATION))),
+            hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![leg(None), answered()],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let claimed: Vec<(TenantId, String)> = named
+            .claims
+            .iter()
+            .map(|(tenant, call_id, _)| (tenant.clone(), call_id.clone()))
+            .collect();
+        assert_eq!(
+            claimed,
+            vec![(
+                TenantId::new(ORGANISATION),
+                "b-leg@example.invalid".to_owned()
+            )],
+            "the ring leg is claimed once, for the organisation that owns the address"
+        );
+        let unnamed = run_call_with(
+            a_hop_for(None),
+            hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![leg(None), answered()],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(unnamed.claims.is_empty(), "{:?}", unnamed.claims);
+        assert!(
+            unnamed
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Dial(..))),
+            "a hop that names no organisation is still rung: {:?}",
+            unnamed.verbs
+        );
+        assert_eq!(unnamed.summary.final_code, Some(200));
+        assert_eq!(unnamed.hop_legs.len(), 1, "and its leg is still kept");
     }
 
     fn a_phone_on_another_node() -> RingTarget {
@@ -25992,6 +26198,67 @@ pub(crate) mod tests {
         assert_eq!(finished.hop_legs[0].1[0].extension_number, None);
     }
 
+    /// The carrier leg an owning node places for another node's call is the organisation's traffic, named
+    /// by the hop, and is claimed for it as the leg is created: a claim reaches back only a minute, so a
+    /// late one would leave the carrier exchange showing as no organisation's. A leg's later events (it
+    /// ending) claim nothing more.
+    #[tokio::test]
+    async fn the_carrier_leg_of_a_trunk_hop_is_claimed_for_the_organisation_the_hop_names() {
+        let leg = |ended| {
+            CallInput::Branch(crate::legs::Branch {
+                leg_id: "leg-1".to_owned(),
+                sip_call_id: "carrier-leg@example.invalid".to_owned(),
+                target: "sip:+15550100@carrier.test:5060".to_owned(),
+                aor: None,
+                ended,
+            })
+        };
+        let finished = run_call_with(
+            a_valid_trunk_hop(None),
+            trunk_hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                branches: vec![
+                    leg(None),
+                    leg(Some(crate::legs::BranchEnd {
+                        outcome: LegOutcome::Answered,
+                        code: Some(200),
+                        reason: None,
+                    })),
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let claimed: Vec<(TenantId, String)> = finished
+            .claims
+            .iter()
+            .map(|(tenant, call_id, _)| (tenant.clone(), call_id.clone()))
+            .collect();
+        assert_eq!(
+            claimed,
+            vec![(
+                TenantId::new(ORGANISATION),
+                "carrier-leg@example.invalid".to_owned()
+            )],
+            "the carrier leg is claimed once, for the organisation the hop names"
+        );
+        // The control: the hop's own Call-ID is the calling node's leg, claimed by the calling node, and a
+        // hop that places no leg claims nothing.
+        let none = run_call_with(
+            a_valid_trunk_hop(None),
+            trunk_hop_handover(),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(none.claims.is_empty(), "{:?}", none.claims);
+    }
+
     /// The carrier's own refusal is relayed back as the hop's final response, so the calling node's hunt
     /// moves on; a busy as `486`.
     #[tokio::test]
@@ -26413,7 +26680,7 @@ pub(crate) mod tests {
             record.trace.iter().any(|entry| matches!(
                 &entry.step,
                 siphon_pbx_flow::executor::Step::Left { port, reason }
-                    if port.as_str() == port::UNAVAILABLE && reason.contains("did not report")
+                    if port.as_str() == port::UNAVAILABLE && reason.contains("reached its")
             )),
             "{:#?}",
             record.trace
@@ -26776,6 +27043,7 @@ pub(crate) mod tests {
             siphon_pbx_core::originate::Destination::VoiceBot {
                 bot: siphon_pbx_core::VoiceBotId::new(BOT_ID),
                 instructions: "Call them back about the order.".to_owned(),
+                max_secs: siphon_pbx_core::originate::DEFAULT_CONVERSATION_SECS,
             }
         );
         let record = finished.records.first().expect("the call was recorded");

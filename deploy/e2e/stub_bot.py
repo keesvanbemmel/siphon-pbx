@@ -460,6 +460,14 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
                 arguments.pbx, f"/voice/sessions/{token}", arguments.other_secret, None
             )
             seen["other_secret_status"] = other
+        # With `--destinations`: the state of the destinations the block allows, read the way a bot decides
+        # where to hand the caller on. Recorded beside the brief, from the same session and the same node.
+        if getattr(arguments, "destinations", False):
+            status, body = call_pbx(
+                arguments.pbx, f"/voice/sessions/{token}/destinations", arguments.secret, None
+            )
+            seen["destinations_status"] = status
+            seen["destinations"] = body
 
     kind = (seen.get("brief") or {}).get("kind", "call")
     with SESSIONS_LOCK:
@@ -635,6 +643,14 @@ def serve_one_call(connection: socket.socket, arguments: argparse.Namespace) -> 
     # Report, then stop speaking, then close — in that order and never the other way round. A socket that
     # closes before the report lands is a bot that went away without answering, which is exactly how the
     # PBX reads it, and the flow would take its unavailable port instead of the decision.
+    if getattr(arguments, "no_report", False):
+        # A bot that is still talking when the PBX ends the conversation: it never reports, and what is read
+        # is whether the engine closes the socket, which is the PBX cutting the call at its limit.
+        seen["report"] = None
+        seen["closed_by_engine"] = wait_for_close(connection, arguments.close_wait_secs, seen)
+        speaking.clear()
+        voice.join(timeout=2)
+        return seen
     if arguments.fail:
         report = {"outcome": "failed", "reason": "the stub bot was told to fail"}
     elif arguments.finish:
@@ -674,6 +690,11 @@ def main() -> int:
     )
     parser.add_argument("--report", default="sales", help="the option to report")
     parser.add_argument("--finish", action="store_true", help="finish without naming an option")
+    parser.add_argument(
+        "--no-report",
+        action="store_true",
+        help="never report: keep talking until the PBX closes the socket at the conversation's limit",
+    )
     parser.add_argument("--fail", action="store_true", help="report that the call cannot be served")
     parser.add_argument("--listen-secs", type=float, default=2.0)
     parser.add_argument("--linger-secs", type=float, default=1.0)
@@ -747,6 +768,12 @@ def main() -> int:
         action="store_true",
         help="once a cold transfer has gone through and the socket has closed, wait, then stop the recording "
         "on the same token and try a report on it (answered as a dead session)",
+    )
+    parser.add_argument(
+        "--destinations",
+        action="store_true",
+        help="read the state of the destinations the block allows after the brief "
+        "(GET /voice/sessions/{token}/destinations)",
     )
     parser.add_argument("--after-transfer-wait-secs", type=float, default=2.0)
     parser.add_argument("--result", default="", help="a file to write what the bot saw into")

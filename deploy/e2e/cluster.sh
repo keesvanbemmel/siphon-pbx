@@ -36,7 +36,15 @@
 #       node                             fetches its brief from and posts its report to the SECOND node's
 #                                        address: the second node hands both to the first, which holds the
 #                                        session, and the call leaves the bot's block by the option the bot
-#                                        chose. Asserted on the call record and its path.
+#                                        chose. Asserted on the call record and its path. The bot also
+#                                        reads the state of its one destination (an extension of the second
+#                                        node) through the second node: available, and not partial. An
+#                                        extension on a call on the other node reading busy is covered by
+#                                        the API tests, not here.
+#   V2  202 on the other node's     a call to 202 held on the SECOND node; a bot on the first node reads its
+#       call reads busy                  destinations and 202 is busy, not partial; after the call ends the
+#                                        same read is available (the control). Flow side: covered by the
+#                                        resolver test, not here.
 #   Q1  one queue, callers on both   a queue of one agent (202, on the second node) with a caller waiting on each
 #       nodes                            node: the agent's phone, which refuses every ring so the queue keeps
 #                                        offering, never has two INVITEs open at once, and was rung more than
@@ -769,6 +777,44 @@ printf '   (first engine: caller in %s, to the second node %s; second engine: fr
 [ "${across_in:-0}" -gt 0 ] || fail "the second node's engine received nothing from the first: $second_legs"
 [ "${phone_out:-0}" -gt 0 ] || fail "the second node's engine carried nothing to 202: $second_legs"
 
+uri_encoded() { jq -rn --arg value "$1" '$value | @uri'; }
+# captured <api_call or operator_call> <captures path> <call id> <jq condition over the SIP texts captured for
+# the call>: waits until what that caller reads of the exchange satisfies the condition.
+captured() {
+  local caller="$1" path="$2" call_id="$3" condition="$4"
+  for _ in $(seq 30); do
+    if "$caller" GET "$path/exchange?id=$(uri_encoded "$call_id")" |
+      jq -e "[.packets[].text // empty] | $condition" >/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  fail "the capture of $call_id at $path does not satisfy: $condition"
+}
+# office_status <path>: the HTTP status the organisation's administrator gets for a GET of the path.
+office_status() {
+  curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$office_cookies" \
+    --resolve "office.test:$port:$first_address" "http://office.test:$port/api/v1$1"
+}
+
+# The phone rung through the second node is the organisation's traffic, and its leg is claimed on the second
+# node as the hop creates it: the record lists every leg the call placed, the first node's to the second and
+# the second node's to the phone, and the organisation reads the whole exchange of each. (The second
+# organisation's refusal on the same Call-IDs is asserted in A5, once it exists.)
+b1_record=""
+for _ in $(seq 45); do
+  b1_record="$(api_call GET "/calls?call_id=$(uri_encoded "$call_id")" | jq -c '.[0] // empty')"
+  [ -n "$b1_record" ] && [ "$(jq '[.legs[].sip_call_id] | unique | length' <<<"$b1_record")" -ge 2 ] && break
+  sleep 1
+done
+[ -n "$b1_record" ] && [ "$(jq '[.legs[].sip_call_id] | unique | length' <<<"$b1_record")" -ge 2 ] ||
+  fail "B1's record does not hold both the first node's leg and the second node's: $b1_record"
+b1_legs="$(jq -r '[.legs[].sip_call_id] | unique | .[]' <<<"$b1_record")"
+for leg in $b1_legs; do
+  captured api_call /captures "$leg" 'any(startswith("INVITE "))'
+done
+printf '   (the organisation reads the capture of %s legs of the call)\n' "$(wc -w <<<"$b1_legs")"
+
 step "B2: a number of the first node rings a group of 201 and 202; 202 answers through the second node, 201 is CANCELled"
 api_call POST /trunks/numbers '{"from": "+15550111"}' >/dev/null || fail "+15550111 was not added to the organisation's numbers"
 flow="$(api_call POST /flows '{"name": "Both nodes"}' | jq -r .id)"
@@ -1276,6 +1322,108 @@ grep -qx "ok $second_address" <<<"$seen" ||
 
 step "a call out through a trunk another node registers leaves from that node: passed"
 
+# ── A5: the capture of a call placed through a trunk another node registers ─────────────────────────────────
+
+step "A5: a call placed with the organisation's token through the owner of a trunk is captured whole, for the organisation"
+# The call has two Call-IDs the organisation never sent itself: the leg the second node places to the first
+# (the call's own Call-ID, the leg the record lists first) and the leg the first node places to the carrier.
+# Both are claimed for the organisation as they are created, so the organisation reads each exchange whole, the
+# call detail shows no inbound leg (nothing arrived), and the carrier exchange is the organisation's in the
+# operator's list rather than nobody's. This carrier challenges the INVITE and answers the retry 486, so the
+# ladder asserted is what it really sends: no 100, 180 or 200, and no BYE.
+set_via_owner true
+capture_token="$(api_call POST /tokens '{"name": "Capture check", "scopes": ["calls:originate"]}' | jq -r .token)"
+[ -n "$capture_token" ] && [ "$capture_token" != null ] || fail "no token that may place calls was issued"
+# token_call <address> <method> <path> [json body]: as a backend with the token, no cookie.
+token_call() {
+  local address="$1" method="$2" path="$3" body="${4:-}"
+  local arguments=(--silent --show-error --resolve "office.test:$port:$address" --request "$method"
+    --header "authorization: Bearer $capture_token" --write-out '\n%{http_code}')
+  if [ -n "$body" ]; then
+    arguments+=(--header "content-type: application/json" --data "$body")
+  fi
+  curl "${arguments[@]}" "http://office.test:$port/api/v1$path"
+}
+reply="$(token_call "$second_address" POST /calls "$(jq -cn --arg bot "$placed_bot" \
+  '{to: "+15550188", destination: {voice_bot: $bot, instructions: "Say hello."}}')")"
+[ "$(tail -n 1 <<<"$reply")" = 202 ] || fail "the call placed with the token was not accepted: $reply"
+capture_call="$(head -n 1 <<<"$reply" | jq -r .id)"
+# Ended, with the first node's leg to the carrier appended to the second node's record.
+capture_record=""
+for _ in $(seq 60); do
+  capture_record="$(token_call "$second_address" GET "/calls/$capture_call" | head -n 1)"
+  jq -e '.state == "ended" and (.legs | length) >= 2' <<<"$capture_record" >/dev/null 2>&1 && break
+  sleep 1
+done
+jq -e '.state == "ended" and .origin == "api" and (.legs | length) == 2
+  and ([.legs[].sip_call_id] | unique | length) == 2 and any(.legs[]; .sip_call_id == $hop)' \
+  --arg hop "$(jq -r .sip_call_id <<<"$capture_record")" <<<"$capture_record" >/dev/null ||
+  fail "the placed call's record does not hold two legs under two Call-IDs, the hop's and the carrier's: $capture_record"
+hop_call_id="$(jq -r .sip_call_id <<<"$capture_record")"
+carrier_call_id="$(jq -r --arg hop "$hop_call_id" '.legs[] | select(.sip_call_id != $hop) | .sip_call_id' <<<"$capture_record")"
+[ -n "$carrier_call_id" ] || fail "the placed call's record names no leg to the carrier: $capture_record"
+printf '   (hop leg %s, carrier leg %s)\n' "$hop_call_id" "$carrier_call_id"
+# No inbound leg: the call detail, read as the organisation's administrator, is a call this PBX placed (the web
+# console shows no leg it did not place) and lists each Call-ID once.
+api_call GET "/calls?call_id=$(uri_encoded "$hop_call_id")" |
+  jq -e --arg hop "$hop_call_id" --arg carrier "$carrier_call_id" 'length == 1 and .[0].origin == "api"
+    and ([.[0].legs[].sip_call_id] | sort) == ([$hop, $carrier] | sort)' >/dev/null ||
+  fail "the organisation's call detail is not the placed call with its two legs"
+
+# The organisation reads the whole of each exchange.
+exchange_path() { printf '/captures/exchange?id=%s' "$(uri_encoded "$1")"; }
+captured api_call /captures "$hop_call_id" \
+  'any(startswith("INVITE ")) and any(startswith("SIP/2.0 486")) and any(startswith("ACK ")) and (map(startswith("BYE ")) | any | not)'
+captured api_call /captures "$carrier_call_id" \
+  '([.[] | select(startswith("INVITE "))] | length) >= 2 and any(startswith("SIP/2.0 401")) and any(startswith("SIP/2.0 486")) and any(startswith("ACK ")) and (map(startswith("BYE ")) | any | not)'
+# The list counts what the details show, for each Call-ID, read by the organisation; and the operator's list
+# names the organisation on the carrier exchange, which used to read as nobody's.
+detail_total=0
+for leg in "$hop_call_id" "$carrier_call_id"; do
+  detail="$(api_call GET "$(exchange_path "$leg")" | jq '.packets | length')"
+  listed="$(api_call GET '/captures?kind=call&hours=1&limit=1000' |
+    jq --arg id "$leg" '[.[] | select(.call_id == $id)][0].packets // 0')"
+  [ "$detail" -gt 0 ] && [ "$detail" = "$listed" ] ||
+    fail "the list counts $listed SIP packets for $leg and the detail shows $detail"
+  detail_total=$((detail_total + detail))
+  operator_call GET '/operator/captures?kind=call&hours=1&limit=1000' |
+    jq -e --arg id "$leg" '[.[] | select(.call_id == $id)][0] | .packets == '"$detail"'
+      and .attributed.organisation == "Example Office"' >/dev/null ||
+    fail "the operator's list does not name the organisation on $leg with the packets the detail shows ($detail)"
+done
+printf '   (the organisation reads %s SIP packets over both legs)\n' "$detail_total"
+
+# The control: another organisation reads nothing of either Call-ID, though the first organisation reads both.
+rival_cookies="$work/rival-cookies"
+rival="$(operator_call POST /operator/organisations \
+  '{"name": "Rival Office", "time_zone": "Europe/Amsterdam", "dialling_plan": {"country_code": "1", "national_prefix": "1", "international_prefix": "011", "emergency_numbers": ["911"]}}' | jq -r .id)"
+[ -n "$rival" ] && [ "$rival" != null ] || fail "the second organisation was not created"
+operator_call POST "/operator/organisations/$rival/hostnames" '{"hostname": "rival.test"}' >/dev/null
+link="$(operator_call POST "/operator/organisations/$rival/invite" '{"email": "rival@example.com"}' | jq -r .link)"
+request "$first_address" rival.test "$rival_cookies" POST /setup "$(jq -cn --arg invite "${link##*invite=}" '{invite: $invite, setup: {
+  organisation: {name: "Rival Office", time_zone: "Europe/Amsterdam"},
+  administrator: {name: "Jo Rival", password: "correct horse battery staple"}, extensions: null}}')" >/dev/null ||
+  fail "the second organisation's administrator could not be set up"
+rival_status() {
+  curl --silent --output /dev/null --write-out '%{http_code}' --cookie "$rival_cookies" \
+    --resolve "rival.test:$port:$first_address" "http://rival.test:$port/api/v1$1"
+}
+for leg in "$hop_call_id" "$carrier_call_id" $b1_legs; do
+  [ "$(rival_status "$(exchange_path "$leg")")" = 404 ] ||
+    fail "another organisation could read the capture of $leg"
+  request "$first_address" rival.test "$rival_cookies" GET "/calls?call_id=$(uri_encoded "$leg")" |
+    jq -e 'length == 0' >/dev/null || fail "another organisation was shown the call with Call-ID $leg"
+  [ "$(office_status "$(exchange_path "$leg")")" = 200 ] ||
+    fail "the control failed: the organisation itself cannot read the capture of $leg"
+done
+request "$first_address" rival.test "$rival_cookies" GET '/captures?kind=call&hours=1&limit=1000' |
+  jq -e --arg hop "$hop_call_id" --arg carrier "$carrier_call_id" \
+    'all(.[]; .call_id != $hop and .call_id != $carrier)' >/dev/null ||
+  fail "another organisation's capture list shows the placed call's exchanges"
+set_via_owner false
+
+step "a call placed through a trunk another node registers is captured whole for its organisation: passed"
+
 # ── V1: a voice bot's requests reaching the node that does not hold its session ──────────────────────────
 
 step "V1: a call on the first node hands the caller to a bot, which asks the second node for everything"
@@ -1288,6 +1436,10 @@ bot_id="$(api_call POST /voice-bots "$(jq -cn --arg endpoint "ws://$bot_address:
   --arg secret "$bot_secret" '{name: "Assistant", endpoint: $endpoint, secret: $secret}')" | jq -r .id)"
 [ -n "$bot_id" ] && [ "$bot_id" != null ] || fail "the voice bot was not configured"
 api_call POST /trunks/numbers '{"from": "+15550112"}' >/dev/null || fail "+15550112 was not added to the organisation's numbers"
+# One destination, the extension registered on the second node, for the bot to read the state of.
+api_call PUT /settings/transfer-destinations '{"destinations": [{"name": "desk", "description": "The second desk",
+  "target": {"extension": "202"}, "modes": ["cold"]}], "allow_any_number": false}' |
+  jq -e '.destinations | length == 1' >/dev/null || fail "the transfer destination for the bot was not set"
 voice_flow="$(api_call POST /flows '{"name": "Spoken menu"}' | jq -r .id)"
 api_call PUT "/flows/$voice_flow/draft" "$(jq -cn --arg bot "$bot_id" '{revision: 1, flow: {
   name: "Spoken menu",
@@ -1316,7 +1468,7 @@ api_call POST "/flows/$voice_flow/publish" '{"revision": 2}' | jq -e '.result ==
 bot_container="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
   python /scenarios/stub_bot.py --host "$bot_address" --port "$bot_port" \
   --pbx "http://$second_address:$port" --secret "$bot_secret" \
-  --report support --listen-secs 3 --linger-secs 1 --calls 1)"
+  --report support --destinations --listen-secs 3 --linger-secs 1 --calls 1)"
 phone_containers+=("$bot_container")
 listening=""
 for _ in $(seq 40); do
@@ -1345,6 +1497,12 @@ jq -e --arg node "$first_node" '(.target | test("[?&]session=[0-9a-f]+[.]" + $no
   and .brief_status == 200 and .report_status == 204
   and (.brief.options | map(.option)) == ["sales", "support"]' <<<"$seen" >/dev/null ||
   fail "the bot's requests to the second node were not served from the first node's session: $seen"
+# The state of its destinations, read from the second node too: handed to the first, which holds the session,
+# and answered from the registrations in the database and the cluster-wide busy view. 202 is registered and
+# on no call, so it reads available; nothing is in it but the name, the kind and the state.
+jq -e '.destinations_status == 200 and .destinations.partial == false
+  and .destinations.destinations == [{name: "desk", kind: "extension", state: "available"}]' <<<"$seen" >/dev/null ||
+  fail "the bot's read of its destinations through the second node was not served from the first node's session: $seen"
 # The call is the first node's, and it left the bot's block by the option the bot reported to the second.
 record=""
 for _ in $(seq 20); do
@@ -1361,6 +1519,80 @@ printf '   (the bot asked the second node; the call on the first left by %s)\n' 
   "$(jq -r '[.trace[] | select(.node == "ask" and .step == "left")][0].port' <<<"$record")"
 
 step "a voice bot is served whichever node it asks: passed"
+
+# ── V2: an extension on a call the OTHER node carries reads busy to a bot ────────────────────────────────
+
+step "V2: 202 is on a call the second node carries; a bot on the first node reads it busy, and available once the call ends"
+# bot_reads_destinations <label> <sipp port>: one call to the spoken menu on the first node, whose stub bot reads
+# the state of its destinations through the second node; prints what the bot saw. The positive control is the
+# same read with nothing held.
+bot_reads_destinations() {
+  local label="$1" sipp_port="$2" container seen cid="cluster-$1-$(date +%s%N)@example.invalid"
+  container="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+    python /scenarios/stub_bot.py --host "$bot_address" --port "$bot_port" \
+    --pbx "http://$second_address:$port" --secret "$bot_secret" \
+    --report support --destinations --listen-secs 3 --linger-secs 1 --calls 1)"
+  phone_containers+=("$container")
+  local up=""
+  for _ in $(seq 40); do
+    [ "$(docker logs "$container" 2>&1 | grep -c "is listening on" || true)" -ge 1 ] && up=1 && break
+    sleep 0.25
+  done
+  [ -n "$up" ] || fail "the stub bot of $label did not start listening"
+  sipp -sf /scenarios/invite_voice_bot_uac.xml -i "$first_address" -p "$sipp_port" -mi "$first_address" \
+    -mp "$((sipp_port + 1000))" -s +15550112 -cid_str "$cid" -m 1 -timeout 60s \
+    -timeout_error "$first_address:5060" >"$work/sipp-$label.log" 2>&1 || {
+    tail -n 40 "$work/sipp-$label.log" >&2
+    docker logs "$container" 2>&1 | tail -n 20 >&2
+    fail "the call to the spoken menu of $label did not complete"
+  }
+  timeout 30 docker wait "$container" >/dev/null 2>&1 || true
+  seen="$(docker logs "$container" 2>&1 | sed -n 's/^served: //p' | tail -n 1)"
+  [ -n "$seen" ] || fail "the stub bot of $label said nothing about the call it served"
+  printf '%s' "$seen"
+}
+# The held call: the second node runs its flow and rings 202 on its own registration, so the first node, where
+# the bot's session is, knows of it only through the cluster fan-out.
+held_phone="$(sipp_detached -sf /scenarios/phone_answers_ended_uas.xml \
+  -i "$second_address" -p 5081 -mi "$second_address" -mp 6081 -m 1 -timeout 120s)"
+held_call="cluster-v2-held-$(date +%s%N)@example.invalid"
+held_caller="$(sipp_detached -sf /scenarios/invite_ring_answered_held_uac.xml \
+  -i "$second_address" -p 5089 -mi "$second_address" -mp 6089 \
+  -s +15550114 -cid_str "$held_call" -m 1 -timeout 100s -timeout_error "$second_address:5060")"
+listed=""
+for _ in $(seq 80); do
+  listed="$(request "$first_address" office.test "$office_cookies" GET /calls/live |
+    jq -c --arg id "$held_call" --arg node "$second_node" \
+      'first(.calls[] | select(.id == $id and .node == $node and .connected_to == "202")) // empty')"
+  [ -n "$listed" ] && break
+  sleep 0.5
+done
+[ -n "$listed" ] || {
+  docker logs "$held_caller" 2>&1 | tail -n 30 >&2 || true
+  fail "the second node's call to 202 was not listed as connected"
+}
+seen="$(bot_reads_destinations v2-busy 5095)"
+jq -e '.destinations_status == 200 and .destinations.partial == false
+  and .destinations.destinations == [{name: "desk", kind: "extension", state: "busy"}]' <<<"$seen" >/dev/null ||
+  fail "202 is on a call the second node carries, and the bot on the first node read: $seen"
+request "$first_address" office.test "$office_cookies" POST \
+  "/calls/live/$(jq -rn --arg value "$held_call" '$value | @uri')/hang-up" >/dev/null ||
+  fail "the second node's held call was not ended through the first node"
+[ "$(timeout 60 docker wait "$held_caller" 2>/dev/null || echo "did not finish")" = 0 ] ||
+  fail "the held caller on the second node was not sent a BYE"
+phone_passed "$held_phone" "202 is sent a BYE when its call on the second node is ended"
+# The positive control: the same read once the call is over is available, so busy was the call and not a
+# destination that always reads so.
+for _ in $(seq 20); do
+  request "$first_address" office.test "$office_cookies" GET /calls/live |
+    jq -e --arg id "$held_call" '[.calls[] | select(.id == $id)] | length == 0' >/dev/null && break
+  sleep 0.5
+done
+seen="$(bot_reads_destinations v2-free 5097)"
+jq -e '.destinations_status == 200
+  and .destinations.destinations == [{name: "desk", kind: "extension", state: "available"}]' <<<"$seen" >/dev/null ||
+  fail "202 is on no call, and the bot on the first node read: $seen"
+step "a bot reads an extension on the other node's call as busy, and free after it: passed"
 
 # ── T1: a siphon-sip killed outright clears the trunk binding it left, when it restarts ──────────────────
 

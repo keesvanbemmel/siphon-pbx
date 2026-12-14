@@ -6,8 +6,96 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.14] - 2026-12-14
+
+### Not in this release
+
+- Queue ownership across nodes (#560): the FIFO order and the announced positions of callers on different nodes stay per node.
+- A bot transfer into a queue with breakout (#552).
+- A desk phone's blind transfer to an extension bound to a Teams user (#571): declined at once, as before.
+- A call placed through the API to an extension bound to a Teams user (#572): refused, as before.
+
+### Changed
+
+- **siphon-sip 1.23.3.** Reads the gateway `listener` the Teams rows now carry, so calls toward Teams and their ACK and
+  BYE leave from the Teams listener on a host-namespace deploy. On a cluster, a registration whose holding node is
+  gone is now taken over once its hold has run out, rather than only after a lookup failed.
+
+### Added
+
+- **The operator API can make an organisation's default flow name the operator's bot.** `POST
+  /operator/organisations/{id}/default-flow` takes an optional body `{"voice_bot": "operator"}`; without it
+  nothing changes. The new `PUT` on the same path (`flows:write`) amends an existing default flow the same way,
+  or back with `null`: a new version of the live flow with only the bot of its voice block changed, 200 and no
+  version when it already says it, 404 without a default flow, 409 `no_voice_block` when the block is gone and
+  409 `no_deployment_voice_bot` while the deployment has no bot. This lets an integrator add an organisation bot
+  for placed calls without silently moving that organisation's inbound calls to it. A default flow that names a
+  bot is no longer the plain default, so the operator's update of default flows leaves it alone (#547).
+- **The web interface can be served under a path a trusted proxy gives it.** A request from the trusted proxy
+  (its network and its secret, as for its sign-in) that carries `X-Forwarded-Prefix: /pbx` gets the page with
+  `<base href="/pbx/">`, and the interface resolves every API call, link, download, route and deep link against
+  that base, so one siphon-pbx can sit under `/pbx/` locally and `/api/cores/{id}/pbx/` in a cloud. A `Location`
+  the server sends for a path of its own goes under the prefix. The header is ignored from anywhere else, and from
+  the proxy a value that is not a plain path (no leading `/`, a `//`, `..`, `?`, `#`, `\`, `%`, a space or control
+  character, over 256 bytes, or given twice) is a 400. Only that page's policy says `base-uri 'self'` in place of
+  `'none'`, which a browser needs to honour a `<base>`; no other part of the policy changes. Without the header
+  nothing changes: the page is served for `/` as before.
+  The identity-provider redirect URI (what the operator registers at the provider), the invite, join and view
+  links and the phone provisioning link carry the prefix as well, and a sign-in keeps the prefix it started
+  with (migration 0156) so the token request repeats the same redirect URI. The page is sent with
+  `Vary: X-Forwarded-Prefix`. Limitation: the `__Host-` session cookie has `Path=/`, so two consoles under
+  different prefixes on one host share it and one sign-in replaces the other. The voicemail email link and the
+  first-start setup link have no request to take the prefix from and stay at the root.
+- **`SIPHON_PBX_FRAME_ANCESTORS` accepts the keyword `'self'`.** Alone or next to origins, it goes into
+  `frame-ancestors` as the keyword, for a page that frames the interface from the origin the browser sees it on.
+- **A voice bot can read whether its destinations can be reached, and a queue's live state.**
+  `GET /voice/sessions/{token}/destinations`, authenticated like a transfer, lists each destination the bot's voice
+  block allows with its state: an extension is `available`, `busy` or `unavailable`, a ring group is how many members
+  are available of its size, a number is `unknown`, and a queue is `waiting`, `agents_available`,
+  `longest_wait_secs` and `expected_wait_secs` (`null` for now; no estimate yet). No phone, address or caller is in
+  it. Busy is cluster-wide and is the same answer the Extension status block gives in a flow, which now also reads an
+  extension on a call another node carries as busy. Queue counts are summed over every node over a signed
+  node-to-node route, and `partial` says when a live node could not be asked. Queue order across nodes is still per
+  node until the queue ownership fix (#560). Closes #550 and #551.
+
 ### Fixed
 
+- **The "acting as" banner no longer lands in the flow editor's block palette.** It was a bare child of the editor grid and got auto-placed into the 220px palette cell; it now has its own full-width row under the editor head (the grace banner too), so the text, countdown and Leave stay on one line and the palette stays whole.
+- **The SIP capture of a call placed through the API is complete for its organisation, and the call detail no longer
+  invents an inbound leg.** A placed call's own Call-ID is the leg this PBX placed, and the carrier leg a trunk's
+  owning node places for it (`outbound_via_owner`) has a Call-ID of its own; neither was claimed for the
+  organisation, so the organisation read two packets of the call and the carrier exchange showed as no
+  organisation's. The originate driver now claims each leg it places as it is created (a claim reaches back only a
+  minute), and the owning node claims the carrier leg of a hop call out for the organisation the hop names. The
+  call detail of a call placed by this PBX (`origin` `api`) lists the legs it placed and no inbound leg, so no
+  Call-ID appears twice. The node that rings a phone for another node's call claims that leg too, for the
+  organisation that has the domain of the address rung (read on that node, so the hop header is unchanged and
+  a node of an older release still accepts it); an address in no organisation's domain is rung as before and
+  not claimed.
+- **A call placed through the API can run a flow when the number answers.** `destination.flow` names one of the
+  organisation's published flows that starts with the outbound block, for example an announcement, then a
+  recording, then a voice bot. The call is pinned to the flow's live version when it is placed, and its record names
+  that flow and version. The flow's own voice block carries the bot and its maximum conversation, so `instructions` and
+  `max_secs` beside a `flow` are 422. Another organisation's or a missing flow is 404, one never published is 409
+  `not_published`, an inbound flow is 422.
+- **A conversation with a voice bot can be set up to four hours.** A voice block's `max_secs` in a flow and
+  `destination.max_secs` on a call placed through the API (only beside `voice_bot`) share one rule: 1 to 14400
+  seconds. A call placed through the API with none keeps 600, and a flow's blocks keep whatever they were saved with
+  (600 was their ceiling). A value outside the range
+  is 422 on the API and a validation error in a flow. Flows already published with 600 or less are unchanged.
+- **A bot call cut at its limit no longer reports that the bot "did not report".** The voice block's time is the
+  longest the conversation may last, counted from the answer, and a bot still talking when it passes is cut; the
+  flow error and the call's trace now say `the conversation reached its N s limit`. The port it leaves by is still
+  `unavailable`, so no flow changes route. The console's hint on the voice block says the same ("Longest
+  conversation").
+- **Calls toward Teams, with their ACK and BYE, leave from the Teams listener on a host-namespace deploy.** The
+  phones' TLS hop there binds a port of its own and advertises the public address on 5061, which makes it
+  siphon-sip's default TLS identity, so a B-leg dialled to Microsoft (a queue's offer, a ring group, a forward)
+  could present the Contact and Via of the phones, which Microsoft
+  refuses. The Teams gateway rows now carry `listener`, the Teams listener as bound (the value of
+  `probe_listener`), which pins every call of the group, and the ACK and BYE of its dialogs, to it. The Teams
+  end-to-end now runs with the hop on a port of its own and checks the Via, Contact and certificate of every
+  request toward Microsoft for each of those calls.
 - **A queue with callers on both nodes of a cluster no longer rings one agent twice, keeps ringing an agent who is
   on a call on the other node, or skips the agent's wrap-up.** Each node runs its own queue engine for a queue and
   they shared nothing, so both offered the same free agent (the phone got two INVITEs), an agent talking to a
@@ -17,6 +105,14 @@ All notable changes to siphon-pbx are documented here. The format follows
   has expired; the same row holds an agent for the queue's wrap-up across nodes. If a node cannot be asked, the
   offer goes ahead and the claim is the guard. **First come, first served order and announced positions still
   hold per node only**, and wait for the queue ownership fix in 1.0.15 (#560). Dynamic queue login is unchanged.
+- **A node that stopped answering no longer slows every queue offer by 3 seconds.** The cluster-wide busy check
+  before an offer waits up to 3 seconds for each other node, and while a node was still a live member but not
+  answering, every offer and every retry of every waiting caller paid that. A node that failed to answer (timeout,
+  connection error, refusal, unreadable answer) is now left unasked by the queues for 15 seconds, still named as
+  unreachable, and asked again the moment the window passes; one that answers is never skipped. The offer claim
+  remains the guard against ringing an agent twice. The live calls list still asks every node.
+- **Upgrading to 1.0.14 adds migration 0155** (`queue_agent_claims`, expanding): it runs when siphon-pbx starts, and
+  needs nothing done beforehand.
 
 ## [1.0.13] - 2026-12-11
 
@@ -34,11 +130,9 @@ All notable changes to siphon-pbx are documented here. The format follows
   now carry `probe_listener`, the Teams listener the rendered file binds, so the probe leaves from it and
   advertises the FQDN whatever the other listeners advertise. Needs a siphon-sip that reads `probe_listener` on
   gateway source rows (1.23.1). The Teams end-to-end's fake Microsoft now checks the probe's Contact and Via
-  host, which the certificate check alone did not; the render of the hop beside the Teams listener is covered
-  by unit tests, and the end-to-end with the hop on a port of its own comes with 1.0.14. **Teams on a
-  host-namespace deploy is not fully fixed by this release:** a call toward Teams that finds no probe connection
-  up, and the ACK and BYE of every call, still leave with the phones' TLS identity until siphon-sip 1.23.2, which
-  1.0.14 pins.
+  host, which the certificate check alone did not. **Corrected note: on a host-namespace deploy this release does
+  not fully fix Teams.** A call toward Teams can still leave with the phones' TLS identity (seen on a queue's
+  offer to a Teams-bound agent), as can the ACK and BYE of calls toward Teams, until 1.0.14; the probe is fixed.
 - **An operator's password sign-in no longer leaves the console on the sign-in page.** Since 1.0.9 an operator's
   signed-in answer carries `second_factor` (where the session stands), and the console read any `second_factor` as a
   request for a code: the session was open, but the form stayed up, still showing "Your session ended" from before.

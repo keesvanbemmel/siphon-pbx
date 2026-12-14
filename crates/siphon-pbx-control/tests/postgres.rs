@@ -5415,6 +5415,27 @@ async fn a_phone_on_another_node_is_rung_with_a_hop_that_node_accepts_only_from_
             .expect("verdict"),
         HopVerdict::Ring {
             aor: "sip:202@office.test:5061".to_owned(),
+            tenant: Some(tenant.clone()),
+            from: node_a.clone(),
+            contact_host: Some("198.51.100.3".to_owned()),
+        }
+    );
+    // The control: an address in a domain no organisation has is still a ring, naming no organisation.
+    let elsewhere = siphon_pbx_core::cluster_hop::mint_extension(
+        &HopKey::derive(&MasterKey::new([5; 32])),
+        &node_a,
+        "sip:202@elsewhere.test",
+        now().as_second(),
+    )
+    .expect("minted");
+    assert_eq!(
+        resolver_b
+            .classify_hop(&elsewhere, from_a, now())
+            .await
+            .expect("verdict"),
+        HopVerdict::Ring {
+            aor: "sip:202@elsewhere.test".to_owned(),
+            tenant: None,
             from: node_a.clone(),
             contact_host: Some("198.51.100.3".to_owned()),
         }
@@ -7116,6 +7137,96 @@ async fn an_ims_line_dials_out_through_its_extensions_own_outbound_flow() {
     .await
     .expect("set");
     enters_flow(&resolve().await, &tenant, &own_flow);
+    test.finish().await.expect("cleanup");
+}
+
+/// **The directory a call's flow runs against reads an extension on a call another node carries as busy.**
+///
+/// The resolver is given the cluster's busy answer, the one the queues and the voice bot's destination state
+/// read, so an Extension status block in a flow sees the same state. The same resolver without it reads the
+/// registered extension as available (the positive control, in the same test), and an extension the cluster
+/// calls busy but that nobody registered is not made busy by it.
+#[tokio::test]
+async fn a_resolved_directory_reads_an_extension_on_a_call_elsewhere_as_busy() {
+    use siphon_pbx_control::incoming::SessionCase;
+    use siphon_pbx_core::cluster_busy::{Busy, BusyFuture, ClusterBusy, ClusterBusyReport};
+    struct OnACallElsewhere;
+    impl ClusterBusy for OnACallElsewhere {
+        fn busy<'a>(&'a self, _: &'a TenantId, extensions: &'a [String]) -> BusyFuture<'a> {
+            Box::pin(async move {
+                ClusterBusyReport {
+                    busy: extensions
+                        .iter()
+                        .map(|extension| (extension.clone(), Busy::OnCall))
+                        .collect(),
+                    unreachable: Vec::new(),
+                }
+            })
+        }
+    }
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    registrations::record_extension(
+        database,
+        &instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@192.0.2.50:5061;transport=tls".to_owned(),
+                source: Some("sip:192.0.2.50:5061;transport=tls".to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("binding");
+    bind_202(database, &operator, &tenant).await;
+    give_an_outbound_flow(database, &operator, &tenant).await;
+    let request = isc_request("sip:+15550102@ims.example.test", SessionCase::Originating);
+    let state_of = |resolver: DatabaseResolver, extension: &'static str| {
+        let request = &request;
+        async move {
+            let resolution = resolver
+                .resolve(
+                    "+15550199",
+                    None,
+                    from_the_s_cscf(),
+                    Some(request),
+                    None,
+                    now(),
+                )
+                .await
+                .expect("resolve");
+            let Resolution::Live { directory, .. } = resolution else {
+                panic!("expected a live resolution, got {resolution:?}");
+            };
+            Directory::extension_state(directory.as_ref(), &ExtensionId::from(extension))
+        }
+    };
+    assert_eq!(
+        state_of(isc_resolver(database, Default::default()), "202").await,
+        ExtensionState::Available,
+        "without the cluster's word a registered extension is available"
+    );
+    assert_eq!(
+        state_of(
+            isc_resolver(database, Default::default())
+                .with_cluster_busy(Arc::new(OnACallElsewhere)),
+            "202"
+        )
+        .await,
+        ExtensionState::Busy
+    );
+    assert_eq!(
+        state_of(
+            isc_resolver(database, Default::default())
+                .with_cluster_busy(Arc::new(OnACallElsewhere)),
+            "201"
+        )
+        .await,
+        ExtensionState::Unavailable,
+        "an extension nobody registered is not made busy by a call"
+    );
     test.finish().await.expect("cleanup");
 }
 

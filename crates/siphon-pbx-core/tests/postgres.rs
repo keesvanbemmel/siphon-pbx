@@ -1841,7 +1841,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
-            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+            142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
         ]
     );
     drop(connection);
@@ -3915,6 +3915,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+                156,
             ]
         );
     }
@@ -7788,6 +7789,100 @@ async fn an_organisation_reads_only_the_captured_calls_it_claimed() {
             .await
             .expect("claim again"),
         "the old claim went with its month"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// A call placed through a trunk another node registers has two Call-IDs the organisation did not send
+/// itself: the leg to the owning node and the leg the owning node places to the carrier. Both are claimed
+/// as they are created, and the organisation then reads the whole exchange of each.
+#[tokio::test]
+async fn an_organisation_reads_both_legs_of_a_placed_call_and_another_organisation_neither() {
+    let (test, tenant, _user) = set_up().await;
+    let database = &test.database;
+    let other = tenants::create(
+        database,
+        &the_operator(&test).await,
+        &amsterdam("Other Office"),
+        &a_plan(),
+    )
+    .await
+    .expect("second organisation");
+    let now = jiff::Timestamp::now();
+    capture::ensure_partitions(database, now)
+        .await
+        .expect("partitions");
+    let at = |seconds: i64| {
+        now.checked_add(jiff::SignedDuration::from_secs(seconds))
+            .expect("in range")
+    };
+    let hop = "b2b-hop@192.0.2.10";
+    let carrier = "b2b-carrier@192.0.2.11";
+    let hop_ladder = [
+        "INVITE sip:+15550100@pbx.example",
+        "SIP/2.0 100 Trying",
+        "SIP/2.0 200 OK",
+        "ACK sip:+15550100@pbx.example",
+        "BYE sip:+15550100@pbx.example",
+        "SIP/2.0 200 OK",
+    ];
+    let carrier_ladder = [
+        "INVITE sip:+15550100@carrier.example",
+        "SIP/2.0 401 Unauthorized",
+        "ACK sip:+15550100@carrier.example",
+        "INVITE sip:+15550100@carrier.example",
+        "SIP/2.0 100 Trying",
+        "SIP/2.0 180 Ringing",
+        "SIP/2.0 200 OK",
+        "ACK sip:+15550100@carrier.example",
+    ];
+    let mut packets = Vec::new();
+    for (index, line) in hop_ladder.iter().enumerate() {
+        packets.push(sip_packet(hop, at(index as i64), line));
+    }
+    for (index, line) in carrier_ladder.iter().enumerate() {
+        packets.push(sip_packet(carrier, at(index as i64), line));
+    }
+    capture::store(database, &packets).await.expect("store");
+
+    // The claims are made as each leg is created, a moment before its first packet.
+    for leg in [hop, carrier] {
+        assert!(
+            capture::claim(database, &tenant, leg, at(-1))
+                .await
+                .expect("claim"),
+            "{leg}"
+        );
+    }
+
+    for (leg, ladder) in [(hop, hop_ladder.len()), (carrier, carrier_ladder.len())] {
+        let mine = capture::exchange_packets(database, CaptureScope::Tenant(&tenant), leg, 100)
+            .await
+            .expect("the claiming organisation reads the leg");
+        assert_eq!(mine.len(), ladder, "{leg} is read whole");
+        // The control: the same read as an organisation that claimed nothing finds nothing.
+        assert!(
+            matches!(
+                capture::exchange_packets(database, CaptureScope::Tenant(&other), leg, 100).await,
+                Err(Error::NotFound("exchange"))
+            ),
+            "{leg} is not another organisation's"
+        );
+    }
+    let listed =
+        capture::recent_exchanges(database, CaptureScope::Tenant(&tenant), None, at(-3600), 10)
+            .await
+            .expect("exchanges");
+    assert_eq!(
+        listed.iter().map(|exchange| exchange.packets).sum::<i64>() as usize,
+        hop_ladder.len() + carrier_ladder.len(),
+        "the list counts what the details show"
+    );
+    assert!(
+        capture::recent_exchanges(database, CaptureScope::Tenant(&other), None, at(-3600), 10)
+            .await
+            .expect("exchanges")
+            .is_empty()
     );
     test.finish().await.expect("cleanup");
 }
@@ -15319,6 +15414,86 @@ async fn a_registered_extension_is_available_in_the_directory_and_an_unregistere
         seen.extension_state(&alex),
         ExtensionState::Unavailable,
         "the binding is gone, so the phone is not there to ring"
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// Busy extensions the cluster names, whatever node carries them.
+struct BusyOn(&'static [&'static str]);
+
+impl siphon_pbx_core::cluster_busy::ClusterBusy for BusyOn {
+    fn busy<'a>(
+        &'a self,
+        _: &'a TenantId,
+        extensions: &'a [String],
+    ) -> siphon_pbx_core::cluster_busy::BusyFuture<'a> {
+        Box::pin(async move {
+            siphon_pbx_core::cluster_busy::ClusterBusyReport {
+                busy: extensions
+                    .iter()
+                    .filter(|extension| self.0.contains(&extension.as_str()))
+                    .map(|extension| {
+                        (
+                            extension.clone(),
+                            siphon_pbx_core::cluster_busy::Busy::OnCall,
+                        )
+                    })
+                    .collect(),
+                unreachable: Vec::new(),
+            }
+        })
+    }
+}
+
+/// An extension on a call another node carries reads **busy** in the directory a flow runs against, so the
+/// Extension status block answers the same as the voice bot's destination state. The free registered
+/// extension beside it stays available (the positive control), and one that is not registered is unavailable
+/// whatever the cluster says: busy is "registered and on a call", never a way to make a phone reachable.
+#[tokio::test]
+async fn an_extension_on_a_call_elsewhere_in_the_cluster_reads_busy_in_the_directory() {
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let node = registering(&test, &tenant).await;
+    for (aor, contact) in [
+        (TLS_AOR, TLS_CONTACT),
+        (
+            "sip:202@sip.office.test:5061",
+            "sip:202@192.0.2.51:5061;transport=tls",
+        ),
+    ] {
+        registrations::record_extension(
+            database,
+            &node,
+            &aor_bindings(aor, &[(contact, Some(TLS_SOURCE), 3600)]),
+        )
+        .await
+        .expect("record");
+    }
+    let busy_on_201 = BusyOn(&["201", "203"]);
+    let seen = directory::load_with_cluster_busy(database, &tenant, now(), &busy_on_201)
+        .await
+        .expect("directory");
+    assert_eq!(
+        seen.extension_state(&ExtensionId::from("201")),
+        ExtensionState::Busy
+    );
+    assert_eq!(
+        seen.extension_state(&ExtensionId::from("202")),
+        ExtensionState::Available,
+        "a registered extension on no call is still available"
+    );
+    assert_eq!(
+        seen.extension_state(&ExtensionId::from("203")),
+        ExtensionState::Unavailable,
+        "an extension that is not registered is not made busy by a call"
+    );
+    // Without the cluster's word the same registrations read available, as before.
+    let alone = directory::load(database, &tenant, now())
+        .await
+        .expect("directory");
+    assert_eq!(
+        alone.extension_state(&ExtensionId::from("201")),
+        ExtensionState::Available
     );
     test.finish().await.expect("cleanup");
 }
@@ -38681,6 +38856,11 @@ mod identity_provider_sign_in {
         }
 
         async fn begin_on(&self, host: &Hostname, return_path: &str) -> Start {
+            self.begin_under("", host, return_path).await
+        }
+
+        /// As [`Self::begin_on`], with the console served under `prefix`.
+        async fn begin_under(&self, prefix: &str, host: &Hostname, return_path: &str) -> Start {
             identity_providers::start(
                 &self.test.database,
                 &self.runtime,
@@ -38688,6 +38868,7 @@ mod identity_provider_sign_in {
                 &self.address,
                 &self.tenant,
                 host,
+                prefix,
                 return_path,
                 real_now(),
             )
@@ -40049,6 +40230,7 @@ mod identity_provider_sign_in {
             &address,
             &tenant,
             &host,
+            "",
             "/",
             real_now(),
         )
@@ -40080,6 +40262,43 @@ mod identity_provider_sign_in {
         assert!(sent[0].header("authorization").is_none());
         assert!(String::from_utf8_lossy(&sent[0].body).contains("client_id=pbx-client"));
         test.finish().await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_under_a_prefix_exchanges_its_code_with_the_prefixed_redirect_uri() {
+        let f = federation(Signer::elliptic_curve()).await;
+        f.save(SignInMethods::ALL, true).await;
+        for (prefix, expected) in [
+            ("", "http://office.test/api/v1/session/oidc/callback"),
+            (
+                "/pbx",
+                "http://office.test/pbx/api/v1/session/oidc/callback",
+            ),
+        ] {
+            let Start::Redirect(url) = f.begin_under(prefix, &f.host, "/").await else {
+                panic!("the sign-in did not start under {prefix:?}");
+            };
+            let authorization = Authorization::from_location(&url);
+            assert_eq!(authorization.redirect_uri, expected);
+            let claims = f
+                .double
+                .claims(&authorization, "prefixed-1", "prefixed@example.com");
+            let code = f.double.grant_signed(&authorization, &f.signer, &claims);
+            // The provider refuses a token request whose redirect URI is not the authorization request's,
+            // so a signed-in person is the proof the callback repeated it, prefix and all.
+            let finished = f
+                .finish_on(&f.host, &authorization, Some(code), None, real_now())
+                .await;
+            assert!(
+                matches!(finished, Finished::Done { .. }),
+                "{prefix:?}: {finished:?}"
+            );
+            let sent = f.double.token_requests();
+            let body = String::from_utf8_lossy(&sent[sent.len() - 1].body).into_owned();
+            let encoded = expected.replace(':', "%3A").replace('/', "%2F");
+            assert!(body.contains(&format!("redirect_uri={encoded}")), "{body}");
+        }
+        f.test.finish().await.expect("cleanup");
     }
 
     #[tokio::test]
@@ -40445,6 +40664,7 @@ mod identity_provider_sign_in {
                 Some(&self.key),
                 &self.address,
                 &self.host,
+                "",
                 user,
                 real_now(),
             )
@@ -42701,7 +42921,7 @@ async fn the_default_flow_is_applied_to_an_existing_organisation_once_and_only_w
 
     // No bot: refused by name, and nothing written.
     assert!(matches!(
-        new_organisation_flow::apply_to_existing(database, &operator, &tenant).await,
+        new_organisation_flow::apply_to_existing(database, &operator, &tenant, None).await,
         Err(Error::NoDeploymentVoiceBot)
     ));
     assert!(
@@ -42717,8 +42937,8 @@ async fn the_default_flow_is_applied_to_an_existing_organisation_once_and_only_w
     assert!(!bot.default_flow_for_new_organisations);
     // Two at once leave one flow, and the other is told which.
     let both = tokio::join!(
-        new_organisation_flow::apply_to_existing(database, &operator, &tenant),
-        new_organisation_flow::apply_to_existing(database, &operator, &tenant),
+        new_organisation_flow::apply_to_existing(database, &operator, &tenant, None),
+        new_organisation_flow::apply_to_existing(database, &operator, &tenant, None),
     );
     let both = [both.0, both.1];
     let created: Vec<&FlowId> = both
@@ -42916,6 +43136,78 @@ async fn the_default_outbound_flow_never_replaces_one_the_organisation_chose() {
 }
 
 #[tokio::test]
+async fn a_default_flow_naming_the_operators_bot_is_never_written_over_by_the_update_of_default_flows()
+ {
+    use siphon_pbx_core::flows::{Amended, Amendment};
+    use siphon_pbx_core::new_organisation_flow::{self, DefaultFlowStatus};
+    use siphon_pbx_flow::ids::VoiceBotId;
+
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let operator = the_operator(&test).await;
+    let key = MasterKey::new([0x5a; 32]);
+    set_operator_bot(database, &operator, &key, None).await;
+    let named = VoiceBotId::from("operator");
+
+    // The flow made naming the operator's bot records no provenance, so the update reports it and leaves it.
+    new_organisation_flow::apply_to_existing(database, &operator, &tenant, Some(&named))
+        .await
+        .expect("applied");
+    assert!(
+        new_organisation_flow::provenance(database, &tenant)
+            .await
+            .expect("provenance")
+            .is_empty()
+    );
+    let report = new_organisation_flow::update_existing(database, &operator, true)
+        .await
+        .expect("report");
+    let mine = report
+        .organisations
+        .iter()
+        .find(|entry| entry.organisation == tenant)
+        .expect("the organisation");
+    assert_eq!(mine.status, DefaultFlowStatus::NoProvenance, "{mine:?}");
+
+    // The control: a plain default flow in another organisation does record it, so the empty list above is
+    // the bot and not a provenance that is never kept.
+    let other = tenants::create(database, &operator, &amsterdam("Plain Office"), &a_plan())
+        .await
+        .expect("organisation");
+    new_organisation_flow::apply_to_existing(database, &operator, &other, None)
+        .await
+        .expect("applied");
+    let recorded = new_organisation_flow::provenance(database, &other)
+        .await
+        .expect("provenance");
+    assert_eq!(recorded.len(), 1);
+
+    // A flow amended to the bot is an edited flow, never a candidate for the plain default.
+    let amended = flows::amend_inbound(
+        database,
+        Actor::Operator(&operator),
+        &other,
+        &recorded[0].flow,
+        &Amendment::SetVoiceBot(Some(named)),
+        &directory::load(database, &other, jiff::Timestamp::now())
+            .await
+            .expect("directory"),
+    )
+    .await
+    .expect("amended");
+    assert_eq!(amended, Amended::Published { version: 2 });
+    let report = new_organisation_flow::update_existing(database, &operator, true)
+        .await
+        .expect("report");
+    let theirs = report
+        .organisations
+        .iter()
+        .find(|entry| entry.organisation == other)
+        .expect("the organisation");
+    assert_eq!(theirs.status, DefaultFlowStatus::Edited, "{theirs:?}");
+}
+
+#[tokio::test]
 async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_block_is_ambiguous()
 {
     use siphon_pbx_core::{new_organisation_flow, voice_bots};
@@ -42942,7 +43234,7 @@ async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_b
         flows::list(database, &tenant).await.expect("flows"),
         actions_of(database, &tenant).await,
     );
-    match new_organisation_flow::apply_to_existing(database, &operator, &tenant).await {
+    match new_organisation_flow::apply_to_existing(database, &operator, &tenant, None).await {
         Err(Error::Conflict(message)) => assert!(
             message.contains("every other number of this organisation")
                 && message.contains("Everything else"),
@@ -42962,7 +43254,7 @@ async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_b
     flows::delete(database, Actor::Operator(&operator), &tenant, &held)
         .await
         .expect("deleted");
-    new_organisation_flow::apply_to_existing(database, &operator, &tenant)
+    new_organisation_flow::apply_to_existing(database, &operator, &tenant, None)
         .await
         .expect("applied");
 
@@ -42983,7 +43275,7 @@ async fn the_default_flow_is_refused_where_the_catch_all_is_taken_or_the_voice_b
         .await
         .expect("a bot of its own");
     }
-    match new_organisation_flow::apply_to_existing(database, &operator, &other).await {
+    match new_organisation_flow::apply_to_existing(database, &operator, &other, None).await {
         Err(Error::Invalid(message)) => {
             assert!(message.contains("would not validate"), "{message}")
         }
@@ -43215,6 +43507,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
+            156,
         ]
     );
     drop(connection);
@@ -43617,7 +43910,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
         vec![
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
-            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155
+            140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -44419,7 +44712,7 @@ async fn applying_the_default_flow_to_an_existing_organisation_never_adds_the_re
     set_recording_setting(database, &operator, &key, Some(true))
         .await
         .expect("on");
-    new_organisation_flow::apply_to_existing(database, &operator, &tenant)
+    new_organisation_flow::apply_to_existing(database, &operator, &tenant, None)
         .await
         .expect("applied");
     let name = tenants::get(database, &tenant)
@@ -45407,7 +45700,7 @@ async fn the_default_flow_given_to_an_organisation_that_had_none_records_what_it
         .await
         .expect("on");
     // The explicit per-organisation apply still gives today's plain flow, and now says so.
-    let flow = default_flow::apply_to_existing(database, &operator, &tenant)
+    let flow = default_flow::apply_to_existing(database, &operator, &tenant, None)
         .await
         .expect("applied");
     let recorded = default_flow::provenance(database, &tenant)
