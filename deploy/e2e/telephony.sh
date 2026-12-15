@@ -2615,7 +2615,10 @@ if step 1 "a call to the DID without its leading + still reaches the flow that c
 call_id="e2e-noplus-$run@example.invalid"
 place_call 15550100 480 "$call_id"
 record="$(call_record "$call_id")"
-jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .dialled_number == "15550100"' \
+# The record names the number the call was routed by, in E.164 (#576); the path trace keeps the user part as the
+# carrier delivered it, so the +-less form is still on the record.
+jq -e --arg flow "$hang_up_flow" '.final_code == 480 and .flow_id == $flow and .dialled_number == "+15550100"
+  and ([.trace[]?.reason? // empty] | any(startswith("call to 15550100 ")))' \
   <<<"$record" >/dev/null || fail "the +-less DID was kept as $record"
 
 fi
@@ -3393,7 +3396,8 @@ asked="$(jq -c --arg call "$call_id" 'select(.body.call_id == $call)' "$announce
 jq -e --arg organisation "$organisation" '.path == "/audio" and .signature_ok == true and .timestamp_ok == true and .json_ok == true and .status == 200
   and .body.context.version == 1 and .body.context.organisation.id == $organisation
   and .body.context.called != null and (.body.context.called.uri | length > 0)
-  and (.body.context.called.number == "+15550123" or .body.context.called.number == "15550123")' \
+  and (.body.context.called.number == "+15550123" or .body.context.called.number == "15550123")
+  and .body.context.called.routed == "+15550123"' \
   <<<"$asked" >/dev/null || fail "the PBX's request to the endpoint was not as promised: $asked"
 
 # The endpoint that answers Ogg Opus: the engine plays WAV only, so what the caller hears is the PBX's decode of
@@ -4358,6 +4362,7 @@ jq -e --arg org "$organisation" --arg ref "$external_ref" --arg call "$call_id" 
   and .context.organisation.id == $org and .context.organisation.external_ref == $ref
   and .context.organisation.name == "Example Office" and .context.organisation.locale == "nl"
   and .context.called.number == "+15550110" and .context.called.national == "15550110"
+  and .context.called.routed == "+15550110"
   and (.context.called.uri | startswith("sip:+15550110@"))
   and .context.caller == {number: "+15550142", national: "15550142", display_name: "Test Caller", privacy: "none"}
   and .context.direction == "inbound"' \
@@ -7837,8 +7842,11 @@ for dialled in 15550143 +15550147; do
   call_id="e2e-block-$dialled-$run@example.invalid"
   place_call "$dialled" 480 "$call_id"
   record="$(call_record "$call_id")"
+  # One number either way: the record names it in E.164 whichever form arrived (#576), and the path trace keeps
+  # the form the carrier delivered.
   jq -e --arg flow "$block_flow" --arg number "$dialled" \
-    '.final_code == 480 and .flow_id == $flow and .dialled_number == $number' \
+    '.final_code == 480 and .flow_id == $flow and .dialled_number == ("+" + ($number | ltrimstr("+")))
+      and ([.trace[]?.reason? // empty] | any(startswith("call to " + $number + " ")))' \
     <<<"$record" >/dev/null || fail "the number $dialled inside the claimed block was kept as $record"
 done
 # And the numbers either side of the block are still nobody's, which is what stops a block from reading as a
