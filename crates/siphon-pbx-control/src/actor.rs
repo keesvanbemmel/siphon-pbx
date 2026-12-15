@@ -191,6 +191,15 @@ pub enum CallInput {
         /// in which the old session is thrown away. Carried so the log line says which shape it was.
         anchored: bool,
     },
+    /// **A bridge this call asked for was refused by one of its legs**, which siphon-sip reports after the
+    /// `bridge` verb itself answered: the verb's reply is only the local action, and this is the other
+    /// half of the outcome. Both legs are left as they were, never torn down.
+    BridgeFailed {
+        /// Which re-INVITE was refused (`offering_peer`, `offering_anchor`).
+        stage: String,
+        /// The SIP status the refusing leg answered with, when it said one.
+        code: Option<u16>,
+    },
     /// The call's own recording is running, as part `position`.
     CallRecordingStarted { position: i32 },
     /// The call is not being recorded, and this is why.
@@ -1422,6 +1431,7 @@ pub(crate) async fn run_flow(
         unsupported: Vec::new(),
         transfer_permit: None,
         consult: None,
+        pickup: None,
         remote_audio: None,
         ended_by_the_console: None,
         adopted: adopted_bot,
@@ -1498,9 +1508,33 @@ pub(crate) async fn run_flow(
                     // call wants attached to its audio again. Not a flow event: the flow has nothing to
                     // decide about it, and by this point it has usually already parked at its connected
                     // step. See `crate::media_intent` for why this is the only safe moment.
+                    //
+                    // The one exception is a warm transfer's join: that is the caller's `ChannelBridged`
+                    // the transfer settles on, so the join is finished first, exactly as the verb's reply
+                    // used to finish it, and the flow is told once the call's media has been re-asked for.
                     Some(CallInput::MediaSessionReplaced { anchored }) => {
+                        let joined = calling.the_bridge_formed(services).await;
                         calling.media_session_replaced(anchored, services).await;
+                        match joined {
+                            Some(event) => event,
+                            None => continue,
+                        }
+                    }
+                    // The stopped ring's own outcome, while a pickup's bridge is being waited on: kept, not
+                    // given to the flow. A pickup that succeeds has left the ring behind (as the outcome
+                    // always arrived after it did), and one that fails is owed it.
+                    Some(outcome @ (CallInput::RingBusy | CallInput::RingUnavailable { .. } | CallInput::RingNoAnswer))
+                        if calling.pickup.is_some() => {
+                        calling.hold_the_rings_outcome(outcome);
                         continue;
+                    }
+                    // A bridge this call asked for was refused after the verb answered. A warm transfer's
+                    // join and a pickup wait on one; anything else is as it was before the event was read.
+                    Some(CallInput::BridgeFailed { stage, code }) => {
+                        match calling.the_bridge_failed(&stage, code).await {
+                            Some(event) => event,
+                            None => continue,
+                        }
                     }
                     // A part of the call's own recording has finished. Bookkeeping, not a flow event:
                     // a recording is a record of the call and not a step in it, and the flow is not
@@ -1856,6 +1890,8 @@ pub(crate) async fn run_flow(
     // caller it ends with the caller's call anyway; this is the backstop that leaves no destination on a line
     // to a caller who has gone, and no consult session behind.
     calling.end_the_consult(services).await;
+    // And a pickup still waiting on its bridge: the phone that asked is told it did not happen.
+    calling.abandon_the_pickup().await;
     // And the translation's slot under the operator's caps, and the seconds of a stretch still running: a
     // call that ends translated, on any path, gives its slot back and has every second counted once.
     calling.finish_the_translation(services).await;
@@ -2193,6 +2229,8 @@ struct Calling<'a> {
     /// The consult of a voice bot's warm transfer, from the moment it is placed until it is hung up or,
     /// joined to the caller, the call is over.
     consult: Option<ActiveConsult>,
+    /// A pickup of this call whose bridge has been asked for and not yet reported on. See [`JoiningPickup`].
+    pickup: Option<JoiningPickup>,
     /// Who ended the call from the console, once a hang-up they asked for was carried out. The call's
     /// record says it was ended by them, and the path it took ends with their name.
     ended_by_the_console: Option<String>,
@@ -2345,10 +2383,28 @@ struct ActiveConsult {
     extension: Option<String>,
     started_at: jiff::Timestamp,
     answered: bool,
+    /// The bridge to the caller is asked for and answered by the verb, and the outcome is awaited: the
+    /// caller's `ChannelBridged` joins the two, a `BridgeFailed` leaves them as they were.
+    joining: bool,
     /// Joined to the caller: from here it is half of the caller's own call, and ends with it.
     joined: bool,
     /// The leg has ended.
     over: bool,
+}
+
+/// A pickup of this call whose `bridge` verb has answered and whose outcome is still awaited.
+///
+/// The verb's reply is only the local action: either leg can still refuse the re-INVITE, which arrives as
+/// `ChannelBridged` or `BridgeFailed` on this call's channel. So the pickup settles there and not at the
+/// reply: only the bridge forming marks the call bridged, answers the phone that asked and tells the flow.
+/// The same mechanism a warm transfer's join waits on, with the same two inputs.
+struct JoiningPickup {
+    by: ExtensionId,
+    /// Where the phone that asked is told how it went, exactly once.
+    answer: PickUpAnswered,
+    /// The ring's own outcome, which the stopped dial reports while the bridge is still being waited on. Held,
+    /// not given to the flow: a pickup that succeeds has left the ring behind, and one that fails is owed it.
+    ring_outcome: Option<CallInput>,
 }
 
 /// What this call is doing in a queue.
@@ -2986,16 +3042,22 @@ impl Calling<'_> {
         services: &Services,
     ) -> Option<Event> {
         let outcome = self.carry_out_the_pickup(channel, services).await;
-        let event = match &outcome {
+        match outcome {
+            // Asked for, not done: the phone that asked and the flow are told when this call's own
+            // `ChannelBridged` arrives, or told it failed when a `BridgeFailed` does. See
+            // [`Self::the_pickup_is_joined`] and [`Self::the_pickup_failed`].
             Ok(()) => {
                 tracing::info!(
                     sip_call_id = self.sip_call_id,
                     by = by.as_str(),
-                    "this call was picked up by another phone of the organisation"
+                    "this call is being joined to the phone that picked it up; waiting for the bridge"
                 );
-                // The same event a ring answering produces, naming the phone that took it. So the call
-                // records as answered by that extension and the flow parks exactly as it would have.
-                Some(Event::RingAnswered { by })
+                self.pickup = Some(JoiningPickup {
+                    by,
+                    answer,
+                    ring_outcome: None,
+                });
+                None
             }
             Err(reason) => {
                 tracing::warn!(
@@ -3004,18 +3066,98 @@ impl Calling<'_> {
                     reason,
                     "this call could not be picked up; the ring's own outcome settles where it goes"
                 );
+                // Told before anything else: the picking call is waiting on this, and a phone left
+                // listening to nothing while its deadline runs out is the failure a pickup must not have.
+                if !answer.send(Err(reason)).await {
+                    tracing::debug!(
+                        sip_call_id = self.sip_call_id,
+                        "the phone that asked to pick this call up has gone"
+                    );
+                }
                 None
             }
-        };
-        // Told either way, and before anything else: the picking call is waiting on this, and a phone
-        // left listening to nothing while its deadline runs out is the failure a pickup must not have.
-        if !answer.send(outcome).await {
+        }
+    }
+
+    /// The bridge of a pickup formed on this call: it is bridged to the phone that took it, so there is no
+    /// anchor left for a further ring to bridge onto (the state a dial that answered leaves the call in).
+    /// The phone that asked is told, and the flow is given the same event a ring answering produces, naming
+    /// that phone, so the call records as answered by that extension and the flow parks as it would have.
+    async fn the_pickup_is_joined(&mut self) -> Option<Event> {
+        let pickup = self.pickup.take()?;
+        self.anchored = false;
+        self.bridged = true;
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            by = pickup.by.as_str(),
+            "this call was picked up by another phone of the organisation"
+        );
+        // The stopped ring's own report is of no use to a call that is now connected, as it never was.
+        if !pickup.answer.send(Ok(())).await {
             tracing::debug!(
                 sip_call_id = self.sip_call_id,
                 "the phone that asked to pick this call up has gone"
             );
         }
-        event
+        Some(Event::RingAnswered { by: pickup.by })
+    }
+
+    /// The bridge of a pickup was refused: both legs are as they were. The phone that asked is told, with
+    /// siphon-sip's stage and status, and the caller (answered and anchored by the pickup, with nobody on
+    /// the far side) goes where the ring's own outcome sends it: the report of the dial the pickup stopped,
+    /// a `487`, which the flow takes out of the port it would have had the ring ended that way. That is the
+    /// contract of a pickup that fails, whichever step failed, and it leaves the flow driving the call.
+    async fn the_pickup_failed(&mut self, stage: &str, code: Option<u16>) -> Option<Event> {
+        let pickup = self.pickup.take()?;
+        let status = code.map_or_else(|| "no status".to_owned(), |code| code.to_string());
+        tracing::error!(
+            sip_call_id = self.sip_call_id,
+            by = pickup.by.as_str(),
+            stage,
+            status,
+            "the phone that picked this call up could not be joined to it; both legs are as they were"
+        );
+        let reason = format!(
+            "the two calls could not be joined: the bridge was refused (stage {stage}, status {status})"
+        );
+        if !pickup.answer.send(Err(reason)).await {
+            tracing::debug!(
+                sip_call_id = self.sip_call_id,
+                "the phone that asked to pick this call up has gone"
+            );
+        }
+        Some(match pickup.ring_outcome {
+            Some(CallInput::RingBusy) => Event::RingBusy,
+            Some(CallInput::RingNoAnswer) => Event::RingNoAnswer,
+            // The cancelled dial's own cause, whether it was held or has yet to be reported.
+            _ => Event::RingUnavailable,
+        })
+    }
+
+    /// The call ended with a pickup still joining: the phone that asked is told it did not happen, once.
+    async fn abandon_the_pickup(&mut self) {
+        let Some(pickup) = self.pickup.take() else {
+            return;
+        };
+        tracing::warn!(
+            sip_call_id = self.sip_call_id,
+            by = pickup.by.as_str(),
+            "the call ended before the phone that picked it up was joined to it"
+        );
+        let _ = pickup
+            .answer
+            .send(Err(
+                "the call ended before the two could be joined".to_owned()
+            ))
+            .await;
+    }
+
+    /// The ring's outcome arrived while a pickup is joining: kept for the pickup to fail with, and dropped if
+    /// it succeeds. Anything else is not the ring's.
+    fn hold_the_rings_outcome(&mut self, outcome: CallInput) {
+        if let Some(pickup) = self.pickup.as_mut() {
+            pickup.ring_outcome = Some(outcome);
+        }
     }
 
     /// Steps 1 to 3 of [`Self::taken_over_by_another_phone`], with the reason for the first one that did
@@ -3057,11 +3199,8 @@ impl Calling<'_> {
             self.anchored = true;
             self.final_code = Some(200);
         }
+        // Asked for, and only that: the call is bridged when its own `ChannelBridged` says so.
         self.join_the_two_calls(channel).await?;
-        // Bridged to the phone that took it, so there is no anchor left for a further ring to bridge
-        // onto — the same state a dial that answered leaves the call in.
-        self.anchored = false;
-        self.bridged = true;
         Ok(())
     }
 
@@ -5809,16 +5948,19 @@ impl Calling<'_> {
                     )),
                 }
             }
-            Action::ConnectConsult => {
-                let event = match self.connect_the_consult(services).await {
-                    Ok(()) => Event::ConsultConnected,
-                    Err(reason) => Event::ConsultFailed {
+            // Asked for, not done: the flow hears `ConsultConnected` when the caller's `ChannelBridged`
+            // arrives, or `ConsultFailed` when the bridge is refused. See `the_consult_is_joined`.
+            Action::ConnectConsult => match self.connect_the_consult().await {
+                Ok(()) => Step::Next,
+                Err(reason) => Step::Restart(executor.handle(
+                    services.clock.now(),
+                    Event::ConsultFailed {
                         verdict: siphon_pbx_flow::executor::TransferVerdict::Failed,
                         reason,
                     },
-                };
-                Step::Restart(executor.handle(services.clock.now(), event, directory))
-            }
+                    directory,
+                )),
+            },
             Action::HangUpConsult => {
                 self.end_the_consult(services).await;
                 Step::Next
@@ -7570,6 +7712,7 @@ impl Calling<'_> {
             extension: extension.as_ref().map(|e| e.as_str().to_owned()),
             started_at,
             answered: false,
+            joining: false,
             joined: false,
             over: false,
         });
@@ -7627,7 +7770,7 @@ impl Calling<'_> {
     /// Join the caller to the consult's destination, which accepted: the consult's bot lets go of its leg,
     /// and the two legs are bridged with the caller's as the anchor, so whatever the caller's call has
     /// attached to its audio is re-applied afterwards.
-    async fn connect_the_consult(&mut self, services: &Services) -> Result<(), String> {
+    async fn connect_the_consult(&mut self) -> Result<(), String> {
         let Some(consult) = self.consult.as_mut() else {
             return Err("the destination's leg is gone".to_owned());
         };
@@ -7653,6 +7796,40 @@ impl Calling<'_> {
             .map_err(|error| {
                 format!("the caller and the destination could not be joined: {error}")
             })?;
+        // The verb's reply is the local action only: either leg can still refuse the re-INVITE, which
+        // arrives as `ChannelBridged` or `BridgeFailed`. Nothing is settled until it does.
+        consult.joining = true;
+        tracing::info!(
+            sip_call_id = self.sip_call_id,
+            consult_sip_call_id = consult.sip_call_id,
+            "the caller is being joined to the destination, which took the call; waiting for the bridge"
+        );
+        Ok(())
+    }
+
+    /// This call's bridge formed (its `ChannelBridged`): whatever was waiting on one is settled, a warm
+    /// transfer's join or a pickup, and the event is what tells the flow so. At most one is waiting.
+    async fn the_bridge_formed(&mut self, services: &Services) -> Option<Event> {
+        if let Some(event) = self.the_consult_is_joined(services) {
+            return Some(event);
+        }
+        self.the_pickup_is_joined().await
+    }
+
+    /// A bridge this call asked for was refused (its `BridgeFailed`): whatever was waiting on it fails, a
+    /// warm transfer's join or a pickup. Anything else is not waiting on one and nothing changes.
+    async fn the_bridge_failed(&mut self, stage: &str, code: Option<u16>) -> Option<Event> {
+        if let Some(event) = self.the_consults_bridge_failed(stage, code) {
+            return Some(event);
+        }
+        self.the_pickup_failed(stage, code).await
+    }
+
+    /// The caller's bridge to the consult formed: if a warm transfer's join was waiting on it, it is done,
+    /// and the event is what tells the flow so.
+    fn the_consult_is_joined(&mut self, services: &Services) -> Option<Event> {
+        let consult = self.consult.as_mut().filter(|consult| consult.joining)?;
+        consult.joining = false;
         consult.joined = true;
         services.voice_sessions.close(&consult.token);
         self.anchored = false;
@@ -7667,7 +7844,37 @@ impl Calling<'_> {
             consult_sip_call_id = consult.sip_call_id,
             "the destination took the call, and the caller is joined to it"
         );
-        Ok(())
+        Some(Event::ConsultConnected)
+    }
+
+    /// A bridge was refused. If a warm transfer's join was waiting on it, the transfer failed with both
+    /// legs as they were: the flow hangs the consult up and gives the caller back to its bot.
+    fn the_consults_bridge_failed(&mut self, stage: &str, code: Option<u16>) -> Option<Event> {
+        let Some(consult) = self.consult.as_mut().filter(|consult| consult.joining) else {
+            tracing::warn!(
+                sip_call_id = self.sip_call_id,
+                stage,
+                code,
+                "a bridge was refused on a call that was not waiting on one"
+            );
+            return None;
+        };
+        consult.joining = false;
+        let status = code.map_or_else(|| "no status".to_owned(), |code| code.to_string());
+        tracing::error!(
+            sip_call_id = self.sip_call_id,
+            consult_sip_call_id = consult.sip_call_id,
+            stage,
+            status,
+            "the caller could not be joined to the destination that took the call; both legs are as they were"
+        );
+        Some(Event::ConsultFailed {
+            verdict: siphon_pbx_flow::executor::TransferVerdict::Failed,
+            reason: format!(
+                "the caller and the destination could not be joined: the bridge was refused \
+                 (stage {stage}, status {status})"
+            ),
+        })
     }
 
     /// Hang the consult's leg up, if it is still up, and close its session. Idempotent: every ending of a
@@ -8693,9 +8900,11 @@ impl Calling<'_> {
                 Event::CallRecordingUnavailable { reason }
             }
             // Handled where it arrives, on the call's own path, so it never reaches here.
-            Some(CallInput::MediaSessionReplaced { .. }) => Event::CommandFailed {
-                reason: "unexpected bridge notification".to_owned(),
-            },
+            Some(CallInput::MediaSessionReplaced { .. } | CallInput::BridgeFailed { .. }) => {
+                Event::CommandFailed {
+                    reason: "unexpected bridge notification".to_owned(),
+                }
+            }
             // A bot that went away on a call that is still up leaves the caller with no media far side
             // at all, so the block takes the port it drew for a bot it could not reach.
             Some(CallInput::VoiceBotGone { reason }) => Event::VoiceUnavailable { reason },
@@ -14563,6 +14772,7 @@ pub(crate) mod tests {
             vec![
                 consult(ConsultInput::Answered),
                 consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
             ],
             Plan {
                 translator: Some(TRANSLATOR),
@@ -17661,6 +17871,7 @@ pub(crate) mod tests {
                         channel: "ch-picker".to_owned(),
                         answer,
                     },
+                    CallInput::MediaSessionReplaced { anchored: true },
                     CallInput::Ended {
                         reason: "bye".to_owned(),
                         code: None,
@@ -17731,6 +17942,7 @@ pub(crate) mod tests {
                         channel: "ch-picker".to_owned(),
                         answer,
                     },
+                    CallInput::MediaSessionReplaced { anchored: true },
                     CallInput::Ended {
                         reason: "bye".to_owned(),
                         code: None,
@@ -17849,6 +18061,127 @@ pub(crate) mod tests {
         assert!(
             !ports.contains(&port::NO_ANSWER.to_owned()),
             "the pickup sent an outcome of its own, overriding the ring's: {ports:?}"
+        );
+    }
+
+    /// A pickup joins the two calls with a `bridge` verb whose reply is only the local action: either leg can
+    /// still refuse the re-INVITE, which arrives as `BridgeFailed`. The phone that asked, and the flow, are
+    /// told the pickup happened only when this call's own `ChannelBridged` says so.
+    ///
+    /// Here the bridge fails: the phone that asked is told why, and the caller, who the pickup had answered
+    /// and who has nobody on the far side, goes where the ring's own report (the `487` its stopped dial
+    /// produced) sends it. Nothing is sent that the ring did not choose, and the call is not left parked.
+    #[tokio::test]
+    async fn a_pickup_whose_bridge_is_refused_tells_the_phone_and_leaves_the_caller_with_the_rings_own_outcome()
+     {
+        let (answer, mut answered) = PickUpAnswered::new();
+        let finished = run_call(
+            Lookup::Live(ring_into_voicemail_flow()),
+            handover(Some("+15550100")),
+            Plan {
+                ring: None,
+                while_the_phones_ring: vec![
+                    CallInput::PickUpByAnotherPhone {
+                        by: ExtensionId::from("202"),
+                        channel: "ch-picker".to_owned(),
+                        answer,
+                    },
+                    CallInput::BridgeFailed {
+                        stage: "offering_anchor".to_owned(),
+                        code: Some(401),
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_))),
+            "the bridge was asked for: {:?}",
+            finished.verbs
+        );
+        match answered.try_recv() {
+            Ok(Err(reason)) => assert!(
+                reason.contains("offering_anchor") && reason.contains("401"),
+                "{reason}"
+            ),
+            other => panic!("the phone that asked must be told the pickup failed: {other:?}"),
+        }
+        assert!(
+            answered.try_recv().is_err(),
+            "the phone that asked is answered exactly once"
+        );
+        // The caller carries on by the ring's own outcome and is not recorded as answered by the picker.
+        assert!(
+            matches!(
+                finished.records.first().map(|record| &record.outcome),
+                Some(Outcome::VoicemailLeft { .. })
+            ),
+            "{:?}",
+            finished.records.first().map(|record| &record.outcome)
+        );
+        let ports: Vec<String> = finished
+            .records
+            .first()
+            .map(|record| {
+                record
+                    .trace
+                    .iter()
+                    .filter_map(|entry| match &entry.step {
+                        siphon_pbx_flow::executor::Step::Left { port, .. } => {
+                            Some(port.to_string())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            ports.contains(&port::UNAVAILABLE.to_owned()),
+            "the ring's own 487 sends the call out of unavailable: {ports:?}"
+        );
+    }
+
+    /// Nothing is settled before the bridge is reported, and a caller who hangs up while the pickup is
+    /// joining ends the call with the phone that asked answered once, as a failure, and never as answered.
+    #[tokio::test]
+    async fn a_caller_who_hangs_up_while_a_pickup_is_joining_ends_it_and_the_phone_is_told_once() {
+        let (answer, mut answered) = PickUpAnswered::new();
+        let finished = run_call(
+            Lookup::Live(ring_flow()),
+            handover(Some("+15550100")),
+            Plan {
+                ring: None,
+                while_the_phones_ring: vec![
+                    CallInput::PickUpByAnotherPhone {
+                        by: ExtensionId::from("202"),
+                        channel: "ch-picker".to_owned(),
+                        answer,
+                    },
+                    CallInput::Ended {
+                        reason: "bye".to_owned(),
+                        code: None,
+                        initiator: None,
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(matches!(answered.try_recv(), Ok(Err(_))), "told it failed");
+        assert!(answered.try_recv().is_err(), "told exactly once");
+        assert!(
+            !matches!(
+                finished.records.first().map(|record| &record.outcome),
+                Some(Outcome::Answered { .. })
+            ),
+            "never recorded as answered by the picker: {:?}",
+            finished.records.first().map(|record| &record.outcome)
         );
     }
 
@@ -24784,6 +25117,7 @@ pub(crate) mod tests {
                         channel: "ch-picker".to_owned(),
                         answer,
                     },
+                    CallInput::MediaSessionReplaced { anchored: true },
                     CallInput::Ended {
                         reason: "bye".to_owned(),
                         code: None,
@@ -27932,6 +28266,7 @@ pub(crate) mod tests {
             vec![
                 consult(ConsultInput::Answered),
                 consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
                 CallInput::Ended {
                     reason: "bye".to_owned(),
                     code: None,
@@ -28017,6 +28352,7 @@ pub(crate) mod tests {
             vec![
                 consult(ConsultInput::Answered),
                 consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
                 CallInput::Ended {
                     reason: "bye".to_owned(),
                     code: None,
@@ -28364,6 +28700,175 @@ pub(crate) mod tests {
         );
     }
 
+    /// The joining of a warm transfer: the bridge verb's reply is only the local action, so the bot's
+    /// answer waits for the caller's `ChannelBridged` (positive control) or `BridgeFailed`.
+    #[tokio::test(start_paused = true)]
+    async fn a_warm_transfer_is_completed_only_once_the_caller_is_bridged() {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Completed);
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_))),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(
+            finished.summary.ending,
+            Ending::Flow(FlowEnding::Transferred)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_bridge_fails_the_transfer_hangs_the_consult_up_and_gives_the_caller_back() {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::BridgeFailed {
+                    stage: "offering_anchor".to_owned(),
+                    code: Some(401),
+                },
+                CallInput::VoiceReported {
+                    report: VoiceReport::Finished,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        match answer {
+            TransferAnswer::Settled { verdict, reason } => {
+                assert_eq!(verdict, TransferVerdict::Failed);
+                let reason = reason.expect("a failed transfer says why");
+                assert!(
+                    reason.contains("offering_anchor") && reason.contains("401"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected a verdict, got {other:?}"),
+        }
+        // The bot was taken off the consult's leg for the join, and the leg is hung up when it fails.
+        assert_eq!(finished.consult_verbs, vec!["detach_bot", "hangup"]);
+        // The caller was given back to its bot after the bridge was asked for, never left with nobody.
+        let verbs = warm_verbs(&finished);
+        let bridge = verbs
+            .iter()
+            .position(|verb| matches!(verb, Verb::Bridge(_)))
+            .expect("the bridge was asked for");
+        assert!(
+            verbs[bridge..]
+                .iter()
+                .any(|verb| matches!(verb, Verb::AttachBot(..))),
+            "{verbs:?}"
+        );
+        assert_eq!(finished.summary.ending, Ending::Flow(FlowEnding::HungUp));
+        assert!(
+            transfers_recorded(&finished)
+                .iter()
+                .all(|(_, _, verdict)| *verdict != TransferVerdict::Completed),
+            "{:?}",
+            transfers_recorded(&finished)
+        );
+        let record = finished.records.first().expect("recorded");
+        assert!(
+            record
+                .legs
+                .iter()
+                .filter(|leg| leg.extension_number.as_deref() == Some("204"))
+                .all(|leg| leg.ended.is_some()),
+            "{:?}",
+            record.legs
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
+    /// A bridge nobody has reported on settles nothing: the transfer waits, and only the flow's own
+    /// deadline gives the caller back. Nothing is told "completed" in the meantime.
+    #[tokio::test(start_paused = true)]
+    async fn a_bridge_not_yet_reported_leaves_the_transfer_unsettled_until_its_deadline() {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = tokio::time::timeout(
+            Duration::from_millis(
+                siphon_pbx_flow::executor::TRANSFER_RING_MS
+                    + siphon_pbx_flow::executor::CONSULT_MS
+                    + 120_000,
+            ),
+            warm_call(
+                vec![
+                    consult(ConsultInput::Answered),
+                    consult(ConsultInput::Accepted),
+                ],
+                Plan::default(),
+            ),
+        )
+        .await
+        .expect("the transfer's deadline ended it");
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::Bridge(_))),
+            "{:?}",
+            finished.verbs
+        );
+        // Not completed by the verb's reply: only the deadline, saying the join never reported, settled it.
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        assert_eq!(finished.consult_verbs, vec!["detach_bot", "hangup"]);
+        assert!(
+            finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AttachBot(..)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_who_hangs_up_while_the_bridge_is_pending_ends_the_call_with_the_consult_hung_up()
+     {
+        use crate::consult::ConsultInput;
+        let (finished, answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        assert_eq!(settled(answer), TransferVerdict::Failed);
+        // Hung up once, whatever else ended.
+        assert_eq!(finished.consult_verbs, vec!["detach_bot", "hangup"]);
+        assert!(
+            !finished
+                .verbs
+                .iter()
+                .any(|verb| matches!(verb, Verb::AttachBot(..))),
+            "{:?}",
+            finished.verbs
+        );
+        assert_eq!(finished.live_voice_sessions, 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_warm_transfer_consult_leg_is_claimed_for_the_organisation_and_a_refused_one_is_not()
     {
@@ -28374,6 +28879,7 @@ pub(crate) mod tests {
             vec![
                 consult(ConsultInput::Answered),
                 consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
                 CallInput::Ended {
                     reason: "bye".to_owned(),
                     code: None,
@@ -28667,6 +29173,7 @@ pub(crate) mod tests {
             vec![
                 consult(ConsultInput::Answered),
                 consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
                 CallInput::Ended {
                     reason: "bye".to_owned(),
                     code: None,

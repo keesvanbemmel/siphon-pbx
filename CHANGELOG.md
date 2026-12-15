@@ -6,6 +6,39 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.0.15] - 2026-12-15
+
+### Fixed
+
+- **A call whose trunk is deleted while it ends is still recorded (#586).** The record looked the trunk up inside its insert,
+  which still saw a trunk whose delete was in flight; the foreign key check then failed and the whole record was lost,
+  so the call had no history or CDR and its organisation counted it as in progress until the claim aged out. The trunk
+  (and the API token) are now locked before the insert, and a call whose trunk is gone is recorded with no trunk. A
+  database error in the log now carries what Postgres said rather than the bare "db error".
+
+- **A call pickup settles on the bridge's real outcome (#585).** The `bridge` verb's reply is only the local action,
+  so a refused re-INVITE after it left the caller answered with nobody on the far side while the picking phone was told
+  it had succeeded. The pickup now settles when the picked-up call's bridge forms. When the bridge is refused the picking
+  phone is told the pickup failed, and the caller goes where the stopped ring's own outcome sends it.
+
+- **A voice bot's warm transfer is settled on the bridge's real outcome (#582).** The bridge verb's reply is only
+  the local action; the caller's carrier can still refuse the re-INVITE, which siphon-sip reports as a failed bridge
+  after the verb answered. The transfer used to be answered "completed" at once and the refusal went unread, leaving
+  the call with nothing driving it. It now completes when the caller's bridge forms, and when the bridge fails the
+  destination is hung up, the bot is told the transfer failed with siphon-sip's stage and status, and the caller is
+  given back to the bot. The two-node e2e has a case for it.
+
+- **One-way audio after a voice bot's warm transfer on a cluster (#1026).** When the carrier challenged the bridge
+  re-INVITE, the media engine on the node that owns the trunk re-latched to the consult's old hop port and refused
+  the new one, so the caller heard nothing. siphon-rtp 1.5.0 bars a port a renegotiation has superseded. The
+  two-node e2e now runs this transfer with the challenge on and off.
+
+### Changed
+
+- **siphon-rtp 1.5.0.** Besides the fix above, the engine now terminates DTLS-SRTP on both legs of a call between
+  two browsers. Every other profile siphon-pbx renders sets `dtls: off` or names the transport, so its behaviour is
+  unchanged. No end-to-end test covers a browser-to-browser call yet.
+
 ## [1.0.14] - 2026-12-14
 
 ### Not in this release
