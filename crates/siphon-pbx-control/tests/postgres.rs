@@ -8764,6 +8764,7 @@ fn whatsapp_resolver(database: &Database) -> DatabaseResolver {
             siphon_pbx_core::trunks::SourceNetwork::parse_deployment_network("192.0.2.0/24")
                 .expect("network"),
         ],
+        proxy_host: Some("wa.meta.vc".to_owned()),
     })
 }
 
@@ -8773,9 +8774,17 @@ async fn bind_whatsapp(
     tenant: &TenantId,
     number: &str,
 ) {
-    siphon_pbx_core::whatsapp::bind(database, Actor::Operator(operator), tenant, number)
-        .await
-        .expect("bind a WhatsApp number");
+    siphon_pbx_core::whatsapp::bind(
+        database,
+        Actor::Operator(operator),
+        SecretAuthority::Granted,
+        None,
+        tenant,
+        number,
+        None,
+    )
+    .await
+    .expect("bind a WhatsApp number");
 }
 
 /// A WhatsApp call lands in the flow that claims the bound number, as a call from the WhatsApp origin, with
@@ -9043,6 +9052,170 @@ async fn metas_networks_are_a_known_peer_and_anyone_elses_are_not() {
             .await
             .expect("peer"),
         Peer::Stranger
+    );
+    test.finish().await.expect("cleanup");
+}
+
+/// The route a call to WhatsApp is placed over is found only for a bound number holding a password, on a
+/// deployment that takes WhatsApp, and carries that number's own credentials. Each way it is refused is a
+/// reason the actor logs; the ready case is the control that the refusals are not a resolver that never
+/// answers.
+#[tokio::test]
+async fn a_whatsapp_route_is_found_only_for_a_bound_number_with_its_password_stored() {
+    use siphon_pbx_control::resolve::{FlowResolver, WhatsAppReach};
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = whatsapp_resolver(database).with_master_key(Some(Arc::new(
+        siphon_pbx_core::seal::MasterKey::new([7; 32]),
+    )));
+    let reach = |number: &'static str| {
+        let resolver = &resolver;
+        let tenant = &tenant;
+        async move {
+            resolver
+                .whatsapp_route(tenant, number)
+                .await
+                .expect("the route is looked up")
+        }
+    };
+    assert!(
+        matches!(reach(BUSINESS_NUMBER).await, WhatsAppReach::Refused(_)),
+        "an unbound number has no route"
+    );
+    bind_whatsapp(database, &operator, &tenant, BUSINESS_NUMBER).await;
+    assert!(
+        matches!(reach(BUSINESS_NUMBER).await, WhatsAppReach::Refused(reason) if reason.contains("no SIP password")),
+        "a number with no password has none either"
+    );
+    siphon_pbx_core::whatsapp::bind(
+        database,
+        Actor::Operator(&operator),
+        SecretAuthority::Granted,
+        Some(&siphon_pbx_core::seal::MasterKey::new([7; 32])),
+        &tenant,
+        BUSINESS_NUMBER,
+        Some(&siphon_pbx_core::trunks::Password::new("meta-secret")),
+    )
+    .await
+    .expect("store the password");
+    let WhatsAppReach::Ready(route) = reach(BUSINESS_NUMBER).await else {
+        panic!("a bound number with a password has a route");
+    };
+    assert_eq!(route.proxy_host, "wa.meta.vc");
+    assert_eq!(route.credentials.username, BUSINESS_NUMBER);
+    assert_eq!(route.credentials.password, "meta-secret");
+    let without_key = whatsapp_resolver(database);
+    assert!(matches!(
+        without_key
+            .whatsapp_route(&tenant, BUSINESS_NUMBER)
+            .await
+            .expect("looked up"),
+        WhatsAppReach::Refused(_)
+    ));
+}
+
+/// **An organisation's own registered phone is never a WhatsApp call, whatever address it calls from.** The
+/// networks configured as Meta's are a source test and nothing more: a phone that has registered over a
+/// connection from inside them (a deployment whose proxy and phones share an address with them) still places
+/// its calls as the organisation's phone, and reaches the flow it dialled. The same address with no
+/// registration behind the connection is Meta's, and a call to a bound number is still a WhatsApp call: the
+/// positive controls beside the one that failed.
+#[tokio::test]
+async fn a_registered_phone_inside_metas_networks_is_still_the_organisations_phone_and_not_a_whatsapp_call()
+ {
+    let (test, tenant, operator) = set_up().await;
+    let database = &test.database;
+    let resolver = whatsapp_resolver(database);
+    const LINE: &str = "+15550180";
+    let claiming = publish_claiming(
+        database,
+        &operator,
+        &tenant,
+        "Line",
+        Inbound {
+            numbers: vec![LINE.to_owned(), BUSINESS_NUMBER.to_owned()],
+            ..Inbound::default()
+        },
+    )
+    .await;
+    bind_whatsapp(database, &operator, &tenant, BUSINESS_NUMBER).await;
+    let phone = "sip:192.0.2.10:47811;transport=tls";
+    registrations::record_extension(
+        database,
+        &siphon_pbx_core::instances::NodeId::default(),
+        &AorBindings {
+            aor: "sip:202@office.test:5061".to_owned(),
+            bindings: vec![Binding {
+                contact: "sip:202@192.0.2.10:47811;transport=tls".to_owned(),
+                source: Some(phone.to_owned()),
+                expires_secs: 120,
+            }],
+        },
+    )
+    .await
+    .expect("record");
+
+    // The registered phone, from inside Meta's networks, dials a number a flow claims that no WhatsApp
+    // number is bound to.
+    let own = resolver
+        .resolve(
+            LINE,
+            Some("office.test"),
+            arriving_from(phone),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &own,
+            Resolution::Live {
+                flow_id: Some(id),
+                caller: CallerOrigin::RegisteredPhone,
+                caller_extension: Some(extension),
+                ..
+            } if id == &claiming && extension.as_str() == "202"
+        ),
+        "{own:?}"
+    );
+    // The control: a connection from the same network that no phone registered is Meta's, so the number
+    // no WhatsApp number is bound to is refused, and the bound one is a WhatsApp call.
+    let unregistered = "sip:192.0.2.10:5061;transport=tls";
+    let refused = resolver
+        .resolve(
+            LINE,
+            Some("office.test"),
+            arriving_from(unregistered),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(matches!(refused, Resolution::Unknown { .. }), "{refused:?}");
+    let meta = resolver
+        .resolve(
+            BUSINESS_NUMBER,
+            Some("office.test"),
+            arriving_from(unregistered),
+            None,
+            None,
+            now(),
+        )
+        .await
+        .expect("resolve");
+    assert!(
+        matches!(
+            &meta,
+            Resolution::Live {
+                caller: CallerOrigin::WhatsApp,
+                caller_extension: None,
+                ..
+            }
+        ),
+        "{meta:?}"
     );
     test.finish().await.expect("cleanup");
 }

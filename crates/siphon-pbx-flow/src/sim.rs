@@ -870,7 +870,30 @@ impl<'scenario> World<'scenario> {
                     targets,
                     timeout_ms,
                 } => self.ring_targets(now, targets, *timeout_ms)?,
+                // A WhatsApp user is "outside" the organisation as a carrier's callee is: the scenario's
+                // `outside` answer decides how the call ends.
                 Command::DialOut { timeout_ms, .. } => self.dial_out_settles(now, *timeout_ms)?,
+                // The live resolver refuses a business number that cannot place calls before anything is
+                // placed, and the call takes the route's own port; the simulator answers the same way.
+                Command::DialWhatsApp {
+                    business_number,
+                    timeout_ms,
+                    ..
+                } => {
+                    if directory.whatsapp_number_places_calls(business_number) {
+                        self.dial_out_settles(now, *timeout_ms)?
+                    } else {
+                        self.dial_out += 1;
+                        let generation = self.dial_out;
+                        self.schedule(
+                            now,
+                            Pending::DialOutSettled {
+                                generation,
+                                event: Event::DialOutNoRoute,
+                            },
+                        );
+                    }
+                }
                 Command::Divert {
                     target, timeout_ms, ..
                 } => {
@@ -1608,6 +1631,10 @@ impl Directory for ScenarioDirectory<'_> {
 
     fn forwarding_trunks(&self) -> &[crate::ids::TrunkId] {
         self.inner.forwarding_trunks()
+    }
+
+    fn whatsapp_number_places_calls(&self, number: &str) -> bool {
+        self.inner.whatsapp_number_places_calls(number)
     }
 
     fn flow(&self, flow: &crate::ids::FlowId) -> Option<crate::directory::FlowListing> {
