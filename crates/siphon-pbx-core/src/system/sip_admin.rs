@@ -192,11 +192,14 @@ pub enum AdminRoute {
     Gateways,
     /// End every app session of one identity now: an Arnacon line taken away, or its organisation disabled.
     RevokeAppClient,
+    /// Remove the bindings one credential registered, under any address of record, selected by the digest
+    /// username the device registered with and its realm.
+    RemoveCredentialBindings,
 }
 
 impl AdminRoute {
     /// Every route, which is what a test walks to check nothing drain-shaped is among them.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Health,
         Self::Ready,
         Self::MetricsJson,
@@ -212,6 +215,7 @@ impl AdminRoute {
         Self::InvalidateCredentials,
         Self::Gateways,
         Self::RevokeAppClient,
+        Self::RemoveCredentialBindings,
     ];
 
     /// The HTTP method, as siphon-sip's router registers it. Anything else on the same path is a 405.
@@ -225,7 +229,7 @@ impl AdminRoute {
             | Self::Bans
             | Self::Calls
             | Self::Gateways => "GET",
-            Self::DropRegistration | Self::Unban => "DELETE",
+            Self::DropRegistration | Self::Unban | Self::RemoveCredentialBindings => "DELETE",
             Self::HangUpCall
             | Self::RefreshRegistrants
             | Self::RefreshGateways
@@ -253,6 +257,9 @@ impl AdminRoute {
             Self::InvalidateCredentials => "/admin/auth/cache/invalidate",
             Self::Gateways => "/admin/gateways",
             Self::RevokeAppClient => "/admin/app_clients/revoke",
+            Self::RemoveCredentialBindings => {
+                "/admin/registrations?auth_username={auth_username}&realm={realm}"
+            }
         }
     }
 
@@ -266,7 +273,8 @@ impl AdminRoute {
             | Self::RefreshRegistrants
             | Self::RefreshGateways
             | Self::InvalidateCredentials
-            | Self::RevokeAppClient => true,
+            | Self::RevokeAppClient
+            | Self::RemoveCredentialBindings => true,
             Self::Health
             | Self::Ready
             | Self::MetricsJson
@@ -308,6 +316,11 @@ enum AdminRequest {
     Gateways,
     /// The app identity whose sessions end.
     RevokeAppClient(String),
+    /// The digest username a credential registered with, and the realm it did so in.
+    RemoveCredentialBindings {
+        auth_username: String,
+        realm: String,
+    },
 }
 
 impl AdminRequest {
@@ -328,6 +341,7 @@ impl AdminRequest {
             Self::InvalidateCredentials(_) => AdminRoute::InvalidateCredentials,
             Self::Gateways => AdminRoute::Gateways,
             Self::RevokeAppClient(_) => AdminRoute::RevokeAppClient,
+            Self::RemoveCredentialBindings { .. } => AdminRoute::RemoveCredentialBindings,
         }
     }
 
@@ -388,6 +402,17 @@ impl AdminRequest {
             Self::Gateways => "/admin/gateways".to_owned(),
             // Which identity is in the body.
             Self::RevokeAppClient(_) => "/admin/app_clients/revoke".to_owned(),
+            // Both parameters are query values (siphon-sip v1.25.0 refuses an unknown one with a 400 that
+            // names it, so nothing else is ever sent), encoded because `&` or `=` in a username would
+            // otherwise add a parameter nobody asked for.
+            Self::RemoveCredentialBindings {
+                auth_username,
+                realm,
+            } => format!(
+                "/admin/registrations?auth_username={}&realm={}",
+                query_value(auth_username),
+                query_value(realm)
+            ),
         }
     }
 }
@@ -447,6 +472,15 @@ fn path_segment(value: &str) -> String {
 /// reached here unencoded could set a filter nobody asked for.
 fn query_value(value: &str) -> String {
     path_segment(value)
+}
+
+/// One binding [`SipAdmin::drop_credential_bindings`] removed.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct RemovedBinding {
+    /// The address of record it was under, as siphon-sip keys it.
+    pub aor: String,
+    /// Its Contact URI.
+    pub uri: String,
 }
 
 /// One source `failed_auth_ban` is currently holding, and for how much longer.
@@ -842,6 +876,45 @@ impl SipAdmin {
             dropped.push(binding.aor);
         }
         Ok(dropped)
+    }
+
+    /// Remove every binding the credential `auth_username` registered in `realm`, under whichever address of
+    /// record it did, and say which went. Nothing registered with it is a 404 from siphon-sip, which is
+    /// not a failure here: there was nothing to remove, which is what the caller wanted. That is how a
+    /// revoked or expired device stops being reachable at once, while the extension's other devices, which
+    /// registered with other usernames, keep their bindings.
+    ///
+    /// The removal goes through siphon-sip's own de-REGISTER path, so the registration events and the
+    /// control plane report it like any other.
+    pub async fn drop_credential_bindings(
+        &self,
+        auth_username: &str,
+        realm: &str,
+    ) -> Result<Vec<RemovedBinding>, SipAdminError> {
+        #[derive(Deserialize)]
+        struct Removed {
+            #[serde(default)]
+            removed: Vec<RemovedBinding>,
+        }
+        let request = AdminRequest::RemoveCredentialBindings {
+            auth_username: auth_username.to_owned(),
+            realm: realm.to_owned(),
+        };
+        let response = self.send(request.clone()).await?;
+        match response.status {
+            200 => {
+                let removed = self.decode::<Removed>(&request, &response)?.removed;
+                tracing::info!(
+                    %auth_username,
+                    %realm,
+                    bindings = removed.len(),
+                    "removed the bindings of a credential that was revoked or expired"
+                );
+                Ok(removed)
+            }
+            404 => Ok(Vec::new()),
+            _ => Err(self.refusal(&request, &response)),
+        }
     }
 
     /// The sources currently banned, or [`SipAdminError::AutoBanOff`] when siphon-sip is not watching.
@@ -1402,6 +1475,92 @@ mod tests {
         assert_eq!(heads.lock().expect("heads").len(), 1);
     }
 
+    #[test]
+    fn a_credential_is_percent_encoded_into_the_query_siphon_sip_reads() {
+        // siphon-sip v1.25.0 reads `auth_username` and `realm` and answers 400 naming any other
+        // parameter, so the spelling is asserted byte for byte.
+        assert_eq!(
+            AdminRequest::RemoveCredentialBindings {
+                auth_username: "201-k3x9qa".to_owned(),
+                realm: "office.example.com".to_owned(),
+            }
+            .path(),
+            "/admin/registrations?auth_username=201-k3x9qa&realm=office.example.com"
+        );
+        // A `&` or `=` in a value would add a parameter if it went through raw.
+        assert_eq!(
+            AdminRequest::RemoveCredentialBindings {
+                auth_username: "a&realm=b c".to_owned(),
+                realm: "x.test".to_owned(),
+            }
+            .path(),
+            "/admin/registrations?auth_username=a%26realm%3Db%20c&realm=x.test"
+        );
+        assert_eq!(
+            AdminRequest::RemoveCredentialBindings {
+                auth_username: "x".to_owned(),
+                realm: "y".to_owned(),
+            }
+            .body(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn the_bindings_of_one_credential_are_removed_and_nothing_bound_is_not_a_failure() {
+        let (base_url, heads) = serving(vec![
+            (
+                200,
+                r#"{"status":"removed","auth_username":"201-k3x9qa","removed":[{"aor":"sip:201@office.example.com","uri":"sip:201@192.0.2.10:5060"}]}"#,
+            ),
+            (404, r#"{"error":"not found","auth_username":"201-k3x9qa"}"#),
+            (400, r#"{"error":"bad query","parameter":"user"}"#),
+        ]);
+        let admin = SipAdmin::new(&base_url, "s3cret").expect("a client");
+        let removed = admin
+            .drop_credential_bindings("201-k3x9qa", "office.example.com")
+            .await
+            .expect("the removal");
+        assert_eq!(
+            removed,
+            vec![RemovedBinding {
+                aor: "sip:201@office.example.com".to_owned(),
+                uri: "sip:201@192.0.2.10:5060".to_owned()
+            }]
+        );
+        // 404 is nothing bound: success with nothing removed.
+        assert!(
+            admin
+                .drop_credential_bindings("201-k3x9qa", "office.example.com")
+                .await
+                .expect("a 404 is not a failure")
+                .is_empty()
+        );
+        // The positive control for the 404 reading: any other refusal is still an error.
+        let error = admin
+            .drop_credential_bindings("201-k3x9qa", "office.example.com")
+            .await
+            .expect_err("a 400 is refused");
+        assert!(
+            matches!(error, SipAdminError::Refused { status: 400, .. }),
+            "{error:?}"
+        );
+        let heads = heads.lock().expect("the recorded heads").clone();
+        for head in &heads {
+            assert!(
+                head.starts_with(
+                    "DELETE /admin/registrations?auth_username=201-k3x9qa&realm=office.example.com HTTP/1.1\r\n"
+                ),
+                "{head}"
+            );
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("authorization: bearer s3cret\r\n"),
+                "{head}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_app_identity_is_revoked_by_the_body_siphon_sip_reads_and_its_count_read_back() {
         // P34's route reads exactly `{"identity"}` (it denies unknown fields) and answers `{"closed": n}`;
@@ -1575,6 +1734,7 @@ mod tests {
             AdminRoute::InvalidateCredentials => 12,
             AdminRoute::Gateways => 13,
             AdminRoute::RevokeAppClient => 14,
+            AdminRoute::RemoveCredentialBindings => 15,
         }
     }
 
@@ -1651,7 +1811,7 @@ mod tests {
     fn all_holds_every_route_exactly_once() {
         let mut numbers: Vec<u8> = AdminRoute::ALL.iter().copied().map(number).collect();
         numbers.sort_unstable();
-        assert_eq!(numbers, (0..=14).collect::<Vec<u8>>());
+        assert_eq!(numbers, (0..=15).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1727,6 +1887,7 @@ mod tests {
                 "/admin/gateways/refresh",
                 "/admin/registrants/refresh",
                 "/admin/registrations/{aor}",
+                "/admin/registrations?auth_username={auth_username}&realm={realm}",
             ]
         );
         // And nothing else claims to be harmless while reaching a POST or a DELETE.
@@ -1761,6 +1922,7 @@ mod tests {
             (AdminRoute::InvalidateCredentials, "POST"),
             (AdminRoute::Gateways, "GET"),
             (AdminRoute::RevokeAppClient, "POST"),
+            (AdminRoute::RemoveCredentialBindings, "DELETE"),
         ] {
             assert_eq!(route.method(), method, "{route:?}");
         }
