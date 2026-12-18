@@ -1239,6 +1239,9 @@ async fn serve(
                     .with_teams(siphon_pbx_control::resolve::TeamsPolicy::from_config(
                         &config.teams,
                     ))
+                    .with_whatsapp(siphon_pbx_control::resolve::WhatsAppPolicy::from_config(
+                        &config.whatsapp,
+                    ))
                     .with_access_rules(Arc::clone(&access_rules))
                     .with_geo(Arc::clone(&geo))
                     // The same cluster-wide answer the queues read, so an Extension status block sees an
@@ -1566,6 +1569,7 @@ async fn serve(
         isc_sources: config.isc.trusted_networks().into(),
         originate,
         teams: Arc::new(config.teams.clone()),
+        whatsapp: Arc::new(config.whatsapp.clone()),
         // The one the rendered siphon-sip file binds, from the same function and the same environment.
         teams_listener: telephony::teams_sbc(
             &telephony::Namespace::from_environment(),
