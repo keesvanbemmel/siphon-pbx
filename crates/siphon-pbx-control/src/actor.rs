@@ -7493,6 +7493,61 @@ impl Calling<'_> {
         }
     }
 
+    /// The leg of a warm transfer's consult toward a number, through the first of the outbound flow's trunks
+    /// that resolves: built by the same [`outbound_leg`] a call out uses, so it carries that trunk's account.
+    /// A trunk that cannot be looked up, or whose account will not open, is skipped like one that is gone.
+    async fn first_consult_leg_through(
+        &mut self,
+        trunks: &[siphon_pbx_flow::ids::TrunkId],
+        number: &str,
+        caller_id: &CallerId,
+        services: &Services,
+        tenant: &TenantId,
+        domain: Option<&str>,
+    ) -> Option<OutboundLeg> {
+        let mut found = None;
+        for trunk in trunks {
+            match services
+                .resolver
+                .trunk_route(tenant, trunk.as_str(), services.clock.now())
+                .await
+            {
+                Ok(Some(route)) => {
+                    match outbound_leg(
+                        self.caller_origin,
+                        number,
+                        route,
+                        caller_id,
+                        &self.caller_number,
+                        domain,
+                    ) {
+                        Ok(built) => {
+                            self.note_trunk(&built, trunk);
+                            found = Some(built);
+                            break;
+                        }
+                        Err(reason) => tracing::warn!(
+                            sip_call_id = self.sip_call_id,
+                            trunk = trunk.as_str(),
+                            origin = ?self.caller_origin,
+                            reason,
+                            "a warm transfer's consult cannot be placed through this trunk; \
+                             skipping it"
+                        ),
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => tracing::error!(
+                    sip_call_id = self.sip_call_id,
+                    trunk = trunk.as_str(),
+                    %error,
+                    "a trunk could not be looked up for a warm transfer's consult"
+                ),
+            }
+        }
+        found
+    }
+
     /// Place a warm transfer's consult: call the destination on a leg of its own, answered by the caller's
     /// bot on a new consult session, which is told the summary and the caller facts its context setting
     /// allows, and no destinations.
@@ -7571,6 +7626,7 @@ impl Calling<'_> {
             next_hop,
             headers,
             contact_host,
+            credentials,
         ) = match &target {
             ConsultTarget::Extension { extension } => {
                 let Some(domain) = domain.as_deref() else {
@@ -7610,6 +7666,7 @@ impl Calling<'_> {
                     None,
                     Vec::new(),
                     None,
+                    None,
                 )
             }
             ConsultTarget::Number {
@@ -7617,46 +7674,16 @@ impl Calling<'_> {
                 number,
                 caller_id,
             } => {
-                let mut leg = None;
-                for trunk in trunks {
-                    match services
-                        .resolver
-                        .trunk_route(tenant, trunk.as_str(), services.clock.now())
-                        .await
-                    {
-                        Ok(Some(route)) => {
-                            match outbound_leg(
-                                self.caller_origin,
-                                number,
-                                route,
-                                caller_id,
-                                &self.caller_number,
-                                domain.as_deref(),
-                            ) {
-                                Ok(built) => {
-                                    self.note_trunk(&built, trunk);
-                                    leg = Some(built);
-                                    break;
-                                }
-                                Err(reason) => tracing::warn!(
-                                    sip_call_id = self.sip_call_id,
-                                    trunk = trunk.as_str(),
-                                    origin = ?self.caller_origin,
-                                    reason,
-                                    "a warm transfer's consult cannot be placed through this trunk; \
-                                     skipping it"
-                                ),
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => tracing::error!(
-                            sip_call_id = self.sip_call_id,
-                            trunk = trunk.as_str(),
-                            %error,
-                            "a trunk could not be looked up for a warm transfer's consult"
-                        ),
-                    }
-                }
+                let leg = self
+                    .first_consult_leg_through(
+                        trunks,
+                        number,
+                        caller_id,
+                        services,
+                        tenant,
+                        domain.as_deref(),
+                    )
+                    .await;
                 let Some(leg) = leg else {
                     return Err(failed(
                         "no trunk the outbound flow names can be reached".to_owned(),
@@ -7680,6 +7707,7 @@ impl Calling<'_> {
                     Some(leg.next_hop.clone()),
                     leg.headers.clone(),
                     leg.relay.as_ref().map(|relay| relay.contact_host.clone()),
+                    leg.credentials.clone(),
                 )
             }
         };
@@ -7729,6 +7757,7 @@ impl Calling<'_> {
             from_display,
             p_asserted_identity: pai,
             next_hop,
+            credentials,
             headers,
             timeout_secs,
             contact_host,
@@ -9538,6 +9567,9 @@ pub(crate) fn outbound_leg(
         carrier_media: route.carrier_media,
         next_hop: route.proxy_hop.unwrap_or(route.next_hop),
         relay: None,
+        // The trunk's own account, so the carrier's challenge is never answered with another trunk's that
+        // shares its host.
+        credentials: route.credentials,
     };
     match route.leaves_from {
         crate::resolve::LeavesFrom::Here => {}
@@ -9551,6 +9583,9 @@ pub(crate) fn outbound_leg(
             leg.headers
                 .push((siphon_pbx_core::cluster_hop::HEADER.to_owned(), hop));
             leg.next_hop = owner.next_hop;
+            // The hop goes to the owning node's siphon-sip, not to a carrier: that node opens the account
+            // itself for the leg it puts on the carrier, and the password does not cross the cluster.
+            leg.credentials = None;
             leg.carrier_media = siphon_pbx_core::trunks::CarrierMedia::Plain;
             leg.relay = Some(crate::control::NodeRelay {
                 node: owner.node,
@@ -9977,6 +10012,7 @@ pub(crate) mod tests {
             diversion_headers: DiversionHeaders::Both,
             leaves_from: crate::resolve::LeavesFrom::Here,
             presented_number: None,
+            credentials: None,
         }
     }
 
@@ -12334,6 +12370,11 @@ pub(crate) mod tests {
         trunk_route: Option<String>,
         /// Which node a call out through each trunk leaves from, by trunk id; this node for any other.
         trunk_leaves_from: Vec<(&'static str, crate::resolve::LeavesFrom)>,
+        /// The digest account each named trunk opens to, as the resolver opens it for a leg. A trunk not
+        /// here authenticates by address and has none.
+        trunk_accounts: Vec<(&'static str, siphon_pbx_core::trunks::DigestAccount)>,
+        /// Trunks whose password will not open, which the resolver answers with an error.
+        unopenable_trunks: Vec<&'static str>,
         /// The user the trunk authenticates as, which a call out may present as its `From`.
         trunk_identity: Option<String>,
         /// What the trunk's carrier recognises a call out by.
@@ -12416,6 +12457,8 @@ pub(crate) mod tests {
                 web_calls_released: Arc::default(),
                 trunk_route: Some("sip:carrier.test:5060;transport=udp".to_owned()),
                 trunk_leaves_from: Vec::new(),
+                trunk_accounts: Vec::new(),
+                unopenable_trunks: Vec::new(),
                 trunk_identity: Some("account".to_owned()),
                 carrier_identifies_us_by: Identification::PresentedNumber,
                 diversion_headers: DiversionHeaders::Both,
@@ -13076,8 +13119,21 @@ pub(crate) mod tests {
             let identity = self.trunk_identity.clone();
             let carrier_identifies_us_by = self.carrier_identifies_us_by;
             let diversion_headers = self.diversion_headers;
+            let credentials = self
+                .trunk_accounts
+                .iter()
+                .find(|(id, _)| *id == trunk)
+                .map(|(_, account)| account.clone());
+            let unopenable = self.unopenable_trunks.contains(&trunk);
             Box::pin(async move {
+                if unopenable {
+                    return Err(siphon_pbx_core::Error::Corrupt {
+                        what: "trunk",
+                        reason: "its password will not open".to_owned(),
+                    });
+                }
                 Ok(known.map(|route| crate::resolve::TrunkRoute {
+                    credentials,
                     proxy_hop: None,
                     carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                     next_hop: route.replace("{trunk}", trunk),
@@ -27345,6 +27401,410 @@ pub(crate) mod tests {
         .expect("a leg");
         assert_eq!(by_address.from, None);
         assert_eq!(by_address.p_asserted_identity, None);
+    }
+
+    /// The digest account a trunk opens to, as the resolver hands it to a leg.
+    fn digest_account(
+        username: &str,
+        password: &str,
+        realm: Option<&str>,
+    ) -> siphon_pbx_core::trunks::DigestAccount {
+        siphon_pbx_core::trunks::DigestAccount {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            realm: realm.map(str::to_owned),
+        }
+    }
+
+    /// A leg's account as the name and password it would answer with, `None` for a leg that has none.
+    fn account_of(leg: &OutboundLeg) -> Option<(String, String)> {
+        leg.credentials
+            .as_ref()
+            .map(|account| (account.username.clone(), account.password.clone()))
+    }
+
+    /// Two organisations whose trunks share one carrier host and port, each with its own account: siphon-sip
+    /// would answer the carrier's challenge with whichever account it found for the host, so each
+    /// organisation's leg carries its own trunk's account while addressing the same carrier.
+    #[test]
+    fn two_digest_trunks_sharing_one_carrier_host_each_carry_their_own_account() {
+        let leg_of = |account: siphon_pbx_core::trunks::DigestAccount| {
+            outbound_leg(
+                CallerOrigin::RegisteredPhone,
+                "+15550100",
+                crate::resolve::TrunkRoute {
+                    credentials: Some(account),
+                    ..carrier_route()
+                },
+                &CallerId::Caller,
+                "203",
+                Some("office.test"),
+            )
+            .expect("a leg")
+        };
+        let first = leg_of(digest_account("first-account", "first-secret", None));
+        let second = leg_of(digest_account("second-account", "second-secret", None));
+        assert_eq!(first.next_hop, second.next_hop, "one carrier host and port");
+        assert_eq!(first.uri, second.uri);
+        assert_eq!(
+            account_of(&first),
+            Some(("first-account".to_owned(), "first-secret".to_owned()))
+        );
+        assert_eq!(
+            account_of(&second),
+            Some(("second-account".to_owned(), "second-secret".to_owned()))
+        );
+    }
+
+    /// A trunk that authenticates by address answers no challenge, so its leg carries no account. The digest
+    /// trunk on the same path beside it is what makes that absence mean something.
+    #[test]
+    fn an_ip_trunk_carries_no_account_where_a_digest_trunk_on_the_same_path_carries_one() {
+        let leg_of = |credentials| {
+            outbound_leg(
+                CallerOrigin::RegisteredPhone,
+                "+15550100",
+                crate::resolve::TrunkRoute {
+                    credentials,
+                    ..carrier_route()
+                },
+                &CallerId::Caller,
+                "203",
+                Some("office.test"),
+            )
+            .expect("a leg")
+        };
+        let digest = leg_of(Some(digest_account(
+            "account",
+            "secret",
+            Some("carrier.example"),
+        )));
+        let by_address = leg_of(None);
+        assert_eq!(
+            digest.credentials.as_ref().and_then(|a| a.realm.as_deref()),
+            Some("carrier.example"),
+            "a realm the trunk stores rides along"
+        );
+        assert_eq!(
+            account_of(&digest).map(|(name, _)| name).as_deref(),
+            Some("account")
+        );
+        assert_eq!(by_address.credentials, None);
+    }
+
+    /// A leg to the node that owns the trunk goes to that node's siphon-sip, so the password stays off the
+    /// cluster hop: the owning node opens it for the leg it puts on the carrier. The same route placed from
+    /// the owning node itself carries it.
+    #[test]
+    fn a_leg_through_the_node_that_owns_the_trunk_carries_no_account_and_the_owners_own_leg_does() {
+        let route = |leaves_from| crate::resolve::TrunkRoute {
+            credentials: Some(digest_account("account", "secret", None)),
+            leaves_from,
+            ..carrier_route()
+        };
+        let relayed = outbound_leg(
+            CallerOrigin::RegisteredPhone,
+            "+15550100",
+            route(owned_by_node_a("trunk-1")),
+            &CallerId::Caller,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert!(relayed.relay.is_some());
+        assert_eq!(relayed.credentials, None);
+        let here = outbound_leg(
+            CallerOrigin::RegisteredPhone,
+            "+15550100",
+            route(crate::resolve::LeavesFrom::Here),
+            &CallerId::Caller,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        assert!(account_of(&here).is_some());
+    }
+
+    /// A leg is logged and compared in assertions; its password is in neither.
+    #[test]
+    fn a_legs_debug_never_shows_the_trunks_password() {
+        let leg = outbound_leg(
+            CallerOrigin::RegisteredPhone,
+            "+15550100",
+            crate::resolve::TrunkRoute {
+                credentials: Some(digest_account("account", "do-not-print", None)),
+                ..carrier_route()
+            },
+            &CallerId::Caller,
+            "203",
+            Some("office.test"),
+        )
+        .expect("a leg");
+        let rendered = format!("{leg:?} {:?}", leg.client_credentials());
+        assert!(!rendered.contains("do-not-print"), "{rendered}");
+        assert!(rendered.contains("account"), "the control: {rendered}");
+    }
+
+    /// A hunt down three trunks gives each leg its own trunk's account, and the trunk that authenticates by
+    /// address none.
+    #[tokio::test]
+    async fn a_hunt_gives_each_leg_its_own_trunks_account_and_an_address_trunk_none() {
+        let mut flow = dial_out_flow(CallerId::Trunk);
+        if let Some(node) = flow
+            .nodes
+            .iter_mut()
+            .find(|node| node.id.as_str() == "carrier")
+            && let Block::DialOut(dial) = &mut node.block
+        {
+            dial.trunks = vec![
+                TrunkId::from("first"),
+                TrunkId::from("by-address"),
+                TrunkId::from("second"),
+            ];
+        }
+        let mut resolver = FakeResolver::new(Lookup::Live(flow)).placed_by("201");
+        resolver.trunk_accounts = vec![
+            (
+                "first",
+                digest_account("first-account", "first-secret", None),
+            ),
+            (
+                "second",
+                digest_account("second-account", "second-secret", None),
+            ),
+        ];
+        let finished = run_call_with(
+            resolver,
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let legs: Vec<&OutboundLeg> = finished.dials_out.iter().flatten().collect();
+        assert_eq!(legs.len(), 3, "{legs:?}");
+        assert_eq!(
+            account_of(legs[0]),
+            Some(("first-account".to_owned(), "first-secret".to_owned()))
+        );
+        assert_eq!(account_of(legs[1]), None);
+        assert_eq!(
+            account_of(legs[2]),
+            Some(("second-account".to_owned(), "second-secret".to_owned()))
+        );
+    }
+
+    /// A trunk whose password will not open is not dialled without it: the hunt takes the same path as a trunk
+    /// that cannot be looked up and goes on to the next, whose leg carries its own account. The same hunt with
+    /// every trunk opening is the control that places both.
+    #[tokio::test]
+    async fn a_trunk_whose_password_will_not_open_is_skipped_and_the_next_trunk_is_placed() {
+        let hunt = |unopenable: Vec<&'static str>| async move {
+            let mut flow = dial_out_flow(CallerId::Trunk);
+            if let Some(node) = flow
+                .nodes
+                .iter_mut()
+                .find(|node| node.id.as_str() == "carrier")
+                && let Block::DialOut(dial) = &mut node.block
+            {
+                dial.trunks = vec![TrunkId::from("broken"), TrunkId::from("sound")];
+            }
+            let mut resolver = FakeResolver::new(Lookup::Live(flow)).placed_by("201");
+            resolver.trunk_accounts = vec![
+                (
+                    "broken",
+                    digest_account("broken-account", "broken-secret", None),
+                ),
+                (
+                    "sound",
+                    digest_account("sound-account", "sound-secret", None),
+                ),
+            ];
+            resolver.unopenable_trunks = unopenable;
+            run_call_with(
+                resolver,
+                handover(Some("+15550100")),
+                Plan {
+                    ring: Some(RingResult::Answered),
+                    ..Plan::default()
+                },
+                FakeHistory::default(),
+            )
+            .await
+        };
+        let control = hunt(Vec::new()).await;
+        let both: Vec<&OutboundLeg> = control.dials_out.iter().flatten().collect();
+        assert_eq!(both.len(), 2, "{both:?}");
+
+        let finished = hunt(vec!["broken"]).await;
+        let legs: Vec<&OutboundLeg> = finished.dials_out.iter().flatten().collect();
+        assert_eq!(
+            legs.len(),
+            1,
+            "only the trunk that opens is placed: {legs:?}"
+        );
+        assert_eq!(
+            account_of(legs[0]),
+            Some(("sound-account".to_owned(), "sound-secret".to_owned()))
+        );
+    }
+
+    /// With the only trunk unopenable no leg goes out at all, and the call ends rather than dialling without
+    /// the account.
+    #[tokio::test]
+    async fn a_call_out_whose_only_trunk_will_not_open_places_no_leg() {
+        let mut resolver =
+            FakeResolver::new(Lookup::Live(dial_out_flow(CallerId::Trunk))).placed_by("201");
+        resolver.trunk_accounts = vec![("carrier", digest_account("account", "secret", None))];
+        resolver.unopenable_trunks = vec!["carrier"];
+        let finished = run_call_with(
+            resolver,
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::Answered),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        assert!(
+            finished.dials_out.iter().all(Vec::is_empty),
+            "no leg without the trunk's account: {:?}",
+            finished.dials_out
+        );
+    }
+
+    /// A call forwarded out carries its trunk's account.
+    #[tokio::test]
+    async fn a_forward_out_carries_its_trunks_account() {
+        let mut resolver = FakeResolver::new(Lookup::Live(divert_out_flow(
+            siphon_pbx_flow::model::DivertReason::Unconditional,
+        )))
+        .placed_by("201");
+        resolver.trunk_accounts = vec![("carrier", digest_account("account", "secret", None))];
+        let finished = run_call_with(
+            resolver,
+            handover(Some("+15550100")),
+            Plan {
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let legs = finished.dials_out.first().expect("the divert went out");
+        assert_eq!(
+            account_of(&legs[0]),
+            Some(("account".to_owned(), "secret".to_owned()))
+        );
+    }
+
+    /// A phone's transfer out (the REFER's new leg) carries the chosen trunk's account.
+    #[tokio::test]
+    async fn a_transfer_out_by_refer_carries_the_chosen_trunks_account() {
+        let mut resolver = FakeResolver::new(Lookup::Live(ring_flow()))
+            .placed_by("201")
+            .placing_calls_out_through(dial_out_flow(CallerId::Trunk));
+        resolver.trunk_accounts = vec![("carrier", digest_account("account", "secret", None))];
+        let routed = transferred_by(
+            resolver,
+            pressed_transfer("sip:+15550199@office.test"),
+            Plan::default(),
+        )
+        .await;
+        let placed = transfers_out(&routed);
+        let [(leg, _survivor)] = placed.as_slice() else {
+            panic!("expected one transfer out, got {:?}", routed.verbs);
+        };
+        assert_eq!(
+            account_of(leg),
+            Some(("account".to_owned(), "secret".to_owned()))
+        );
+    }
+
+    /// A bot's cold transfer to a number, and a warm transfer's consult to it, both carry the trunk's account;
+    /// the consult of a transfer to one of the organisation's own phones carries none.
+    #[tokio::test(start_paused = true)]
+    async fn a_cold_and_a_warm_transfer_to_a_number_carry_the_trunks_account_and_a_phone_none() {
+        use crate::consult::ConsultInput;
+        let with_account = || {
+            let mut resolver = flow_presenting_the_main_number();
+            resolver.trunk_accounts = vec![("carrier", digest_account("account", "secret", None))];
+            resolver
+        };
+        let (after_bot, answer) = bot_transferring(named("sales"), TransferMode::Cold);
+        let cold = run_call_with(
+            with_account(),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: sales_presenting(None),
+                ring: Some(RingResult::NoAnswer),
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        drop(answer);
+        let [legs] = cold.dials_out.as_slice() else {
+            panic!("one call out: {:?}", cold.dials_out);
+        };
+        assert_eq!(
+            account_of(&legs[0]),
+            Some(("account".to_owned(), "secret".to_owned()))
+        );
+
+        let (after_bot, _answer) = bot_transferring(named("sales"), TransferMode::Warm);
+        let warm = run_call_with(
+            with_account(),
+            handover(Some(NUMBER)),
+            Plan {
+                voice_bots: vec![(BOT_ID, BOT)],
+                after_bot,
+                transfer_settings: sales_presenting(None),
+                after_consult: vec![
+                    consult(ConsultInput::Answered),
+                    consult(ConsultInput::Declined {
+                        reason: "in a meeting".to_owned(),
+                    }),
+                    CallInput::VoiceReported {
+                        report: VoiceReport::Finished,
+                    },
+                ],
+                ..Plan::default()
+            },
+            FakeHistory::default(),
+        )
+        .await;
+        let [consult_to_a_number] = warm.consult_placements.as_slice() else {
+            panic!("one consult: {:?}", warm.consult_placements);
+        };
+        assert_eq!(
+            consult_to_a_number.credentials,
+            Some(digest_account("account", "secret", None))
+        );
+
+        let (to_a_phone, _answer) = warm_call(
+            vec![
+                consult(ConsultInput::Answered),
+                consult(ConsultInput::Accepted),
+                CallInput::MediaSessionReplaced { anchored: true },
+                CallInput::Ended {
+                    reason: "bye".to_owned(),
+                    code: None,
+                    initiator: None,
+                },
+            ],
+            Plan::default(),
+        )
+        .await;
+        let [consult_to_a_phone] = to_a_phone.consult_placements.as_slice() else {
+            panic!("one consult: {:?}", to_a_phone.consult_placements);
+        };
+        assert_eq!(consult_to_a_phone.credentials, None);
     }
 
     /// **The owning node places exactly the leg the calling node built.** For every caller-ID policy and

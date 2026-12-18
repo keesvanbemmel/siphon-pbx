@@ -623,6 +623,8 @@ fn transfer_dial_to_a_phone(presented: Option<&PresentedCaller>) -> TransferDial
 fn transfer_dial_to_a_carrier(leg: &OutboundLeg) -> TransferDial {
     TransferDial {
         next_hop: Some(leg.next_hop.clone()),
+        // The trunk's own account answers the new leg's challenge, and its later ones.
+        credentials: leg.client_credentials(),
         from: leg.from.clone(),
         p_asserted_identity: leg.p_asserted_identity.clone(),
         headers: leg.headers.clone(),
@@ -2177,6 +2179,11 @@ fn outbound_arguments(
                     target[field] = serde_json::json!(value);
                 }
             }
+            // The trunk's own account, so siphon-sip never answers this carrier's challenge with another
+            // trunk's that shares its host.
+            if let Some(credentials) = leg.credentials_object() {
+                target["credentials"] = credentials;
+            }
             target
         })
         .collect();
@@ -2279,6 +2286,7 @@ mod tests {
     #[test]
     fn a_leg_to_a_trunks_owner_faces_that_nodes_engine_and_presents_this_nodes_cluster_address() {
         let relayed = OutboundLeg {
+            credentials: None,
             carrier_media: trunks::CarrierMedia::Plain,
             uri: "sip:+15550100@carrier.test".to_owned(),
             next_hop: "sip:198.51.100.2:5060;transport=tcp".to_owned(),
@@ -2294,6 +2302,7 @@ mod tests {
             }),
         };
         let here = OutboundLeg {
+            credentials: None,
             carrier_media: trunks::CarrierMedia::Srtp,
             uri: "sip:+15550100@other.test".to_owned(),
             next_hop: "sip:other.test:5061;transport=tls".to_owned(),
@@ -2337,6 +2346,7 @@ mod tests {
         // extension, which matches no account, so the INVITE is challenged for ever.
         let arguments = outbound_arguments(
             &[OutboundLeg {
+                credentials: None,
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                 relay: None,
                 uri: "sip:+15550100@carrier.test".to_owned(),
@@ -2361,6 +2371,7 @@ mod tests {
         // The caller dialled 0…; the flow sends it as E.164. Each branch's To must carry the rewritten
         // number, or a carrier routing on To is handed the national form the trunk was told to avoid.
         let leg = |host: &str| OutboundLeg {
+            credentials: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             relay: None,
             uri: format!("sip:+15550100@{host}"),
@@ -2430,6 +2441,7 @@ mod tests {
         // phone signalled — and the relay refused every packet that phone sent. The called party heard
         // silence for the whole call while the SDP, the ladder and every other counter read healthy.
         let leg = OutboundLeg {
+            credentials: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             relay: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
@@ -2467,6 +2479,7 @@ mod tests {
     /// A leg toward a carrier that takes `carrier_media`.
     fn carrier_leg(carrier_media: trunks::CarrierMedia) -> OutboundLeg {
         OutboundLeg {
+            credentials: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
             next_hop: "sip:carrier.test:5060;transport=udp".to_owned(),
             from: Some("sip:account@carrier.test".to_owned()),
@@ -2590,6 +2603,7 @@ mod tests {
     #[test]
     fn each_branch_of_a_hunt_presents_its_own_carriers_identity() {
         let leg = |host: &str, account: &str| OutboundLeg {
+            credentials: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             relay: None,
             uri: format!("sip:+15550100@{host}"),
@@ -2615,6 +2629,7 @@ mod tests {
         // `from` would be refused as a malformed URI before anything rang.
         let arguments = outbound_arguments(
             &[OutboundLeg {
+                credentials: None,
                 carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
                 relay: None,
                 uri: "sip:+15550100@carrier.test".to_owned(),
@@ -2923,6 +2938,7 @@ mod tests {
         // A divert to a number outside, and a call out, reach an answered caller by the same route a ring
         // does: one leg placed, bridged onto the anchor when it answers.
         let legs = [OutboundLeg {
+            credentials: None,
             carrier_media: siphon_pbx_core::trunks::CarrierMedia::Plain,
             relay: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
@@ -3861,6 +3877,7 @@ mod tests {
     #[test]
     fn a_transfer_out_presents_the_trunks_own_identity_and_leaves_by_the_trunk() {
         let leg = OutboundLeg {
+            credentials: None,
             carrier_media: trunks::CarrierMedia::Plain,
             relay: None,
             uri: "sip:+15550199@carrier.test".to_owned(),
@@ -3897,6 +3914,89 @@ mod tests {
         // A caller whose number cannot be written into a URI names nobody, and siphon-sip's own
         // presentation is then the better answer than one built from a guess.
         assert_eq!(transfer_dial_to_a_phone(None), TransferDial::default());
+    }
+
+    /// A carrier leg of a trunk with `account`, at one carrier host and port shared by every trunk of it.
+    fn leg_with_account(account: Option<(&str, &str, Option<&str>)>) -> OutboundLeg {
+        OutboundLeg {
+            credentials: account.map(|(username, password, realm)| {
+                siphon_pbx_core::trunks::DigestAccount {
+                    username: username.to_owned(),
+                    password: password.to_owned(),
+                    realm: realm.map(str::to_owned),
+                }
+            }),
+            ..carrier_leg(trunks::CarrierMedia::Plain)
+        }
+    }
+
+    fn targets_of(legs: &[OutboundLeg]) -> Vec<serde_json::Value> {
+        outbound_arguments(
+            legs,
+            CallerOrigin::RegisteredPhone,
+            false,
+            30_000,
+            WhenAnswered::ConnectTheWaitingCaller,
+        )["targets"]
+            .as_array()
+            .cloned()
+            .expect("a dial names its targets")
+    }
+
+    /// Two organisations whose trunks share one carrier host and port, each with its own account: the call out
+    /// of each carries its own trunk's `credentials` on its target, the realm only where the trunk stores one,
+    /// and a trunk that authenticates by address carries none.
+    #[test]
+    fn a_call_out_carries_its_own_trunks_account_where_an_address_trunk_carries_none() {
+        let targets = targets_of(&[
+            leg_with_account(Some(("first-account", "first-secret", None))),
+            leg_with_account(Some((
+                "second-account",
+                "second-secret",
+                Some("carrier.example"),
+            ))),
+            leg_with_account(None),
+        ]);
+        assert_eq!(
+            targets[0]["credentials"],
+            serde_json::json!({"username": "first-account", "password": "first-secret"})
+        );
+        assert_eq!(
+            targets[1]["credentials"],
+            serde_json::json!({
+                "username": "second-account",
+                "password": "second-secret",
+                "realm": "carrier.example"
+            })
+        );
+        assert_eq!(targets[0]["uri"], targets[1]["uri"], "one carrier host");
+        assert_eq!(targets[0]["next_hop"], targets[1]["next_hop"]);
+        assert!(targets[2].get("credentials").is_none(), "{}", targets[2]);
+    }
+
+    /// A phone's transfer out names the trunk's account on the new leg, in the client's redacting type, and
+    /// one by address names none.
+    #[test]
+    fn a_transfer_out_carries_its_trunks_account_and_never_prints_the_password() {
+        let dial = transfer_dial_to_a_carrier(&leg_with_account(Some((
+            "account",
+            "do-not-print",
+            Some("carrier.example"),
+        ))));
+        assert_eq!(
+            dial.credentials,
+            Some(
+                siphon_control_client::Credentials::new("account", "do-not-print")
+                    .realm("carrier.example")
+            )
+        );
+        let rendered = format!("{dial:?}");
+        assert!(!rendered.contains("do-not-print"), "{rendered}");
+        assert!(rendered.contains("account"), "the control: {rendered}");
+        assert_eq!(
+            transfer_dial_to_a_carrier(&leg_with_account(None)).credentials,
+            None
+        );
     }
 
     #[test]
@@ -5267,6 +5367,7 @@ mod tests {
     #[test]
     fn the_adapter_refuses_to_dial_a_carrier_for_a_whatsapp_caller_and_not_for_anyone_else() {
         let leg = OutboundLeg {
+            credentials: None,
             uri: "sip:+15550100@carrier.test".to_owned(),
             from: None,
             p_asserted_identity: None,

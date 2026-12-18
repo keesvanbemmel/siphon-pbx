@@ -164,6 +164,10 @@ struct FakeResolver {
     /// Where every trunk's calls leave from, as this node's resolver says. [`LeavesFrom::Here`] unless a
     /// test says it is another node that registered the trunk.
     leaves_from: crate::resolve::LeavesFrom,
+    /// The digest account each named trunk opens to; a trunk not here authenticates by address.
+    accounts: Vec<(&'static str, siphon_pbx_core::trunks::DigestAccount)>,
+    /// Trunks whose password will not open, which the resolver answers with an error.
+    unopenable: Vec<&'static str>,
 }
 
 impl FakeResolver {
@@ -179,6 +183,8 @@ impl FakeResolver {
             transfers: std::collections::HashMap::new(),
             settings: std::collections::HashMap::new(),
             leaves_from: crate::resolve::LeavesFrom::Here,
+            accounts: Vec::new(),
+            unopenable: Vec::new(),
         }
     }
 
@@ -350,8 +356,21 @@ impl FlowResolver for FakeResolver {
         } else {
             "second.carrier.test"
         };
+        let credentials = self
+            .accounts
+            .iter()
+            .find(|(id, _)| *id == trunk)
+            .map(|(_, account)| account.clone());
+        let unopenable = self.unopenable.contains(&trunk);
         Box::pin(async move {
+            if unopenable {
+                return Err(siphon_pbx_core::Error::Corrupt {
+                    what: "trunk",
+                    reason: "its password will not open".to_owned(),
+                });
+            }
             Ok(Some(TrunkRoute {
+                credentials,
                 proxy_hop: None,
                 next_hop: format!("sip:{host}:5060;transport=udp"),
                 identity: Some("account".to_owned()),
@@ -1555,6 +1574,7 @@ fn an_originate_to_a_bot_anchors_with_exactly_the_settings_it_changes() {
     use siphon_pbx_core::voice_bot_audio::AudioSettings;
     use siphon_pbx_core::voice_bot_media::BotMedia;
     let placement = |audio: Option<AudioSettings>| Placement {
+        credentials: None,
         channel: "pbx-originate-1".to_owned(),
         target: Target::Uri("sip:+15550100@203.0.113.10".to_owned()),
         profile: "bot_turns",
@@ -3801,4 +3821,134 @@ async fn a_call_placed_with_a_flow_that_is_not_there_places_nothing_and_says_why
         record.outcome
     );
     assert!(wrong.placer.placements().is_empty());
+}
+
+/// A leg to a carrier reaches the wire with its trunk's own digest account, and one to a phone or another node
+/// without: the originate's options are what siphon-sip answers the carrier's challenge from.
+#[test]
+fn an_originate_to_a_carrier_carries_its_trunks_account_and_one_to_a_phone_carries_none() {
+    let placement = |credentials: Option<siphon_pbx_core::trunks::DigestAccount>| Placement {
+        credentials,
+        channel: "pbx-originate-1".to_owned(),
+        target: Target::Uri("sip:+15550100@carrier.test:5060".to_owned()),
+        profile: "bot_turns",
+        ws_uri: None,
+        bot: None,
+        from: None,
+        from_display: None,
+        p_asserted_identity: None,
+        next_hop: Some("sip:carrier.test:5060;transport=udp".to_owned()),
+        headers: Vec::new(),
+        timeout_secs: 30,
+        contact_host: None,
+    };
+    let account = siphon_pbx_core::trunks::DigestAccount {
+        username: "account".to_owned(),
+        password: "do-not-print".to_owned(),
+        realm: Some("carrier.example".to_owned()),
+    };
+    let carrier = super::originate_options(&placement(Some(account)));
+    assert_eq!(
+        carrier.credentials,
+        Some(
+            siphon_control_client::Credentials::new("account", "do-not-print")
+                .realm("carrier.example")
+        )
+    );
+    assert!(
+        !format!("{carrier:?}").contains("do-not-print"),
+        "the options are safe to log"
+    );
+    assert_eq!(super::originate_options(&placement(None)).credentials, None);
+}
+
+fn account(name: &str) -> siphon_pbx_core::trunks::DigestAccount {
+    siphon_pbx_core::trunks::DigestAccount {
+        username: format!("{name}-account"),
+        password: format!("{name}-secret"),
+        realm: None,
+    }
+}
+
+/// A call placed to a bot, and one placed with a flow, leave through their trunk carrying that trunk's own
+/// account, and the trunk that authenticates by address beside it carries none. Two trunks on one path, the
+/// second the control.
+#[tokio::test]
+async fn a_placed_call_carries_its_trunks_own_account_through_a_bot_and_a_flow() {
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK, SECOND_TRUNK])));
+    resolver.accounts = vec![(FIRST_TRUNK, account("first"))];
+    let bot_harness = harness(
+        resolver,
+        vec![
+            placed(vec![ended("rejected", Some(503))]),
+            Script::Placed {
+                first: vec![answered()],
+                on_hangup: vec![ended("bye", None)],
+                on_dial_out: Vec::new(),
+                report: Some(VoiceReport::Finished),
+            },
+        ],
+    );
+    bot_harness.run(to_the_bot()).await;
+    let placements = bot_harness.placer.placements();
+    assert_eq!(placements.len(), 2);
+    assert_eq!(placements[0].credentials, Some(account("first")));
+    assert_eq!(placements[1].credentials, None, "an address trunk");
+
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK])))
+        .with_the_flow_to_run(announce_record_bot(60));
+    resolver.accounts = vec![(FIRST_TRUNK, account("first"))];
+    let flow_harness = harness(
+        resolver,
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+    );
+    flow_harness
+        .placer
+        .plays_finish
+        .store(true, Ordering::Relaxed);
+    flow_harness.run(to_the_flow()).await;
+    let placement = flow_harness.placer.placements().pop().expect("placed");
+    assert_eq!(placement.credentials, Some(account("first")));
+}
+
+/// A trunk whose password will not open is not placed on, and the call goes on to the next trunk: the same
+/// path as a trunk that cannot be looked up. The control is the same pair of trunks both opening.
+#[tokio::test]
+async fn a_trunk_whose_password_will_not_open_is_not_placed_on_and_the_next_one_is() {
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK, SECOND_TRUNK])));
+    resolver.accounts = vec![
+        (FIRST_TRUNK, account("first")),
+        (SECOND_TRUNK, account("second")),
+    ];
+    resolver.unopenable = vec![FIRST_TRUNK];
+    let harness = harness(
+        resolver,
+        vec![Script::Placed {
+            first: vec![answered()],
+            on_hangup: vec![ended("bye", None)],
+            on_dial_out: Vec::new(),
+            report: Some(VoiceReport::Finished),
+        }],
+    );
+    harness.run(to_the_bot()).await;
+    let placements = harness.placer.placements();
+    assert_eq!(placements.len(), 1, "{placements:?}");
+    assert_eq!(placements[0].credentials, Some(account("second")));
+}
+
+/// With the only trunk unopenable nothing is placed, and the call ends instead of dialling without its
+/// account.
+#[tokio::test]
+async fn a_call_whose_only_trunk_will_not_open_places_nothing() {
+    let mut resolver = FakeResolver::new(Some(outbound(&[FIRST_TRUNK])));
+    resolver.accounts = vec![(FIRST_TRUNK, account("first"))];
+    resolver.unopenable = vec![FIRST_TRUNK];
+    let harness = harness(resolver, Vec::new());
+    harness.run(to_the_bot()).await;
+    assert!(harness.placer.placements().is_empty());
 }

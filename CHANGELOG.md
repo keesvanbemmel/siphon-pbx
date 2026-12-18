@@ -73,6 +73,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Changed
 
+- **siphon-sip 1.24.3, control client 0.20.0; each digest trunk's legs carry that trunk's own credentials.** Every leg
+  toward a carrier now names the digest account of the trunk it goes through (its username, password and, where the
+  trunk stores one, realm), opened from the stored password for that call only: a call out, a hunt, a forward, a
+  phone's transfer out and REFER, a bot's cold, warm and REFER transfer, a placed call and a call-back. Trunks sharing
+  one carrier host and port therefore never answer each other's challenges. A trunk that authenticates by address
+  carries none, and a digest trunk whose password cannot be opened (no master key, an unreadable row) is not placed on:
+  the call takes the next trunk or the flow's no-route port. The hop to another node carries no password; the node
+  that owns the trunk opens it for the leg it puts on the carrier.
 - **siphon-sip 1.24.1.** siphon-sip now retransmits its own 2xx to a re-INVITE it answers (a re-offer, a leg whose
   session may not be modified, an offerless refresh) until the ACK arrives (RFC 3261 section 13.3.1.4), so a lost
   2xx no longer leaves the far end's re-INVITE unanswered. No API change; the control client stays 0.19.0.
