@@ -40,6 +40,10 @@ import srtp
 
 PACKET_MS = 20
 PCMU_SILENCE = b"\xff" * 160
+# What the fake sends is PCMU, so it says so: the payload type its own answer lists first, never the one the
+# peer's offer led with (a consult's early offer leads with Opus), which an engine decoding the answered format
+# refuses.
+PCMU_PAYLOAD_TYPE = 0
 
 
 # ── parsing ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -184,6 +188,20 @@ def media_of(sdp):
     }
 
 
+def is_a_delayed_offer(message):
+    """Whether `message` is a new call's INVITE without an offer, which Direct Routing refuses ("doesn't
+    support Delayed Offer Invite (Invite without SDP)"). A re-INVITE inside a dialog, which has a To tag, is
+    not a new call."""
+    to = header(message, "To") or ""
+    return media_of(body_of(message)) is None and ";tag=" not in to
+
+
+def is_a_reinvite(message):
+    """Whether `message` is an INVITE inside a dialog this side already answered: its To carries our tag
+    (RFC 3261 section 12.2.1.1). It is answered in that dialog, never as a new call."""
+    return ";tag=" in (header(message, "To") or "")
+
+
 def sdp(address, port, inline, tag="1"):
     """An offer or an answer of SDES-SRTP audio, G.711 and telephone events, as Teams' media processors
     make one: no ICE, since media bypass is not used."""
@@ -285,11 +303,22 @@ class Media:
         self.received = 0
         self.authenticated = 0
         self.sources = set()
+        self.lock = threading.Lock()
+        self.remote = None
+        self.theirs = None
+
+    def follow(self, remote):
+        """Take a re-offer (media_of of it): send to its address from now on and authenticate under its key.
+        A re-offer may change both (RFC 3264 section 8, RFC 4568 section 7.1.4), as a consult's join does when
+        it moves the leg onto the caller's engine call."""
+        with self.lock:
+            self.remote = remote
+            self.theirs = srtp.Context(remote["inline"]) if remote.get("inline") else None
 
     def run(self, remote, seconds):
         """Send for `seconds` to `remote` (media_of of the other side's SDP), counting what comes back."""
         ours = srtp.Context(self.inline)
-        theirs = srtp.Context(remote["inline"]) if remote.get("inline") else None
+        self.follow(remote)
         ssrc = secrets.randbits(32)
         self.sock.settimeout(0.005)
         deadline = time.monotonic() + seconds
@@ -297,9 +326,11 @@ class Media:
         sequence = secrets.randbelow(1000)
         while time.monotonic() < deadline:
             now = time.monotonic()
+            with self.lock:
+                remote, theirs = self.remote, self.theirs
             if now >= next_send:
                 packet = srtp.rtp_packet(sequence, sequence * 160, ssrc, PCMU_SILENCE,
-                                         remote["payload_type"])
+                                         PCMU_PAYLOAD_TYPE)
                 self.sock.sendto(ours.protect(packet), (remote["address"], remote["port"]))
                 self.sent += 1
                 sequence += 1
@@ -398,12 +429,42 @@ def serve(arguments):
                                              ['Reason: Q.850;cause=63;text="%s"' % refusal]))
                 elif method == "OPTIONS":
                     connection.send(response(message, "200 OK"))
+                elif method == "INVITE" and is_a_reinvite(message):
+                    # A re-INVITE (a bridge, a hold, a refresh): answered in the dialog it belongs to, with
+                    # the To unchanged and this side's own port and key, as Microsoft keeps its session; the
+                    # media follows the re-offer's address and key.
+                    contact = "Contact: <sip:%s:%s;transport=tls>" % (host, port)
+                    offer = media_of(body_of(message))
+                    with calls_lock:
+                        entry = calls.get(header(message, "Call-ID")) or \
+                            late_offers.get(header(message, "Call-ID"))
+                    media = entry[0] if isinstance(entry, tuple) else entry
+                    log({"event": "reinvite", "call_id": header(message, "Call-ID"),
+                         "known": media is not None})
+                    if media is None:
+                        connection.send(response(message, "481 Call/Transaction Does Not Exist"))
+                        continue
+                    if offer and isinstance(entry, tuple):
+                        media.follow(offer)
+                    answer = sdp(host, media.port, media.inline,
+                                 offer["crypto_tag"] if offer and offer["crypto_tag"] else "1")
+                    connection.send(response(message, "200 OK", [contact], body=answer))
                 elif method == "INVITE":
                     offer = media_of(body_of(message))
                     contact = "Contact: <sip:%s:%s;transport=tls>" % (host, port)
                     to = "%s;tag=ms%s" % (header(message, "To"), secrets.token_hex(4))
                     connection.send(response(message, "100 Trying"))
                     called = user_of(uri)
+                    if is_a_delayed_offer(message):
+                        # Direct Routing "doesn't support Delayed Offer Invite (Invite without SDP)". A call
+                        # that reaches Teams only because this fake answered an offerless INVITE would pass
+                        # here and fail against Microsoft, so a new call without an offer is refused. The
+                        # response code is this fake's choice (488, RFC 3261 section 21.4.26); Microsoft's
+                        # own is not documented.
+                        log({"event": "delayed_offer_refused", "call_id": header(message, "Call-ID"),
+                             "uri": uri})
+                        connection.send(response(message, "488 Not Acceptable Here", to=to))
+                        continue
                     if called in arguments.refuse:
                         # Before any 101-199: this proxy reached nobody, so a dial may try the next.
                         connection.send(response(message, "503 Service Unavailable", to=to))

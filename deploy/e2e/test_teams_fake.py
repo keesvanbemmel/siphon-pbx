@@ -1,7 +1,11 @@
 """The pure parts of teams_fake.py: what it reads off a message, which teams.sh asserts on."""
 
+import socket
+import threading
+import time
 import unittest
 
+import srtp
 import teams_fake
 
 
@@ -100,6 +104,24 @@ class Reading(unittest.TestCase):
         to = teams_fake.header(ringing, "To")
         self.assertEqual(teams_fake.header(teams_fake.response(request, "200 OK", to=to), "To"), to)
 
+    def test_a_new_call_without_an_offer_is_a_delayed_offer_and_one_with_an_offer_or_a_dialog_is_not(self):
+        head = "\r\n".join([
+            "INVITE sip:+15550101@192.0.2.4;user=phone SIP/2.0",
+            "Via: SIP/2.0/TLS 192.0.2.1:5068;branch=z9hG4bK1",
+            "From: <sip:+15550142@office.sbc.example.test>;tag=a",
+            "To: <sip:+15550101@192.0.2.4;user=phone>",
+            "Call-ID: c1",
+            "CSeq: 1 INVITE",
+        ])
+        offerless = head + "\r\nContent-Length: 0\r\n\r\n"
+        offer = teams_fake.sdp("192.0.2.4", 46000, "a" * 40)
+        offered = head + "\r\nContent-Type: application/sdp\r\nContent-Length: %d\r\n\r\n%s" % (len(offer), offer)
+        in_dialog = offerless.replace("user=phone>\r\n", "user=phone>;tag=ms1\r\n", 1)
+        self.assertTrue(teams_fake.is_a_delayed_offer(offerless))
+        self.assertFalse(teams_fake.is_a_delayed_offer(offered))
+        self.assertIn(";tag=ms1", teams_fake.header(in_dialog, "To"))
+        self.assertFalse(teams_fake.is_a_delayed_offer(in_dialog))
+
 
 BASE = "sbc.example.test"
 DERIVED = "office.sbc.example.test"
@@ -111,6 +133,77 @@ def request(via_host, contact_host, contact_port="5068", method="INVITE"):
         "%s sip:+15550101@192.0.2.40;user=phone SIP/2.0\r\n"
         "Via: SIP/2.0/TLS %s:5068;branch=z9hG4bK1\r\n%s\r\n" % (method, via_host, contact)
     )
+
+
+class Reinvite(unittest.TestCase):
+    def test_an_invite_inside_a_dialog_is_a_reinvite_and_a_new_call_is_not(self):
+        inside = "INVITE sip:192.0.2.4:5096 SIP/2.0\r\nTo: <sip:+15550101@192.0.2.4>;tag=ms0a1b2c3d\r\n\r\n"
+        new_call = "INVITE sip:+15550101@192.0.2.4 SIP/2.0\r\nTo: <sip:+15550101@192.0.2.4>\r\n\r\n"
+        self.assertTrue(teams_fake.is_a_reinvite(inside))
+        self.assertFalse(teams_fake.is_a_reinvite(new_call))
+
+    def test_a_response_inside_the_dialog_keeps_the_one_to_tag_it_has(self):
+        inside = ("INVITE sip:192.0.2.4:5096 SIP/2.0\r\nVia: SIP/2.0/TLS 192.0.2.1\r\nFrom: <sip:a@x>;tag=a\r\n"
+                  "To: <sip:+15550101@192.0.2.4>;tag=ms0a1b2c3d\r\nCall-ID: c\r\nCSeq: 2 INVITE\r\n\r\n")
+        answered = teams_fake.response(inside, "200 OK")
+        to = [line for line in answered.split("\r\n") if line.startswith("To:")][0]
+        self.assertEqual(to.count(";tag="), 1)
+        self.assertIn(";tag=ms0a1b2c3d", to)
+
+    def test_a_re_offer_moves_the_media_to_its_address_and_key(self):
+        # The join of a consult re-offers the Teams leg from another engine call: a new port and a new
+        # a=crypto key (RFC 4568 section 7.1.4). The fake has to send there and check SRTP under that key,
+        # or it reports the media after the join as failing authentication.
+        first, second = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), \
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        for engine in (first, second):
+            engine.bind(("127.0.0.1", 0))
+            engine.settimeout(0.05)
+        first_key, second_key = teams_fake.new_inline(), teams_fake.new_inline()
+        media = teams_fake.Media("127.0.0.1")
+        running = threading.Thread(target=media.run, args=(
+            {"address": "127.0.0.1", "port": first.getsockname()[1], "payload_type": 0, "inline": first_key},
+            1.0))
+        running.start()
+        time.sleep(0.2)
+        media.follow({"address": "127.0.0.1", "port": second.getsockname()[1], "payload_type": 0,
+                      "inline": second_key})
+        before = media.authenticated
+        engine_key = srtp.Context(second_key)
+        heard = 0
+        for sequence in range(20):
+            second.sendto(engine_key.protect(srtp.rtp_packet(sequence, sequence * 160, 7, b"\xff" * 160, 0)),
+                          ("127.0.0.1", media.port))
+            try:
+                second.recvfrom(4096)
+                heard += 1
+            except socket.timeout:
+                pass
+        running.join()
+        first.close()
+        second.close()
+        self.assertGreater(heard, 0)
+        self.assertGreaterEqual(media.authenticated - before, 15)
+
+    def test_the_audio_it_sends_carries_the_payload_type_it_answered_not_the_one_the_offer_led_with(self):
+        # A consult's early offer leads with Opus (111) and the fake answers G.711 only, so what it sends is
+        # PCMU and must say so: an engine that decodes the answered format refuses a packet marked 111.
+        engine = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        engine.bind(("127.0.0.1", 0))
+        engine.settimeout(0.5)
+        engine_key = teams_fake.new_inline()
+        media = teams_fake.Media("127.0.0.1")
+        running = threading.Thread(target=media.run, args=(
+            {"address": "127.0.0.1", "port": engine.getsockname()[1], "payload_type": 111,
+             "inline": engine_key},
+            0.3))
+        running.start()
+        data, _ = engine.recvfrom(4096)
+        running.join()
+        engine.close()
+        packet = srtp.Context(media.inline).unprotect(data)
+        self.assertIsNotNone(packet)
+        self.assertEqual(packet[1] & 0x7F, 0)
 
 
 class IdentityFault(unittest.TestCase):
