@@ -356,6 +356,48 @@ pub fn outgoing(
     }
 }
 
+/// The number a call **delivered** (an inbound call's Request-URI user part) as it goes on the wire in
+/// `form`.
+///
+/// Not [`outgoing`], which reads its number as a person in the organisation dialled it: a carrier that
+/// delivers the full international number with its `+` left off has written no prefix a desk phone would,
+/// so that reading finds no E.164 form, and a call routed in as one of our numbers could not be sent on.
+/// The forms that need E.164 read the number with [`delivered_e164`], the one reading of a delivered
+/// number; the forms that take the digits as they came get them as they came.
+pub fn outgoing_delivered(
+    plan: Option<&NumberPlan>,
+    delivered: &str,
+    form: &NumberForm,
+) -> Result<String, Unwritable> {
+    match form {
+        NumberForm::AsDialled | NumberForm::Digits { .. } => outgoing(plan, delivered, form),
+        NumberForm::E164 | NumberForm::NationalDialling => match delivered_e164(plan, delivered) {
+            Some(e164) => outgoing(plan, &e164, form),
+            None if plan.is_none() => Err(Unwritable::NoDiallingPlan),
+            None => Err(Unwritable::NoSuchForm),
+        },
+    }
+}
+
+/// The number a dial out sends, in `form`, read the way the call's number was written.
+///
+/// On an inbound call (`delivered`) a carrier wrote it, often in full international form with its `+` left
+/// off: the router already took it as one of our numbers under that reading, so the dial out has to read it
+/// the same way ([`outgoing_delivered`]), or a call routed in could not be sent on. On an outbound call a
+/// person dialled it, and their prefixes are what say which country it is in ([`outgoing`]).
+pub fn outgoing_for_call(
+    delivered: bool,
+    plan: Option<&NumberPlan>,
+    dialled: &str,
+    form: &NumberForm,
+) -> Result<String, Unwritable> {
+    if delivered {
+        outgoing_delivered(plan, dialled, form)
+    } else {
+        outgoing(plan, dialled, form)
+    }
+}
+
 /// What can be said about a dialled number with no plan to read it against: nothing places it in a
 /// country, so it reaches [`Destination::Other`], and it has an E.164 form only when it was written with
 /// its `+`.
@@ -827,6 +869,73 @@ mod tests {
         );
         // A national number whose prefix no plan names says nothing about its country.
         assert_eq!(delivered_e164(None, "05550100"), None);
+    }
+
+    #[test]
+    fn a_delivered_international_number_without_its_plus_goes_out_in_e164_and_national_form() {
+        let plan = continental();
+        // The number a carrier delivers with its `+` left off, to a number in the plan's own country.
+        let delivered = "995550100";
+        assert_eq!(
+            outgoing_delivered(Some(&plan), delivered, &NumberForm::E164),
+            Ok("+995550100".to_owned())
+        );
+        assert_eq!(
+            outgoing_delivered(Some(&plan), delivered, &NumberForm::NationalDialling),
+            Ok("05550100".to_owned())
+        );
+        // The control: the same digits read as dialled at a desk phone carry no prefix, so they have no E.164
+        // form. That is the reading an inbound call's number must not be given.
+        assert_eq!(
+            outgoing(Some(&plan), delivered, &NumberForm::E164),
+            Err(Unwritable::NoSuchForm)
+        );
+    }
+
+    #[test]
+    fn a_delivered_number_keeps_its_digits_in_the_forms_that_take_them_as_they_came() {
+        let plan = continental();
+        assert_eq!(
+            outgoing_delivered(Some(&plan), "995550100", &NumberForm::AsDialled),
+            Ok("995550100".to_owned())
+        );
+        assert_eq!(
+            outgoing_delivered(
+                Some(&plan),
+                "995550100",
+                &NumberForm::Digits {
+                    strip_prefix: "99".to_owned(),
+                    prepend: "0".to_owned(),
+                }
+            ),
+            Ok("05550100".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_delivered_number_with_no_e164_reading_is_refused_rather_than_guessed() {
+        let plan = no_national_prefix();
+        // `read` would place a long number starting with 0 at home in this plan; a carrier's `0` names no
+        // country, so the delivered reading has nothing to send in E.164.
+        assert_eq!(
+            outgoing_delivered(Some(&plan), "05550100123", &NumberForm::E164),
+            Err(Unwritable::NoSuchForm)
+        );
+        // A short code has no E.164 form either way.
+        assert_eq!(
+            outgoing_delivered(Some(&plan), "202", &NumberForm::E164),
+            Err(Unwritable::NoSuchForm)
+        );
+        // Without a plan the national form cannot be written, and the reason says why.
+        assert_eq!(
+            outgoing_delivered(None, "995550100", &NumberForm::NationalDialling),
+            Err(Unwritable::NoDiallingPlan)
+        );
+        // The positive control without a plan: the length rule still gives E.164.
+        assert_eq!(
+            outgoing_delivered(None, "995550100", &NumberForm::E164),
+            Ok("+995550100".to_owned())
+        );
     }
 
     #[test]

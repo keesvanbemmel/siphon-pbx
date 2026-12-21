@@ -24,9 +24,9 @@ use crate::ids::{
 };
 use crate::model::{
     Block, BlockKind, BotPool, CallHandlingChange, CalleeLanguage, CallerId, DivertReason,
-    DivertTarget, Flow, IvrMenu, ListenChannels, ListenDirection, MailboxOwner, OwnMailbox,
-    PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource, VoicemailTarget,
-    port, variable,
+    DivertTarget, Flow, FlowDirection, IvrMenu, ListenChannels, ListenDirection, MailboxOwner,
+    OwnMailbox, PickUpFrom, RejectCause, RingStrategy, Ringing, ToggleSetting, ValueSource,
+    VoicemailTarget, port, variable,
 };
 use crate::numbers::{self, NumberForm};
 use crate::queue::{FailoverReason, QueueAgent};
@@ -1546,7 +1546,11 @@ fn trunks_taking(directory: &dyn Directory, dialled: &str, trunks: &[TrunkId]) -
 /// the plan reads as an extension is the organisation's own phone and is never sent to Meta, and a business
 /// number that is not bound to WhatsApp with its SIP password stored cannot place the call at all. Both are
 /// refused here, before any command, so the flow takes its `no_route` port with the reason in its trace.
-fn whatsapp_number_to_dial(dialled: &str, directory: &dyn Directory) -> Result<String, String> {
+fn whatsapp_number_to_dial(
+    dialled: &str,
+    delivered: bool,
+    directory: &dyn Directory,
+) -> Result<String, String> {
     // Whether the business number can place calls (bound, its password stored) is not asked here: the live
     // backend's resolver is the authority, reads it at the moment of the call and logs why it refuses one,
     // and answers with `DialOutNoRoute`. A second answer from the flow's snapshot would refuse a call
@@ -1558,8 +1562,13 @@ fn whatsapp_number_to_dial(dialled: &str, directory: &dyn Directory) -> Result<S
             "{dialled:?} is shaped like an extension, which is never sent to WhatsApp, so it was never placed"
         ));
     }
-    let number = numbers::outgoing(directory.number_plan(), dialled, &NumberForm::E164)
-        .map_err(|unwritable| unwritable_reason(dialled, unwritable))?;
+    let number = numbers::outgoing_for_call(
+        delivered,
+        directory.number_plan(),
+        dialled,
+        &NumberForm::E164,
+    )
+    .map_err(|unwritable| unwritable_reason(dialled, unwritable))?;
     if crate::model::NumericNumber::parse(&number).is_none() {
         return Err(format!(
             "{dialled:?} is not a number WhatsApp can be called on: it needs the full international number"
@@ -2438,8 +2447,9 @@ impl CallExecutor {
                 }
                 Block::DialOut(block) => {
                     let dialled = self.variable(variable::DIALLED_NUMBER).to_owned();
+                    let delivered = self.flow.direction() == Some(FlowDirection::Inbound);
                     if let Some(route) = &block.whatsapp {
-                        match whatsapp_number_to_dial(&dialled, directory) {
+                        match whatsapp_number_to_dial(&dialled, delivered, directory) {
                             Ok(number) => {
                                 out.push(Command::DialWhatsApp {
                                     business_number: route.business_number.clone(),
@@ -2477,7 +2487,8 @@ impl CallExecutor {
                                 out,
                             )
                         } else {
-                            match numbers::outgoing(
+                            match numbers::outgoing_for_call(
+                                delivered,
                                 directory.number_plan(),
                                 &dialled,
                                 &block.number,
