@@ -9,7 +9,7 @@
 // them, so it is restated here for this test crate only.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -356,6 +356,7 @@ fn scenario(start: &str) -> Scenario {
         ringing_elsewhere: Vec::new(),
         pickups: None,
         outside: None,
+        trunks_at_limit: BTreeSet::new(),
         bot: None,
         prepare: None,
         refer: None,
@@ -4795,6 +4796,47 @@ fn a_dial_out_leaves_by_the_port_that_says_what_the_far_end_did() {
     }
 }
 
+/// **A dial out whose every trunk is at its limit leaves by `no_route`** without asking the carrier, which here
+/// would answer; the controls are the same dial with room on one of two trunks, and with no trunk at its limit.
+#[test]
+fn a_dial_out_whose_every_trunk_is_at_its_limit_leaves_by_no_route() {
+    let over = |trunks: &[&str], at_limit: &[&str]| {
+        let flow = Build::outbound()
+            .node(
+                "out",
+                Block::DialOut(DialOut {
+                    trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+                    every_outbound_trunk: false,
+                    whatsapp: None,
+                    number: NumberForm::E164,
+                    caller_id: CallerId::Trunk,
+                    ring_secs: 30,
+                }),
+            )
+            .wire("in", port::NEXT, "out")
+            .finish();
+        let scenario = Scenario {
+            outside: Some(OutsideAnswer::Answers { after_ms: 4_000 }),
+            trunks_at_limit: at_limit.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+            ..dialling("0015550100")
+        };
+        run_with(flow, &with_trunk(), &scenario)
+    };
+    let full = over(&["carrier", "backup"], &["carrier", "backup"]);
+    assert_eq!(ended_at_node(&full), format!("end:out:{}", port::NO_ROUTE));
+
+    for room in [
+        over(&["carrier", "backup"], &["carrier"]),
+        over(&["carrier"], &[]),
+    ] {
+        assert!(
+            matches!(&room.outcome, Outcome::DialledOut { .. }),
+            "ended as {:?}",
+            room.outcome
+        );
+    }
+}
+
 /// A flow whose dial out catches nothing: every failure port left unconnected, which the validator
 /// allows because the far end's own answer is what such a call ends on.
 fn outbound_uncaught(does: Option<OutsideAnswer>) -> Simulation {
@@ -4869,6 +4911,55 @@ fn an_uncaught_port_with_nothing_said_falls_back_to_the_response_it_stands_for()
             simulation.outcome
         );
     }
+}
+
+/// **The simulator twin of the live stack's trunk-limit step**: a dial out whose only trunk is at its limit, with
+/// nothing wired to `no_route`, answers the caller 503 although the carrier would have answered. The control is
+/// the same flow with the trunk's limit not reached, which the carrier answers.
+#[test]
+fn an_uncaught_dial_out_over_a_trunk_at_its_limit_answers_503_and_with_room_it_is_answered() {
+    let flow = Arc::new(Flow {
+        name: "uncaught".to_owned(),
+        nodes: vec![
+            Node {
+                id: NodeId::from("in"),
+                position: Position::default(),
+                label: None,
+                block: Block::Outbound,
+            },
+            Node {
+                id: NodeId::from("out"),
+                position: Position::default(),
+                label: None,
+                block: dial_out_block(),
+            },
+        ],
+        edges: vec![Edge {
+            from: NodeId::from("in"),
+            port: PortId::from(port::NEXT),
+            to: NodeId::from("out"),
+        }],
+    });
+    let over = |at_limit: &[&str]| {
+        let scenario = Scenario {
+            outside: Some(OutsideAnswer::Answers { after_ms: 2_000 }),
+            trunks_at_limit: at_limit.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
+            ..dialling("0015550100")
+        };
+        run_with(Arc::clone(&flow), &with_trunk(), &scenario)
+    };
+    let full = over(&["carrier"]);
+    assert!(
+        matches!(&full.outcome, Outcome::Relayed { code: 503, .. }),
+        "{:?}",
+        full.outcome
+    );
+    let room = over(&[]);
+    assert!(
+        matches!(&room.outcome, Outcome::DialledOut { .. }),
+        "{:?}",
+        room.outcome
+    );
 }
 
 #[test]
