@@ -103,14 +103,19 @@ All notable changes to siphon-pbx are documented here. The format follows
   elsewhere was refused as unavailable. It now goes to that node's siphon-sip with the signed hop, as a ring does,
   and that node rings its own binding with the profile it needs (phone or browser). An extension registered on the
   node that holds the call is still transferred by `{aor}`. A bot's cold transfer already rang through the hop.
-  A warm transfer's consult and a bot's placed call to an extension still use `{aor}` on this node only.
 - **A transfer to an extension registered only from a browser is offered the browser's media.** The new leg was
   always dialled with the desk-phone profile (SDES-SRTP, no ICE, no DTLS), which a browser cannot answer, so the
   transfer failed and the caller stayed where they were. It now takes the form a ring to that browser takes (full
   ICE, DTLS-SRTP, Opus), chosen by who stays on the call: a WhatsApp caller handed to a browser keeps Meta's Opus
   over SDES on its own half. A transfer to a phone is unchanged. The browser e2e now transfers a call to a browser.
-  Part of #615. A transfer to an extension registered only on another node still rings this node's registrar and
-  reaches nobody; that is not fixed here.
+  Part of #615.
+- **A voice bot's warm-transfer consult and a call placed to an extension reach one registered on another node.**
+  Both asked siphon-sip for `{aor}`, which resolves against this node's registrar only, so an extension held only
+  by another node was refused (the caller was handed back to the bot, a placed call failed). The leg now goes to the
+  other node's siphon-sip with the signed hop, as a ring does. An extension registered on this node is unchanged.
+  An extension registered only from a browser is still offered the desk-phone media on a consult: the bridge that
+  joins the caller re-anchors the browser's leg on a new engine call without a new DTLS association, so the joined
+  call would be silent; that waits on siphon-sip and siphon-rtp. The cluster e2e consults an extension on each node.
 - **A caller joining a queue in the instant its task retires is no longer left on hold music with no engine.** The
   send into the task's mailbox succeeded because the task had not dropped it yet, and the message was dropped unread.
   A join now waits for the task to say it has the caller; a task that stops (idle retire or lost lease) closes its
