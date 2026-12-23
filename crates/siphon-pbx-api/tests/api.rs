@@ -17228,6 +17228,8 @@ fn token_route(method: &str, path: &str) -> bool {
     }
     // The queue status is the console's too, in the queues section.
     if path == "/api/v1/queues/status" {
+        return false;
+    }
     // Who is logged in to a queue is the console's too, in the queues section.
     if path.starts_with("/api/v1/queues/") {
         return false;
