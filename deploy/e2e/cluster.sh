@@ -1186,6 +1186,22 @@ fi
 printf '   (%s)\n' "$listed"
 request "$second_address" office.test "$office_cookies" GET /calls/live |
   jq -e '.unreachable_nodes == []' >/dev/null || fail "the second node could not reach the first for its live calls"
+# A program reads the same list from the second node with a token that has `calls:live`, the first node's call
+# in it. The control is the session's list above, and a token without the scope, which is refused.
+live_token="$(api_call POST /tokens '{"name": "Cluster screens", "scopes": ["calls:live"]}' | jq -r .token)"
+live_other_token="$(api_call POST /tokens '{"name": "Cluster records", "scopes": ["cdrs:read"]}' | jq -r .token)"
+{ [ -n "$live_token" ] && [ "$live_token" != null ] && [ -n "$live_other_token" ] && [ "$live_other_token" != null ]; } ||
+  fail "the tokens for reading the live calls were not issued"
+live_by_token="$(curl --silent --show-error --resolve "office.test:$port:$second_address" \
+  --header "authorization: Bearer $live_token" --write-out '\n%{http_code}' \
+  "http://office.test:$port/api/v1/calls/live")"
+[ "$(tail -n 1 <<<"$live_by_token")" = 200 ] || fail "the second node's live calls read with calls:live answered: $live_by_token"
+head -n -1 <<<"$live_by_token" | jq -e --arg id "$call_id" --arg node "$first_node" \
+  'any(.calls[]; .id == $id and .node == $node and .connected_to == "202") and .unreachable_nodes == []' >/dev/null ||
+  fail "the token's list on the second node does not hold the first node's connected call: $live_by_token"
+[ "$(curl --silent --output /dev/null --write-out '%{http_code}' --resolve "office.test:$port:$second_address" \
+  --header "authorization: Bearer $live_other_token" "http://office.test:$port/api/v1/calls/live")" = 403 ] ||
+  fail "a token without calls:live was not refused the second node's live calls with 403"
 request "$second_address" office.test "$office_cookies" POST \
   "/calls/live/$(jq -rn --arg value "$call_id" '$value | @uri')/hang-up" >/dev/null ||
   fail "the first node's call was not ended through the second node"

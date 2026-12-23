@@ -15615,6 +15615,33 @@ jq -e --arg flow "$live_flow" --arg extension "$live_extension" \
 [ "$(curl --silent --output /dev/null --write-out '%{http_code}' \
   --resolve "office.test:$port:$stack_address" "http://office.test:$port/api/v1/calls/live")" = 401 ] ||
   fail "the live calls were listed to a caller with no session"
+# A program reads the same list with a token that has `calls:live`, and the same token is refused the end: the
+# scope reads and nothing else. The control for each refusal is the same route with what it asks for: the list
+# with the right scope above, and the session's own hang-up below, which ends this very call (so the refused
+# attempts did not, or the session's would be a 404).
+live_token="$(api_call POST /tokens '{"name": "Screens", "scopes": ["calls:live"]}' | jq -r .token)"
+live_other_token="$(api_call POST /tokens '{"name": "Records", "scopes": ["cdrs:read"]}' | jq -r .token)"
+{ [ -n "$live_token" ] && [ "$live_token" != null ] && [ -n "$live_other_token" ] && [ "$live_other_token" != null ]; } ||
+  fail "the tokens for reading the live calls were not issued"
+# live_token_call <token> <method> <path>: the body, then the status on a line of its own, as a program sends it.
+live_token_call() {
+  curl --silent --show-error --resolve "office.test:$port:$stack_address" --request "$2" \
+    --header "authorization: Bearer $1" --header "content-type: application/json" --data '{}' \
+    --write-out '\n%{http_code}' "http://office.test:$port/api/v1$3"
+}
+live_by_token="$(live_token_call "$live_token" GET /calls/live)"
+[ "$(tail -n 1 <<<"$live_by_token")" = 200 ] || fail "the live calls read with calls:live answered: $live_by_token"
+head -n -1 <<<"$live_by_token" | jq -e --arg id "$live_call" --arg extension "$live_extension" \
+  'any(.calls[]; .id == $id and .connected_to == $extension)' >/dev/null ||
+  fail "the token's list of the live calls does not hold the connected call: $live_by_token"
+[ "$(live_token_call "$live_other_token" GET /calls/live | tail -n 1)" = 403 ] ||
+  fail "a token without calls:live was not refused the live calls with 403"
+[ "$(live_token_call "$live_token" POST "/calls/live/$(uri_encoded "$live_call")/hang-up" | tail -n 1)" = 401 ] ||
+  fail "a calls:live token was not refused with 401 (a session route) when it tried to end a call"
+[ "$(live_token_call "$live_token" POST "/calls/live/$(uri_encoded "$live_call")/translation" | tail -n 1)" = 403 ] ||
+  fail "a calls:live token was not refused with 403 (needs calls:translate) when it tried to switch a translation"
+api_call GET /calls/live | jq -e --arg id "$live_call" 'any(.calls[]; .id == $id)' >/dev/null ||
+  fail "the call was ended by a token that may only read"
 # A call that is not up is not found, and nothing is ended on its account.
 [ "$(office_status_for POST "/calls/live/$(uri_encoded "e2e-no-such-call-$run")/hang-up")" = 404 ] ||
   fail "ending a call that is not up was not answered 404"
