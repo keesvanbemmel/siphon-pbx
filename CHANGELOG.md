@@ -6,6 +6,14 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A program can read how the queues are doing right now.** `GET /api/v1/queues/status` with an organisation API
+  token, and `GET /operator/organisations/{id}/queues/status` with an operator token, give each queue's callers
+  waiting, longest wait and agents (`total` and `available`), added up over the cluster, with `partial` when a node
+  could not be asked. Counts only: no caller and no agent is named. The scope is a new one, `queues:read`, on both
+  token kinds (migration 0166, contracting, as 0152 was).
+
 ### Changed
 
 - **siphon-sip 1.26.0 and control SDK 0.23.0.** A device registering two outbound flows (two `reg-id`s) now

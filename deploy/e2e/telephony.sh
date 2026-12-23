@@ -15992,6 +15992,79 @@ api_call GET /extensions | jq -e --arg agent "$queue_agent" --arg nobody "$queue
   fail "the queue's own extensions outlived its steps"
 
 fi
+if step 1 "queue status: a token with queues:read sees one caller waiting, and how long, while the caller is in the line, and nobody once the caller has hung up"; then
+# What the route's unit tests cannot say: the counts follow real calls. A caller who is answered by the queue
+# and then waits (nobody is rung, the one member has no phone registered, and the queue admits callers when
+# it is empty) is in the line for the twenty seconds the scenario holds it, and the status read with the
+# token must show it there and show it gone afterwards. Read before the call too, so "0 at the end" is
+# distinguishable from "always 0".
+status_agent_number="$(api_call GET /extensions |
+  jq -r '[.[].number | select(test("^[0-9]+$")) | tonumber] | max + 12')"
+api_call POST /extensions "$(jq -cn --arg number "$status_agent_number" \
+  '{number: $number, name: "Status agent", voicemail: false}')" >/dev/null
+status_queue="$(create_queue "Status" 120 60 true "$status_agent_number")"
+[ -n "$status_queue" ] && [ "$status_queue" != null ] || fail "the status queue was not created"
+status_queue_flow="$(queue_flow "+15550180" "$status_queue" "")"
+status_token="$(api_call POST /tokens '{"name": "Wallboard", "scopes": ["queues:read"]}' | jq -r .token)"
+status_other_token="$(api_call POST /tokens '{"name": "Not a wallboard", "scopes": ["cdrs:read"]}' | jq -r .token)"
+{ [ -n "$status_token" ] && [ "$status_token" != null ] && [ -n "$status_other_token" ] &&
+  [ "$status_other_token" != null ]; } || fail "the tokens for reading the queue status were not issued"
+# queue_status_as <token>: the body, then the status on a line of its own, from the organisation's hostname.
+queue_status_as() {
+  curl --silent --show-error --resolve "office.test:$port:$stack_address" \
+    --header "authorization: Bearer $1" --write-out '\n%{http_code}' \
+    "http://office.test:$port/api/v1/queues/status"
+}
+# queue_status_line <token> <queue id>: "<waiting> <longest wait secs>" of that queue, or nothing on a refusal.
+queue_status_line() {
+  local reply
+  reply="$(queue_status_as "$1")"
+  [ "$(tail -n 1 <<<"$reply")" = 200 ] || return 0
+  head -n -1 <<<"$reply" | jq -r --arg queue "$2" \
+    '.queues[] | select(.id == $queue) | "\(.waiting) \(.longest_wait_secs)"'
+}
+# The control for every refusal below: the same route, the same moment, a token that has the scope.
+[ "$(queue_status_as "$status_other_token" | tail -n 1)" = 403 ] ||
+  fail "an organisation token without queues:read was not refused the queue status"
+[ "$(queue_status_line "$status_token" "$status_queue")" = "0 0" ] ||
+  fail "the status queue was not empty before anybody called: $(queue_status_line "$status_token" "$status_queue")"
+cp "$here/invite_queue_waits_uac.xml" "$work/scenarios/invite_queue_waits_uac.xml"
+call_id="e2e-queue-status-$run@example.invalid"
+status_caller="$(docker run --detach $(sipp_network) \
+  --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_queue_waits_uac.xml \
+  -i "$stack_address" -p 5311 -mi "$stack_address" -mp 6431 \
+  -s +15550180 -cid_str "$call_id" \
+  -m 1 -timeout 60s -timeout_error "$stack_address:5060")"
+status_seen=""
+for _ in $(seq 15); do
+  status_seen="$(queue_status_line "$status_token" "$status_queue")"
+  if [ "${status_seen%% *}" = 1 ] && [ "${status_seen##* }" -gt 0 ] 2>/dev/null; then
+    break
+  fi
+  sleep 1
+done
+if [ "${status_seen%% *}" != 1 ] || ! [ "${status_seen##* }" -gt 0 ] 2>/dev/null; then
+  docker logs "$status_caller" 2>&1 | tail -n 40 >&2
+  docker rm --force "$status_caller" >/dev/null 2>&1 || true
+  fail "a caller in the line was not read as waiting 1 with a longest wait above zero: '$status_seen'"
+fi
+# The caller says the call was clean, then the line must drain.
+phone_passed "$status_caller" "the caller held in the status queue left cleanly"
+docker rm --force "$status_caller" >/dev/null 2>&1 || true
+status_seen=""
+for _ in $(seq 10); do
+  status_seen="$(queue_status_line "$status_token" "$status_queue")"
+  [ "$status_seen" = "0 0" ] && break
+  sleep 1
+done
+[ "$status_seen" = "0 0" ] ||
+  fail "the line was not empty after the caller hung up: '$status_seen'"
+office_status_for DELETE "/flows/$status_queue_flow" >/dev/null
+office_status_for DELETE "/queues/$status_queue" >/dev/null
+office_status_for DELETE "/extensions/$status_agent_number" >/dev/null
+
+fi
 if step 1 "call detail records: each call reached the operator's receiver once, signed, with its disposition and the organisation's reference, a refused first delivery was retried, and a range can be sent again"; then
 # **What no unit test can prove: the record the freeze stored is the body that went over the wire, signed.** The
 # receiver (cdr_receiver.py) checks the Bearer token, the event header, the timestamp and the HMAC over the exact

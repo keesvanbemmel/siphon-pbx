@@ -78,6 +78,7 @@ const CALLS_ORIGINATE: Access = Access::Token(Scope::CallsOriginate);
 const CDRS_READ: Access = Access::Token(Scope::CdrsRead);
 const PROMPTS_READ: Access = Access::Token(Scope::PromptsRead);
 const PROMPTS_WRITE: Access = Access::Token(Scope::PromptsWrite);
+const QUEUES_READ: Access = Access::Token(Scope::QueuesRead);
 const SESSION: Access = Access::Session;
 const OPEN: Access = Access::Open;
 
@@ -544,6 +545,12 @@ pub const ROUTES: &[Route] = &[
         "PUT",
         "/operator/organisations/{id}/prompts/{prompt_id}/audio",
         PROMPTS_WRITE,
+    ),
+    // How an organisation's queues are doing right now, as counts: a wallboard's read-only scope.
+    route(
+        "GET",
+        "/operator/organisations/{id}/queues/status",
+        QUEUES_READ,
     ),
     route("POST", "/operator/cdr-deliveries/{id}/resend", SESSION),
     route("POST", "/operator/cdr-deliveries/resend-from", SESSION),

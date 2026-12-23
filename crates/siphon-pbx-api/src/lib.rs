@@ -1054,6 +1054,10 @@ pub fn router(state: AppState) -> Router {
         )
         // Every organisation's call detail records by cursor: the console, or a token with `cdrs:read`.
         .route("/operator/cdrs", get(routes::cdrs::operator_list))
+        .route(
+            "/operator/organisations/{id}/queues/status",
+            get(routes::queue_status::operator_get),
+        )
         // An organisation's prompts, for a provisioning system: list, upload, fetch and replace audio, delete.
         .route(
             "/operator/organisations/{id}/prompts",
@@ -1489,6 +1493,7 @@ pub fn router(state: AppState) -> Router {
             "/queues",
             get(routes::queues::list).post(routes::queues::create),
         )
+        .route("/queues/status", get(routes::queue_status::get))
         .route(
             "/queues/{id}",
             get(routes::queues::get)

@@ -3,7 +3,7 @@
   "info": {
     "title": "siphon-pbx API",
     "version": "1",
-    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate` or `cdrs:read` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor), and `GET /queues/status` (it reads how its queues are doing right now). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate`, `cdrs:read` or `queues:read` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
@@ -8225,6 +8225,59 @@
         }
       }
     },
+    "/operator/organisations/{id}/queues/status": {
+      "get": {
+        "summary": "Read how an organisation's queues are doing right now",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_queues_status",
+        "description": "Per queue the callers waiting, the longest wait and how many of its agents could take a call now, added up over every node of the cluster. An agent is available when their phone can take a call: registered, on no call, not wrapping up, not on do-not-disturb and, for a member who logs in, logged in. Counts only: no caller and no agent is named. `partial` is `true` when a node could not be asked.",
+        "security": [
+          {
+            "operatorToken": [
+              "queues:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Every queue, by name. `Cache-Control: no-store`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueuesStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/operator/organisations/{id}/prompts": {
       "get": {
         "summary": "List the organisation's prompts",
@@ -8619,6 +8672,53 @@
           },
           "422": {
             "$ref": "#/components/responses/Invalid"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/status": {
+      "get": {
+        "summary": "Read how the organisation's queues are doing right now",
+        "tags": [
+          "queues"
+        ],
+        "operationId": "get_queues_status",
+        "description": "Per queue the callers waiting, the longest wait and how many of its agents could take a call now, added up over every node of the cluster. An agent is available when their phone can take a call: registered, on no call, not wrapping up, not on do-not-disturb and, for a member who logs in, logged in. Counts only: no caller and no agent is named. `partial` is `true` when a node could not be asked.",
+        "security": [
+          {
+            "apiToken": [
+              "queues:read"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Every queue, by name. `Cache-Control: no-store`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueuesStatus"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -14509,6 +14609,76 @@
           "more": {
             "type": "boolean",
             "description": "Whether the page stopped at its limit with more behind it. False means caught up for now, not the end for good: call again with `next_cursor` later."
+          }
+        }
+      },
+      "QueuesStatus": {
+        "type": "object",
+        "required": [
+          "queues",
+          "partial"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "queues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueStatus"
+            }
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "`true` when a live node of the cluster did not answer, so what only it knows is not counted."
+          }
+        }
+      },
+      "QueueStatus": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "waiting",
+          "longest_wait_secs",
+          "agents"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "waiting": {
+            "type": "integer",
+            "description": "Callers in line.",
+            "minimum": 0
+          },
+          "longest_wait_secs": {
+            "type": "integer",
+            "description": "How long the caller who has waited longest has waited; 0 when nobody waits.",
+            "minimum": 0
+          },
+          "agents": {
+            "type": "object",
+            "required": [
+              "total",
+              "available"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "total": {
+                "type": "integer",
+                "description": "The queue's members, voice bots included.",
+                "minimum": 0
+              },
+              "available": {
+                "type": "integer",
+                "description": "Those who could take a call now.",
+                "minimum": 0
+              }
+            }
           }
         }
       },
