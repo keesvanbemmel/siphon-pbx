@@ -56989,10 +56989,24 @@ async fn queue_status_needs_its_scope_and_its_own_organisation_and_never_a_brows
         .await;
     assert_eq!(own.body, json!({ "queues": [], "partial": false }));
     // The scope reads the status and nothing else of a queue.
-    for (method, path) in [("GET", "/api/v1/queues"), ("GET", "/api/v1/calls/live")] {
-        let refused = office.as_a_backend(method, path, Some(&reader), None).await;
-        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{method} {path}");
-    }
+    let refused = office
+        .as_a_backend("GET", "/api/v1/queues", Some(&reader), None)
+        .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNAUTHORIZED,
+        "GET /api/v1/queues"
+    );
+    // The live calls take a token of their own scope, so this one is known there and short of it.
+    let refused = office
+        .as_a_backend("GET", "/api/v1/calls/live", Some(&reader), None)
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "insufficient_scope"),
+        "{}",
+        refused.body
+    );
     let from_a_page = office
         .send(
             Request::builder()
