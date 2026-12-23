@@ -80,7 +80,7 @@ impl Scope {
     /// a place here fails to compile, and the test beside it fails until the list holds it; the database test
     /// then checks that the latest `api_tokens_scopes_check` admits every one of them, so a migration that
     /// rewrites the constraint with only its own scope fails CI instead of refusing the others' tokens.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::FlowsRead,
         Self::CallsOriginate,
         Self::RecordingsRead,
@@ -91,6 +91,7 @@ impl Scope {
         Self::PromptsWrite,
         Self::TransfersRead,
         Self::TransfersWrite,
+        Self::QueuesRead,
     ];
 
     /// The scope's place in [`Self::ALL`].
@@ -107,6 +108,7 @@ impl Scope {
             Self::PromptsWrite => 7,
             Self::TransfersRead => 8,
             Self::TransfersWrite => 9,
+            Self::QueuesRead => 10,
         }
     }
 
