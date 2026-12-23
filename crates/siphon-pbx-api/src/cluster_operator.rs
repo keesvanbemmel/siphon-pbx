@@ -75,7 +75,7 @@ pub(crate) fn request(
 ///
 /// Empty on a node with no cluster address (a single node asks nobody). `dead` is the caller's memory of
 /// nodes that failed lately; pass [`AppState::operator_dead_peers`] so every operator page shares it.
-/// Sequential, one deadline per node at most.
+/// Every node is asked at once, so the wait is one deadline at most.
 pub(crate) async fn fan_out<T>(
     state: &AppState,
     request_for: impl Fn(&NodeId) -> Option<PeerRequest>,

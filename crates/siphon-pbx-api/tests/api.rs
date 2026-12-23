@@ -56899,6 +56899,22 @@ async fn a_token_reads_each_queues_line_and_agents_and_the_operator_reads_the_sa
         .await;
     assert_eq!(by_operator.status, StatusCode::OK, "{}", by_operator.body);
     assert_eq!(by_operator.body, read.body);
+    // The scope decides: an operator token with another scope reads nothing of it.
+    let (without, _) = operator_token(&mut operator, "No wallboard", &["organisations:read"]).await;
+    let refused = operator
+        .as_a_program(
+            "GET",
+            &format!("/api/v1/operator/organisations/{office_id}/queues/status"),
+            &without,
+            None,
+        )
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "missing_scope"),
+        "{}",
+        refused.body
+    );
     let unknown = operator
         .as_a_program(
             "GET",
@@ -57024,5 +57040,46 @@ async fn queue_status_adds_the_nodes_up_and_says_when_one_did_not_answer() {
     assert_eq!(partial.body["queues"][0]["waiting"], 3);
     assert_eq!(partial.body["partial"], true, "{}", partial.body);
     assert!(!partial.body.to_string().contains("node-c"));
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn queue_status_is_partial_when_the_other_nodes_could_not_even_be_listed() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    four_destinations(&mut office).await;
+    let mut node_a = office
+        .where_the_cluster_says(
+            &[],
+            QueueLine {
+                waiting: 1,
+                longest_wait_secs: 30,
+            },
+        )
+        .as_a_node("node-a", 0, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    // The positive control: the members can be read, there is nobody else to ask, and the answer is whole.
+    let whole = node_a.get(QUEUE_STATUS).await;
+    assert_eq!(whole.status, StatusCode::OK, "{}", whole.body);
+    assert_eq!(whole.body["partial"], false, "{}", whole.body);
+    // The members can no longer be read, so no other node was asked, whatever is up there.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "ALTER TABLE cluster_leader RENAME TO cluster_leader_gone",
+            &[],
+        )
+        .await
+        .expect("rename");
+    let unknown = node_a.get(QUEUE_STATUS).await;
+    assert_eq!(unknown.status, StatusCode::OK, "{}", unknown.body);
+    assert_eq!(unknown.body["partial"], true, "{}", unknown.body);
+    assert_eq!(
+        unknown.body["queues"][0]["waiting"], 1,
+        "this node's line is still given"
+    );
     test.finish().await.expect("cleanup");
 }

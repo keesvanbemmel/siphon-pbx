@@ -14,6 +14,10 @@
 //! forwarding follows ([`siphon_pbx_core::session_forwarding::Forwarding::target`]). A node that does not
 //! answer is reported, not skipped silently.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
+
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Query, State};
@@ -96,19 +100,34 @@ pub(crate) struct Peers {
 }
 
 pub(crate) async fn peers(state: &AppState) -> Option<Peers> {
-    state.voice_forwarding.as_deref()?;
-    let master = state.master_key.as_deref()?;
+    try_peers(state).await.ok().flatten()
+}
+
+/// [`peers`], telling a node that has nobody to ask (`Ok(None)`: no cluster address or no key, a single node)
+/// from one that could not find out who the live members are (`Err`), so a caller that reports completeness
+/// can say it did not hear from everyone.
+pub(crate) async fn try_peers(state: &AppState) -> Result<Option<Peers>, MembersUnreadable> {
+    if state.voice_forwarding.as_deref().is_none() {
+        return Ok(None);
+    }
+    let Some(master) = state.master_key.as_deref() else {
+        return Ok(None);
+    };
     match instances::live(&state.database).await {
-        Ok(members) => Some(Peers {
+        Ok(members) => Ok(Some(Peers {
             key: RequestKey::derive(master),
             members,
-        }),
+        })),
         Err(error) => {
             tracing::error!(%error, "the live members could not be read, so only this node's calls are listed");
-            None
+            Err(MembersUnreadable)
         }
     }
 }
+
+/// The live members of the cluster could not be read, so the other nodes were not asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MembersUnreadable;
 
 /// Ask `node` for something and return what it answered, or why it could not be asked.
 pub(crate) async fn ask(
@@ -305,6 +324,8 @@ pub(crate) async fn ask_others<T>(
         answers: Vec::new(),
         unreachable: Vec::new(),
     };
+    // Every node is asked at once, so a cluster with dead members costs one deadline, not one per dead member.
+    let mut asking: Vec<Asking<'_>> = Vec::new();
     for node in others(state, peers) {
         let Some(PeerRequest {
             method,
@@ -322,17 +343,22 @@ pub(crate) async fn ask_others<T>(
             ));
             continue;
         }
-        let answer = ask_up_to(
-            state,
-            peers,
-            &node,
-            method,
-            &target,
-            body,
-            deadline,
-            max_response_bytes,
-        )
-        .await;
+        asking.push(Box::pin(async move {
+            let answer = ask_up_to(
+                state,
+                peers,
+                &node,
+                method,
+                &target,
+                body,
+                deadline,
+                max_response_bytes,
+            )
+            .await;
+            (node, target, answer)
+        }));
+    }
+    for (node, target, answer) in all_of(asking).await {
         let decoded = match answer {
             Ok(response) if response.status == 200 => decode(&response.body),
             Ok(response) => Err(format!("it answered {}", response.status)),
@@ -355,6 +381,39 @@ pub(crate) async fn ask_others<T>(
         }
     }
     gathered
+}
+
+/// A request to one peer in flight: the node, the target it was sent and what came of it.
+type Asking<'a> = Running<'a, (NodeId, String, Result<https::Response, String>)>;
+
+/// A future being driven by [`all_of`].
+type Running<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Drive every future to completion together and return their outputs in the order given.
+async fn all_of<'a, T: Send>(futures: Vec<Running<'a, T>>) -> Vec<T> {
+    let mut running: Vec<(Running<'a, T>, Option<T>)> =
+        futures.into_iter().map(|future| (future, None)).collect();
+    std::future::poll_fn(|context| {
+        let mut finished = true;
+        for (future, output) in &mut running {
+            if output.is_none() {
+                match future.as_mut().poll(context) {
+                    Poll::Ready(value) => *output = Some(value),
+                    Poll::Pending => finished = false,
+                }
+            }
+        }
+        if finished {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    running
+        .into_iter()
+        .filter_map(|(_, output)| output)
+        .collect()
 }
 
 /// [`gather`], leaving unasked the nodes `dead` remembers (they are still named in `unreachable`) and
@@ -642,6 +701,22 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn every_future_is_driven_together_and_answers_come_back_in_the_order_given() {
+        // The first waits for what the second sends, so run one after the other it would never finish.
+        let (sender, receiver) = tokio::sync::oneshot::channel::<u32>();
+        let waiting: Running<'_, u32> = Box::pin(async move { receiver.await.unwrap_or(0) });
+        let sending: Running<'_, u32> = Box::pin(async move {
+            let _ = sender.send(7);
+            1
+        });
+        let outputs = tokio::time::timeout(Duration::from_secs(5), all_of(vec![waiting, sending]))
+            .await
+            .expect("both futures finish when driven together");
+        assert_eq!(outputs, vec![7, 1]);
+        assert!(all_of::<u32>(Vec::new()).await.is_empty());
+    }
 
     fn a_clock_at(seconds: &Arc<AtomicU64>) -> Clock {
         let seconds = Arc::clone(seconds);

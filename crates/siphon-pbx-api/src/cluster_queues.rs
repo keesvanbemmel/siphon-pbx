@@ -22,13 +22,16 @@ use siphon_pbx_core::queue_lines::QueueLine;
 use siphon_pbx_flow::ids::QueueId;
 
 use crate::AppState;
-use crate::cluster_calls::{ask, from_a_node, others, peers};
+use crate::cluster_calls::{MembersUnreadable, PeerRequest, ask_others, from_a_node, try_peers};
 
 /// Where a node lists the lines of the queues it runs for an organisation.
 const LINES_TARGET: &str = "/cluster/queues/lines";
 
 /// How long one node may take to answer. A line is a read of memory.
 const LINES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The most of a node's answer that is read: a line per queue.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Every node's lines for some of one organisation's queues.
 #[derive(Debug, Default)]
@@ -37,6 +40,8 @@ pub struct GatheredLines {
     pub lines: BTreeMap<QueueId, QueueLine>,
     /// Members that did not answer, so what they carry is not in `lines`.
     pub unreachable: Vec<String>,
+    /// The live members could not be listed, so no other node was asked: the lines are this node's alone.
+    pub members_unreadable: bool,
 }
 
 /// One queue's line on one node, as a node answers another.
@@ -57,51 +62,40 @@ pub async fn gather(state: &AppState, tenant: &TenantId, queues: &[QueueId]) -> 
     if queues.is_empty() {
         return gathered;
     }
-    let Some(peers) = peers(state).await else {
-        return gathered;
+    let peers = match try_peers(state).await {
+        Ok(Some(peers)) => peers,
+        Ok(None) => return gathered,
+        Err(MembersUnreadable) => {
+            // Other nodes may well be up; they were never asked, so these numbers are not the cluster's.
+            gathered.members_unreadable = true;
+            return gathered;
+        }
     };
     let names: Vec<&str> = queues.iter().map(QueueId::as_str).collect();
     let target = format!("{LINES_TARGET}?tenant={tenant}&queues={}", names.join(","));
-    for node in others(state, &peers) {
-        let answer = ask(
-            state,
-            &peers,
-            &node,
-            "GET",
-            &target,
-            Vec::new(),
-            LINES_DEADLINE,
-        )
-        .await;
-        match answer {
-            Ok(response) if response.status == 200 => {
-                match serde_json::from_slice::<Vec<NodeLine>>(&response.body) {
-                    Ok(lines) => {
-                        for NodeLine { queue, line } in lines {
-                            // Only the queues the request named: a node that answers for another is not
-                            // believed about it.
-                            let queue = QueueId::from(queue);
-                            if let Some(total) = gathered.lines.get_mut(&queue) {
-                                *total = total.combined(line);
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%node, %error, "a node's queue lines could not be read");
-                        gathered.unreachable.push(node.to_string());
-                    }
-                }
-            }
-            Ok(response) => {
-                tracing::warn!(%node, status = response.status, "a node refused to give its queue lines");
-                gathered.unreachable.push(node.to_string());
-            }
-            Err(reason) => {
-                tracing::warn!(%node, %reason, "a node could not be asked for its queue lines");
-                gathered.unreachable.push(node.to_string());
+    let from_others = ask_others(
+        state,
+        &peers,
+        None,
+        |_| Some(PeerRequest::get(target.clone())),
+        LINES_DEADLINE,
+        MAX_RESPONSE_BYTES,
+        |body| serde_json::from_slice::<Vec<NodeLine>>(body).map_err(|error| error.to_string()),
+    )
+    .await;
+    for (_, lines) in from_others.answers {
+        for NodeLine { queue, line } in lines {
+            // Only the queues the request named: a node that answers for another is not believed about it.
+            if let Some(total) = gathered.lines.get_mut(&QueueId::from(queue)) {
+                *total = total.combined(line);
             }
         }
     }
+    gathered.unreachable = from_others
+        .unreachable
+        .into_iter()
+        .map(|(node, _)| node)
+        .collect();
     gathered
 }
 

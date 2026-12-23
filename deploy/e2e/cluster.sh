@@ -1806,6 +1806,71 @@ jq -e '.max_concurrent == 1' <<<"$summary" >/dev/null ||
   fail "the agent was rung for two callers at the same moment: $summary"
 step "a queue shared by callers on both nodes rings its agent once at a time: passed"
 
+# ── Q1b: how the queue is doing, read from either node, with the caller parked on the other ──────────────
+
+step "Q1b: a token reads the queue's line from either node while its one caller waits on the second node"
+# The line of a queue is a node's own engine, so a caller waiting on the second node is invisible to the first
+# node's engine and is only in the first node's answer if it asked the second. Read from both nodes: the second
+# (the caller's own node) is the control that the caller was in the line at all.
+queue_status_token="$(api_call POST /tokens '{"name": "Cluster wallboard", "scopes": ["queues:read"]}' | jq -r .token)"
+queue_status_other="$(api_call POST /tokens '{"name": "Cluster not a wallboard", "scopes": ["cdrs:read"]}' | jq -r .token)"
+{ [ -n "$queue_status_token" ] && [ "$queue_status_token" != null ] && [ -n "$queue_status_other" ] &&
+  [ "$queue_status_other" != null ]; } || fail "the tokens for reading the queue status were not issued"
+# queue_status_line <node address> <token>: "<waiting> <longest wait secs> <partial>" of the queue of both nodes
+# as that node answers it, or "refused <status>" for anything but 200.
+queue_status_line() {
+  local reply
+  reply="$(curl --silent --show-error --resolve "office.test:$port:$1" \
+    --header "authorization: Bearer $2" --write-out '\n%{http_code}' \
+    "http://office.test:$port/api/v1/queues/status")"
+  if [ "$(tail -n 1 <<<"$reply")" != 200 ]; then
+    printf 'refused %s' "$(tail -n 1 <<<"$reply")"
+    return 0
+  fi
+  head -n -1 <<<"$reply" | jq -r --arg queue "$queue" \
+    '.queues[] | select(.id == $queue) | "\(.waiting) \(.longest_wait_secs) \(.partial // false)"' |
+    head -n 1
+}
+queue_status_in_both() { # <token>: the line as each node reads it, the first node's then the second's
+  printf '%s | %s' "$(queue_status_line "$first_address" "$1")" "$(queue_status_line "$second_address" "$1")"
+}
+[ "$(queue_status_line "$first_address" "$queue_status_other")" = "refused 403" ] ||
+  fail "a token without queues:read was not refused the queue status on the first node"
+# The earlier callers of this queue have hung up; the line drains to nothing on both nodes before the control.
+status_seen=""
+for _ in $(seq 15); do
+  status_seen="$(queue_status_in_both "$queue_status_token")"
+  [ "$status_seen" = "0 0 false | 0 0 false" ] && break
+  sleep 1
+done
+[ "$status_seen" = "0 0 false | 0 0 false" ] ||
+  fail "the queue of both nodes was not empty on both nodes before the caller: $status_seen"
+status_caller="$(sipp_detached -sf /scenarios/invite_queue_waits_uac.xml -i "$second_address" -p 5305 \
+  -mi "$second_address" -mp 6305 -s +15550150 -m 1 -timeout 60s -timeout_error "$second_address:5060")"
+status_seen=""
+first_reads=""
+second_reads=""
+for _ in $(seq 15); do
+  first_reads="$(queue_status_line "$first_address" "$queue_status_token")"
+  second_reads="$(queue_status_line "$second_address" "$queue_status_token")"
+  [[ "$first_reads" =~ ^1\ ([0-9]+)\ false$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ] &&
+    [[ "$second_reads" =~ ^1\ ([0-9]+)\ false$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ] && break
+  sleep 1
+done
+[[ "$first_reads" =~ ^1\ ([0-9]+)\ false$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ] ||
+  fail "the first node, with the caller parked on the second, did not read waiting 1 with a longest wait above zero, whole: '$first_reads' (the second read '$second_reads')"
+[[ "$second_reads" =~ ^1\ ([0-9]+)\ false$ ]] && [ "${BASH_REMATCH[1]}" -gt 0 ] ||
+  fail "the second node, which holds the caller, did not read waiting 1 with a longest wait above zero: '$second_reads'"
+phone_passed "$status_caller" "the caller parked on the second node left cleanly"
+for _ in $(seq 15); do
+  status_seen="$(queue_status_in_both "$queue_status_token")"
+  [ "$status_seen" = "0 0 false | 0 0 false" ] && break
+  sleep 1
+done
+[ "$status_seen" = "0 0 false | 0 0 false" ] ||
+  fail "the line was not empty on both nodes once the caller hung up: $status_seen"
+step "the status of a queue read from either node counts a caller parked on the other: passed"
+
 # ── Q2: the queue's owner killed outright ─────────────────────────────────────────────────────────────────
 # Defined here beside Q1 and run LAST (see the end of this script): killing a node's siphon-pbx moves every trunk
 # it owns to the other node, and the balancer hands one back when it returns, so run anywhere earlier it would

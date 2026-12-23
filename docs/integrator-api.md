@@ -654,11 +654,12 @@ same answer:
 
 - Every queue of the organisation is in it, by name. An organisation without queues has an empty list.
 - `waiting` and `longest_wait_secs` are added up over every node of the cluster.
-- `agents.total` counts the queue's members, voice bots included. `agents.available` counts those who could take a
-  call now: a phone that can be reached, on no call, not wrapping up, not on do-not-disturb and, for a member who
-  logs in, logged in; a voice bot that holds fewer calls than its maximum.
-- `partial` is `true` when a node of the cluster could not be asked. The counts are then what is known and may be
-  off.
+- `agents.total` counts every member the queue is configured with: voice bots, and agents who log in to the queue
+  and are not logged in now. `agents.available` counts those who could take a call now: a phone that can be reached,
+  on no call, not on do-not-disturb and, for a member who logs in, logged in; a voice bot that holds fewer calls
+  than its maximum. It does not yet leave out an agent in wrap-up or in the rest after an unanswered offer.
+- `partial` is `true` when a node of the cluster could not be asked, or when the list of nodes could not be read at
+  all so none was asked. The counts are then what is known and may be off.
 - No caller and no agent is named. The answer is `Cache-Control: no-store`; polling every few seconds is fine
   within the token's request limit.
 

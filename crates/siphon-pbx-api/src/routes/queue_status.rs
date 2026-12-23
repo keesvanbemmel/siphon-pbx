@@ -51,6 +51,10 @@ impl FromRequestParts<AppState> for ReadingQueues {
 }
 
 /// How many agents a queue has and how many of them could take a call now.
+///
+/// `total` counts every member the queue is configured with, a dynamic agent who is not logged in included.
+/// `available` is who is free right now: not on do-not-disturb, not on a call, logged in where the queue asks
+/// for it. It does not yet leave out an agent in wrap-up or in the rest after an unanswered offer.
 #[derive(Debug, Serialize)]
 struct Agents {
     total: usize,
@@ -120,11 +124,15 @@ async fn read(state: &AppState, tenant: &TenantId) -> ApiResult<QueuesStatus> {
         state.cluster_busy.busy(tenant, &extensions),
         cluster_queues::gather(state, tenant, &ids),
     );
-    if !busy.unreachable.is_empty() || !gathered.unreachable.is_empty() {
+    let partial = !busy.unreachable.is_empty()
+        || !gathered.unreachable.is_empty()
+        || gathered.members_unreadable;
+    if partial {
         tracing::warn!(
             organisation = %tenant,
             busy = ?busy.unreachable,
             lines = ?gathered.unreachable,
+            members_unreadable = gathered.members_unreadable,
             "the status of the queues was read without every node of the cluster; answering that it is partial"
         );
     }
@@ -156,8 +164,5 @@ async fn read(state: &AppState, tenant: &TenantId) -> ApiResult<QueuesStatus> {
             }
         })
         .collect();
-    Ok(QueuesStatus {
-        queues,
-        partial: !busy.unreachable.is_empty() || !gathered.unreachable.is_empty(),
-    })
+    Ok(QueuesStatus { queues, partial })
 }
