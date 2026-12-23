@@ -118,7 +118,9 @@ Queue block or a voice bot's transfer put them there:
 a voice bot), `abandoned` (the caller hung up while waiting), `failed_over` (the queue's maximum wait passed, or
 nobody staffs it), `broke_out` (the caller pressed the breakout key) or `ended` (anything else). The PBX answers a
 call before it queues it, so `disposition` is `answered` for a caller who gave up in the queue: `result` is what
-tells the two apart. The key is **absent** from a call that joined no queue and from a record frozen before it existed.
+tells the two apart. A call whose executor was rebuilt while the caller waited (the node that held it restarted
+and the call was taken up again) no longer knows it was in a line when the call ends, so that wait reads `ended`
+and not `abandoned`: the line a wait is in is not stored, only the two trace lines that open and close it. The key is **absent** from a call that joined no queue and from a record frozen before it existed.
 
 `disposition` is one of `answered`, `no_answer`, `busy`, `failed` and `cancelled`. `organisation.external_ref` is the
 reference the operator gave the organisation, for the system that bills it.
