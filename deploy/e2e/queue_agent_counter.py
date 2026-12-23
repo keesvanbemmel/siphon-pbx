@@ -7,6 +7,10 @@ tries again, and it watches for the thing a two-node queue must not do: ring one
 same moment. An INVITE is *active* from the moment it arrives until this phone has sent its final answer to
 it (or answered a CANCEL), so two active at once is two phones' worth of ringing on one desk.
 
+Each distinct INVITE is also announced the moment it arrives, as a line `RANG <n>` (n counting from 1), so a harness
+that wants to know whether the phone rang at a given moment reads the container's log then rather than waiting for
+the summary.
+
 After --duration seconds it prints one line, `SUMMARY <json>`:
 
   {"invites": <how many distinct INVITEs arrived>, "max_concurrent": <most active at once>}
@@ -117,6 +121,7 @@ def main():
                 seen.add(branch)
                 active[branch] = (headers, address)
                 state["max"] = max(state["max"], len(active))
+                print(f"RANG {len(seen)}", flush=True)
             server.sendto(reply("SIP/2.0 180 Ringing", headers, "agent"), address)
             threading.Thread(target=refuse_later, args=(branch,), daemon=True).start()
         elif method == "CANCEL":

@@ -214,3 +214,71 @@ pub(crate) async fn keep_members(
         .await?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use siphon_pbx_flow::ids::VoiceBotId;
+    use siphon_pbx_flow::queue::QueueAgent;
+
+    use super::*;
+
+    fn phone(number: &str, dynamic: bool) -> QueueMember {
+        QueueMember {
+            dynamic,
+            ..QueueMember::extension(number, 1)
+        }
+    }
+
+    fn a_login_since(seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn a_voice_bot_has_no_login_to_report() {
+        let bot = QueueMember {
+            agent: QueueAgent::Bot(VoiceBotId::from("assistant")),
+            ..phone("201", false)
+        };
+        assert_eq!(AgentLogin::of(&bot, None).expect("login"), None);
+        // Even with a login row that cannot belong to it.
+        assert_eq!(
+            AgentLogin::of(&bot, Some(a_login_since(5))).expect("login"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_member_who_logs_in_is_out_until_there_is_a_login_and_in_with_its_time_after() {
+        let member = phone("201", true);
+        let out = AgentLogin::of(&member, None)
+            .expect("login")
+            .expect("a phone");
+        assert_eq!(
+            (out.extension.as_str(), out.dynamic, out.logged_in),
+            ("201", true, false)
+        );
+        assert_eq!(out.logged_in_at, None);
+        let logged_in = AgentLogin::of(&member, Some(a_login_since(1_700_000_000)))
+            .expect("login")
+            .expect("a phone");
+        assert!(logged_in.logged_in && logged_in.dynamic);
+        assert_eq!(
+            logged_in.logged_in_at,
+            Some(jiff::Timestamp::from_second(1_700_000_000).expect("a timestamp"))
+        );
+    }
+
+    #[test]
+    fn a_member_who_does_not_log_in_is_always_in_and_a_stale_login_row_says_nothing_of_them() {
+        let member = phone("202", false);
+        for since in [None, Some(a_login_since(1_700_000_000))] {
+            let login = AgentLogin::of(&member, since)
+                .expect("login")
+                .expect("a phone");
+            assert!(login.logged_in && !login.dynamic, "{login:?}");
+            assert_eq!(login.logged_in_at, None, "{login:?}");
+        }
+    }
+}

@@ -230,7 +230,7 @@ for scenario in register_uac.xml invite_out_nat_uac.xml phone_answers_uas.xml \
   phone_rings_on_connecting_uas.xml invite_ring_answered_uac.xml invite_dropped_uac.xml voicemail.pcap \
   invite_ring_answered_held_uac.xml phone_answers_ended_uas.xml \
   invite_final_uac.xml stub_bot.py invite_voice_bot_uac.xml invite_contact_answered_uac.xml \
-  stub_translator.py stub_transcriber.py invite_queue_waits_uac.xml queue_agent_counter.py \
+  stub_translator.py stub_transcriber.py invite_queue_waits_uac.xml invite_queue_waits_long_uac.xml queue_agent_counter.py \
   invite_transferred_uac.xml invite_transferred_challenged_uac.xml invite_transferred_unchallenged_uac.xml carrier_strict_media_uas.xml \
   invite_transferred_refused_uac.xml carrier_consult_hung_up_uas.xml phone_transfers_uas.xml; do
   cp "$here/$scenario" "$work/scenarios/$scenario"
@@ -1943,6 +1943,78 @@ first start siphon-pbx >/dev/null
 wait_until_connected "$first_address"
 step "the owner of a queue killed outright: its caller on the other node stays up and is re-joined to the new owner: passed"
 }
+
+# ── Q3: an agent who logs in, with the login made on one node and the caller waiting on the other ─────────
+
+step "Q3: a dynamic agent is not rung while logged out, is rung once logged in on the other node, and not after logging out"
+# A queue's login is read from the database by every node's queue owner every one to three seconds, so a login made
+# through the first node has to reach the engine that holds the caller on the second. The caller waits on the second
+# node; the agent's phone, 202, is registered there too and counts each INVITE the moment it arrives
+# (queue_agent_counter.py prints `RANG <n>`), so each phase is read off the phone and not off our own log.
+#
+# The three readings answer each other: nothing rang while logged out is only worth something because the same
+# phone rings after the login, and "stops after the logout" only because it rang before it.
+api_call POST /trunks/numbers '{"from": "+15550151"}' >/dev/null || fail "+15550151 was not added to the organisation's numbers"
+login_queue="$(api_call POST /queues "$(jq -cn '{
+  name: "Logins across nodes", strategy: "linear", max_wait_secs: 120, join_when_empty: true, leave_when_empty: false,
+  agent_ring_secs: 10, agent_retry_secs: 1, wrap_up_secs: 0, members: [{extension: "202", priority: 1, dynamic: true}]
+}')" | jq -r .id)"
+[ -n "$login_queue" ] && [ "$login_queue" != null ] || fail "the queue whose agent logs in was not created"
+login_flow="$(api_call POST /flows '{"name": "Queue with a login"}' | jq -r .id)"
+api_call PUT "/flows/$login_flow/draft" "$(jq -cn --arg queue "$login_queue" '{revision: 1, flow: {
+  name: "Queue with a login",
+  nodes: [
+    {id: "inbound", position: {x: 0, y: 0}, block: {type: "inbound", numbers: ["+15550151"]}},
+    {id: "line", position: {x: 200, y: 0}, block: {type: "queue", queue: $queue}},
+    {id: "gave-up", position: {x: 400, y: 0}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "inbound", port: "next", to: "line"},
+    {from: "line", port: "failover", to: "gave-up"}
+  ]}}')" | jq -e '.validation.issues == []' >/dev/null || fail "the login queue's flow does not validate"
+api_call POST "/flows/$login_flow/publish" '{"revision": 2}' | jq -e '.result == "published"' >/dev/null ||
+  fail "the login queue's flow was not published"
+# 202's binding may have lapsed by now; it registers from the port the counting phone binds.
+register "$second_address" 202 "$password_202" 5081
+# rang <container>: how many INVITEs that counting phone has been sent so far.
+rang() { docker logs "$1" 2>&1 | grep -c '^RANG ' || true; }
+# A login is a PUT through the first node's API: the queue's agent, logged in or out.
+agent_logged() { # <true|false>
+  api_call PUT "/queues/$login_queue/agents/202" "$(jq -cn --argjson on "$1" '{logged_in: $on}')" |
+    jq -e --argjson on "$1" '.logged_in == $on' >/dev/null || fail "202 was not set logged_in=$1 on the first node"
+}
+login_counter="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/queue_agent_counter.py --host "$second_address" --port 5081 --ring-seconds 3 --duration 70)"
+phone_containers+=("$login_counter")
+sleep 2
+login_caller="$(sipp_detached -sf /scenarios/invite_queue_waits_long_uac.xml -i "$second_address" -p 5306 \
+  -mi "$second_address" -mp 6306 -s +15550151 -m 1 -timeout 90s -timeout_error "$second_address:5060")"
+# Logged out (the agent has never logged in): the caller is in the line and the phone is not rung, over several
+# of the queue's re-reads.
+sleep 9
+[ "$(rang "$login_counter")" = 0 ] ||
+  fail "a dynamic agent who has not logged in was rung for the waiting caller"
+agent_logged true
+rung_after_login=""
+for _ in $(seq 20); do
+  rung_after_login="$(rang "$login_counter")"
+  [ "${rung_after_login:-0}" -ge 1 ] && break
+  sleep 1
+done
+[ "${rung_after_login:-0}" -ge 1 ] ||
+  fail "202 was not rung within 20s of logging in on the first node, with the caller waiting on the second"
+agent_logged false
+# What was on its way when the logout was made may still arrive; after that the phone must not be rung again.
+sleep 8
+rung_settled="$(rang "$login_counter")"
+sleep 10
+[ "$(rang "$login_counter")" = "$rung_settled" ] ||
+  fail "202 was rung after it logged out: $rung_settled, then $(rang "$login_counter") INVITEs"
+printf '   (202 was rung %s times while logged in, and none while logged out or after)\n' "$rung_settled"
+phone_passed "$login_caller" "the caller waited in the queue through the login and the logout"
+api_call DELETE "/flows/$login_flow" >/dev/null || fail "the login queue's flow was not deleted"
+api_call DELETE "/queues/$login_queue" >/dev/null || fail "the login queue was not deleted"
+step "a dynamic agent's login on one node reaches the queue held on the other, and its logout stops the ringing: passed"
 
 # ── R2: the second node's siphon-sip restarted ────────────────────────────────────────────────────────────
 

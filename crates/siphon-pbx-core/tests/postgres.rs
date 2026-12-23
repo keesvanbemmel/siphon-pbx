@@ -76,8 +76,8 @@ use siphon_pbx_core::webauthn::Refusal;
 use siphon_pbx_core::whatsapp;
 use siphon_pbx_core::{
     AiModelId, AiProviderId, AiVoiceId, ApiTokenId, FlowId, PasskeyId, TenantId, TrunkId, UserId,
-    base64url, directory, instances, leader, password, prompts, queues, sessions, sip_credentials,
-    totp,
+    base64url, directory, instances, leader, password, prompts, queue_agents, queues, sessions,
+    sip_credentials, totp,
 };
 use siphon_pbx_flow::directory::{Directory, ExtensionState, ForwardTarget};
 use siphon_pbx_flow::distribution::Rule;
@@ -56564,4 +56564,171 @@ mod trunk_call_slots {
         drop(connection);
         test.finish().await.expect("cleanup");
     }
+}
+
+// ── who is logged in to a queue goes with the queue and the extension ───────────────────────────────────
+
+/// A queue named `name` whose members are `201` and `202`, both of whom log in.
+async fn a_queue_whose_agents_log_in(
+    test: &TestDatabase,
+    tenant: &TenantId,
+    administrator: &sessions::SessionUser,
+    name: &str,
+) -> QueueId {
+    let by = Actor::User(administrator);
+    let dynamic = |number: &str| QueueMember {
+        dynamic: true,
+        ..QueueMember::extension(ExtensionId::from(number), 1)
+    };
+    queues::create(
+        &test.database,
+        by,
+        tenant,
+        &QueueSettings {
+            name: name.to_owned(),
+            strategy: QueueStrategy::LeastRecent,
+            max_wait_secs: 60,
+            join_when_empty: true,
+            leave_when_empty: false,
+            hold_music: None,
+            announcements: None,
+            agent_ring_secs: 20,
+            agent_retry_secs: 5,
+            wrap_up_secs: 0,
+            members: vec![dynamic("201"), dynamic("202")],
+        },
+    )
+    .await
+    .expect("queue")
+    .id
+}
+
+/// Who is logged in anywhere in the organisation, as the directory reads it, sorted.
+async fn everyone_logged_in(test: &TestDatabase, tenant: &TenantId) -> Vec<(String, String)> {
+    let connection = test.database.get().await.expect("connection");
+    let mut logins: Vec<(String, String)> = queue_agents::logins(&*connection, tenant)
+        .await
+        .expect("logins")
+        .into_iter()
+        .map(|(queue, extension)| (queue.to_string(), extension.to_string()))
+        .collect();
+    logins.sort();
+    logins
+}
+
+#[tokio::test]
+async fn deleting_a_queue_takes_its_logins_and_leaves_those_of_another_queue() {
+    let (test, tenant, _) = set_up().await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let doomed = a_queue_whose_agents_log_in(&test, &tenant, &administrator, "Doomed").await;
+    let kept = a_queue_whose_agents_log_in(&test, &tenant, &administrator, "Kept").await;
+    for queue in [&doomed, &kept] {
+        queue_agents::set(
+            &test.database,
+            by,
+            &tenant,
+            queue,
+            &ExtensionId::from("201"),
+            true,
+        )
+        .await
+        .expect("login");
+    }
+    assert_eq!(everyone_logged_in(&test, &tenant).await.len(), 2);
+    queues::delete(&test.database, by, &tenant, &doomed)
+        .await
+        .expect("delete");
+    // The positive control: the other queue's login is still there, so the cascade followed the queue.
+    assert_eq!(
+        everyone_logged_in(&test, &tenant).await,
+        vec![(kept.to_string(), "201".to_owned())]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn deleting_an_extension_takes_its_logins_and_leaves_those_of_another() {
+    let (test, tenant, _) = set_up().await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let queue = a_queue_whose_agents_log_in(&test, &tenant, &administrator, "Support").await;
+    for number in ["201", "202"] {
+        queue_agents::set(
+            &test.database,
+            by,
+            &tenant,
+            &queue,
+            &ExtensionId::from(number),
+            true,
+        )
+        .await
+        .expect("login");
+    }
+    assert_eq!(everyone_logged_in(&test, &tenant).await.len(), 2);
+    // The API refuses to delete a queue member's extension, so this is the schema's own cascade: the row is
+    // removed whatever removes the extension.
+    test.database
+        .get()
+        .await
+        .expect("connection")
+        .execute(
+            "DELETE FROM extensions WHERE tenant_id = $1::text::uuid AND number = '202'",
+            &[&tenant.as_str()],
+        )
+        .await
+        .expect("the extension is deleted");
+    assert_eq!(
+        everyone_logged_in(&test, &tenant).await,
+        vec![(queue.to_string(), "201".to_owned())]
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn saving_a_queue_forgets_the_logins_of_a_member_who_left_or_stopped_logging_in() {
+    let (test, tenant, _) = set_up().await;
+    let administrator = the_administrator(&test, &tenant).await;
+    let by = Actor::User(&administrator);
+    let queue = a_queue_whose_agents_log_in(&test, &tenant, &administrator, "Support").await;
+    for number in ["201", "202"] {
+        queue_agents::set(
+            &test.database,
+            by,
+            &tenant,
+            &queue,
+            &ExtensionId::from(number),
+            true,
+        )
+        .await
+        .expect("login");
+    }
+    // A save that changes nothing about the members keeps both logged in (the control).
+    let settings = queues::get(&test.database, &tenant, &queue)
+        .await
+        .expect("queue")
+        .settings;
+    queues::update(&test.database, by, &tenant, &queue, &settings)
+        .await
+        .expect("an unchanged save");
+    assert_eq!(everyone_logged_in(&test, &tenant).await.len(), 2);
+    // 201 stays but no longer logs in; 202 is removed.
+    let mut changed = settings.clone();
+    changed.members = vec![QueueMember::extension(ExtensionId::from("201"), 1)];
+    queues::update(&test.database, by, &tenant, &queue, &changed)
+        .await
+        .expect("a changed save");
+    assert_eq!(everyone_logged_in(&test, &tenant).await, Vec::new());
+    // Putting both back does not find them logged in.
+    queues::update(&test.database, by, &tenant, &queue, &settings)
+        .await
+        .expect("members added again");
+    let logins = queue_agents::list(&test.database, &tenant, &queue)
+        .await
+        .expect("list");
+    assert!(
+        logins.iter().all(|login| login.dynamic && !login.logged_in),
+        "{logins:?}"
+    );
+    test.finish().await.expect("cleanup");
 }
