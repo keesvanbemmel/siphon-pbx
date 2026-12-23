@@ -443,10 +443,11 @@ mod tests {
             agent: QueueAgent::Bot(VoiceBotId::from("assistant")),
             ..phone("201", false)
         };
-        assert_eq!(AgentLogin::of(&bot, None).expect("login"), None);
+        assert_eq!(AgentLogin::of(&bot, None, None).expect("login"), None);
         // Even with a login row that cannot belong to it.
         assert_eq!(
-            AgentLogin::of(&bot, Some(a_login_since(5))).expect("login"),
+            AgentLogin::of(&bot, Some(a_login_since(5)), Some((a_login_since(6), None)))
+                .expect("login"),
             None
         );
     }
@@ -454,7 +455,7 @@ mod tests {
     #[test]
     fn a_member_who_logs_in_is_out_until_there_is_a_login_and_in_with_its_time_after() {
         let member = phone("201", true);
-        let out = AgentLogin::of(&member, None)
+        let out = AgentLogin::of(&member, None, None)
             .expect("login")
             .expect("a phone");
         assert_eq!(
@@ -462,7 +463,7 @@ mod tests {
             ("201", true, false)
         );
         assert_eq!(out.logged_in_at, None);
-        let logged_in = AgentLogin::of(&member, Some(a_login_since(1_700_000_000)))
+        let logged_in = AgentLogin::of(&member, Some(a_login_since(1_700_000_000)), None)
             .expect("login")
             .expect("a phone");
         assert!(logged_in.logged_in && logged_in.dynamic);
@@ -476,11 +477,51 @@ mod tests {
     fn a_member_who_does_not_log_in_is_always_in_and_a_stale_login_row_says_nothing_of_them() {
         let member = phone("202", false);
         for since in [None, Some(a_login_since(1_700_000_000))] {
-            let login = AgentLogin::of(&member, since)
+            let login = AgentLogin::of(&member, since, None)
                 .expect("login")
                 .expect("a phone");
             assert!(login.logged_in && !login.dynamic, "{login:?}");
             assert_eq!(login.logged_in_at, None, "{login:?}");
         }
+    }
+
+    #[test]
+    fn a_break_is_reported_for_a_member_who_is_in_and_with_its_reason_and_never_for_one_who_is_out()
+    {
+        let break_since = a_login_since(1_700_000_100);
+        let on_a_break = Some((break_since, Some("lunch".to_owned())));
+        // A member who logs in and is, is on a break with its reason and time.
+        let logged_in = AgentLogin::of(
+            &phone("201", true),
+            Some(a_login_since(1_700_000_000)),
+            on_a_break.clone(),
+        )
+        .expect("login")
+        .expect("a phone");
+        assert!(logged_in.paused, "{logged_in:?}");
+        assert_eq!(logged_in.pause_reason.as_deref(), Some("lunch"));
+        assert_eq!(
+            logged_in.paused_at,
+            Some(jiff::Timestamp::from_second(1_700_000_100).expect("a timestamp"))
+        );
+        // A member who does not log in takes a break too.
+        let always_in = AgentLogin::of(&phone("202", false), None, on_a_break.clone())
+            .expect("login")
+            .expect("a phone");
+        assert!(always_in.paused && always_in.logged_in, "{always_in:?}");
+        // A break left behind by one who is logged out says nothing.
+        let logged_out = AgentLogin::of(&phone("203", true), None, on_a_break)
+            .expect("login")
+            .expect("a phone");
+        assert!(!logged_out.paused, "{logged_out:?}");
+        assert_eq!(
+            (logged_out.paused_at, logged_out.pause_reason),
+            (None, None)
+        );
+        // The control: no break stored, none reported.
+        let working = AgentLogin::of(&phone("204", false), None, None)
+            .expect("login")
+            .expect("a phone");
+        assert!(!working.paused, "{working:?}");
     }
 }

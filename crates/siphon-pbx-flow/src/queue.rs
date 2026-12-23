@@ -311,7 +311,7 @@ impl QueueSettings {
 }
 
 /// Whether a caller could join the queue now: it lets callers join while nobody staffs it, or someone does (a
-/// member logged in, if their membership is dynamic, and registered).
+/// member logged in, if their membership is dynamic, not on a break, and registered).
 ///
 /// The answer a queue gives at the door, asked without a call in it, so a caller can be refused before they are
 /// taken off whatever has them. It cannot see an agent who is only busy on another queue call (that is the
@@ -322,6 +322,7 @@ pub fn admits(id: &QueueId, settings: &QueueSettings, directory: &dyn Directory)
         || settings.members.iter().any(|member| match &member.agent {
             QueueAgent::Extension(extension) => {
                 (!member.dynamic || directory.queue_member_logged_in(id, extension))
+                    && !directory.queue_member_paused(id, extension)
                     && is_reachable(directory, extension)
             }
             QueueAgent::Bot(bot) => directory.has_voice_bot(bot),
@@ -997,9 +998,11 @@ impl QueueEngine {
             .max(u32::try_from(own).unwrap_or(u32::MAX))
     }
 
-    /// Whether anyone is staffing the queue: logged in and registered, even if busy right now or on a break,
-    /// from which they come back: a queue whose agents all take the same break keeps its callers. A voice bot
-    /// staffs it while the organisation has the bot, however many calls it holds.
+    /// Whether anyone is staffing the queue: logged in, not on a break, and registered, even if busy on a call
+    /// right now. **A member on a break does not staff it**: a queue whose agents are all on a break behaves as
+    /// one nobody has logged in to, so `leave_when_empty` sends its callers on and `join_when_empty` turns new
+    /// ones away, rather than keeping callers for agents who are not taking calls. A voice bot staffs it while
+    /// the organisation has the bot, however many calls it holds.
     fn staffed(&self, directory: &dyn Directory) -> bool {
         self.settings
             .members
@@ -1012,7 +1015,8 @@ impl QueueEngine {
                         .is_some_and(|state| !state.talking.is_empty());
                     let logged_in =
                         !member.dynamic || directory.queue_member_logged_in(&self.id, extension);
-                    logged_in && (on_a_queue_call || is_reachable(directory, extension))
+                    let paused = directory.queue_member_paused(&self.id, extension);
+                    logged_in && !paused && (on_a_queue_call || is_reachable(directory, extension))
                 }
                 QueueAgent::Bot(bot) => directory.has_voice_bot(bot),
             })
@@ -1956,31 +1960,108 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_member_on_a_break_is_offered_no_caller_and_still_staffs_the_queue() {
-        let mut settings = settings(QueueStrategy::RingAll, vec![member("201", 1)]);
+    /// The queue of `members` that sends waiting callers on when nobody staffs it and admits none then.
+    fn leaving_when_empty(members: Vec<QueueMember>) -> QueueEngine {
+        let mut settings = settings(QueueStrategy::RingAll, members);
         settings.leave_when_empty = true;
         settings.join_when_empty = false;
-        let working = states(&[("201", ExtensionState::Available)]);
-        let on_a_break = working.clone().with_queue_pause("sales", "201");
-        assert!(admits(&QueueId::from("sales"), &settings, &on_a_break));
+        engine(settings)
+    }
 
-        // A break in another queue is not one here.
-        let elsewhere = working.clone().with_queue_pause("support", "201");
-        let mut other = engine(settings.clone());
+    #[test]
+    fn a_member_on_a_break_is_offered_no_caller_and_a_break_in_another_queue_is_not_one_here() {
+        let working = states(&[
+            ("201", ExtensionState::Available),
+            ("202", ExtensionState::Available),
+        ]);
+        // The break is the member's alone: 202 is offered the caller, 201 is not.
+        let mut queue = leaving_when_empty(vec![member("201", 1), member("202", 1)]);
+        let on_a_break = working.clone().with_queue_pause("sales", "201");
+        assert_eq!(
+            offers(&queue.join(CALLER, at(T0), &on_a_break)),
+            vec![vec!["202"]]
+        );
+        // The control: a break in another queue is not one here, so both are offered the caller.
+        let mut other = leaving_when_empty(vec![member("201", 1), member("202", 1)]);
+        let elsewhere = working.with_queue_pause("support", "201");
         assert_eq!(
             offers(&other.join(CALLER, at(T0), &elsewhere)),
-            vec![vec!["201"]]
+            vec![vec!["201", "202"]]
         );
+    }
+
+    #[test]
+    fn a_queue_whose_members_are_all_on_a_break_is_empty_and_its_callers_leave_by_the_empty_path() {
+        let settings = {
+            let mut settings = settings(
+                QueueStrategy::RingAll,
+                vec![member("201", 1), member("202", 1)],
+            );
+            settings.leave_when_empty = true;
+            settings.join_when_empty = false;
+            settings
+        };
+        let working = states(&[
+            ("201", ExtensionState::Available),
+            ("202", ExtensionState::Available),
+        ]);
+        let everyone_on_a_break = working
+            .clone()
+            .with_queue_pause("sales", "201")
+            .with_queue_pause("sales", "202");
+        // Nobody on a break staffs it, so it admits nobody, as when everyone is logged out.
+        assert!(!admits(
+            &QueueId::from("sales"),
+            &settings,
+            &everyone_on_a_break
+        ));
+        // The control: with them back it admits.
+        assert!(admits(&QueueId::from("sales"), &settings, &working));
 
         let mut queue = engine(settings);
-        let joined = queue.join(CALLER, at(T0), &on_a_break);
-        assert_eq!(offers(&joined), Vec::<Vec<&str>>::new());
-        let waiting = queue.agents_changed(later(at(T0), 30), &on_a_break);
+        queue.join(
+            CALLER,
+            at(T0),
+            &working.clone().with_queue_pause("sales", "201"),
+        );
+        let actions = queue.agents_changed(later(at(T0), 30), &everyone_on_a_break);
+        assert!(
+            actions.contains(&QueueAction::Failover {
+                call: CALLER,
+                reason: FailoverReason::Empty
+            }),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_caller_keeps_waiting_while_one_member_is_on_a_break_and_another_is_logged_in_and_busy() {
+        let mut queue = leaving_when_empty(vec![member("201", 1), member("202", 1)]);
+        let directory = states(&[
+            ("201", ExtensionState::Available),
+            ("202", ExtensionState::Busy),
+        ])
+        .with_queue_pause("sales", "201");
+        // 202 is registered, not on a break and busy on a call: it staffs the queue, so the caller stays.
+        let joined = queue.join(CALLER, at(T0), &directory);
+        let waiting = queue.agents_changed(later(at(T0), 30), &directory);
         let gave_up = |action: &QueueAction| matches!(action, QueueAction::Failover { .. });
         assert!(!joined.iter().chain(&waiting).any(gave_up), "{waiting:?}");
-        let resumed = queue.agents_changed(later(at(T0), 40), &working);
-        assert_eq!(offers(&resumed), vec![vec!["201"]]);
+        assert_eq!(offers(&joined), Vec::<Vec<&str>>::new());
+    }
+
+    #[test]
+    fn a_caller_keeps_waiting_while_one_member_is_on_a_break_and_another_is_available() {
+        let mut queue = leaving_when_empty(vec![member("201", 1), member("202", 1)]);
+        let directory = states(&[
+            ("201", ExtensionState::Available),
+            ("202", ExtensionState::Available),
+        ])
+        .with_queue_pause("sales", "201");
+        let joined = queue.join(CALLER, at(T0), &directory);
+        let gave_up = |action: &QueueAction| matches!(action, QueueAction::Failover { .. });
+        assert!(!joined.iter().any(gave_up), "{joined:?}");
+        assert_eq!(offers(&joined), vec![vec!["202"]]);
     }
 
     #[test]

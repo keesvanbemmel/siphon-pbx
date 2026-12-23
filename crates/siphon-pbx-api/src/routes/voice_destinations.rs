@@ -162,7 +162,9 @@ pub async fn destinations(
                 .await
             {
                 Ok(both) => both,
-                Err(error) => return unavailable("who is logged in to the queues", &error),
+                Err(error) => {
+                    return unavailable("who is logged in to the queues or on a break", &error);
+                }
             };
         for record in settings {
             if let Some(line) = gathered.lines.get(&record.id) {

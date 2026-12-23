@@ -684,9 +684,11 @@ in the body as it is. It answers with the agent; `GET` answers a list of them:
 
 - Setting what it already is changes nothing: `logged_in_at` and `paused_at` stay the time of the first request. A
   repeated `paused: true` does replace the reason, by none if it gives none.
-- An agent on a break (`paused`) is in the queue still and is offered no caller, whether they log in or not. A queue
-  whose agents are all on a break keeps its callers waiting up to its maximum wait; one whose agents have all logged
-  out has nobody, and follows its settings for that.
+- An agent on a break (`paused`) is in the queue still and is offered no caller, whether they log in or not, and
+  **does not count as staffing it**. A queue whose agents are all on a break, or logged out, has nobody, and follows
+  its settings for that: `leave_when_empty` sends its waiting callers on, and `join_when_empty: false` turns new ones
+  away. An agent who is logged in and busy on a call still counts, and so does one who is on a break only from
+  another queue.
 - `reason` is one line of at most 100 characters. It is only stored and shown, goes when the break ends, and is not
   in the audit log.
 - Logging out ends the break. A break of an agent who is not logged in is `409`.

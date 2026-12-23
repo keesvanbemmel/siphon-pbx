@@ -346,6 +346,11 @@ fn scenario_schema() -> Value {
                 "type": "object",
                 "description": "Which extensions are logged in to which queue, by queue id. The organisation's logins when left out.",
                 "additionalProperties": { "type": "array", "items": { "type": "string" } }
+            },
+            "queue_pauses": {
+                "type": "object",
+                "description": "Which extensions are on a break from which queue, by queue id. A member on a break is offered no caller and does not count as staffing the queue. The organisation's breaks when left out.",
+                "additionalProperties": { "type": "array", "items": { "type": "string" } }
             }
         },
         "required": ["flow", "local_time", "caller_number"],
@@ -688,7 +693,8 @@ mod tests {
             "phones": { "203": { "state": "available", "answer_after_ms": 4000 } },
             "caller_hangs_up_at_ms": 60000,
             "caller_leaves_no_message": false,
-            "queue_logins": { "sales": ["203"] }
+            "queue_logins": { "sales": ["203"] },
+            "queue_pauses": { "sales": ["201"] }
         });
         // The document uses every property the schema lists, and nothing else.
         let properties: Vec<&String> = schema["properties"]

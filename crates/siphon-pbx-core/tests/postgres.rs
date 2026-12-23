@@ -56632,7 +56632,10 @@ async fn deleting_a_queue_takes_its_logins_and_leaves_those_of_another_queue() {
             &tenant,
             queue,
             &ExtensionId::from("201"),
-            true,
+            queue_agents::AgentChange {
+                logged_in: Some(true),
+                ..Default::default()
+            },
         )
         .await
         .expect("login");
@@ -56662,7 +56665,10 @@ async fn deleting_an_extension_takes_its_logins_and_leaves_those_of_another() {
             &tenant,
             &queue,
             &ExtensionId::from(number),
-            true,
+            queue_agents::AgentChange {
+                logged_in: Some(true),
+                ..Default::default()
+            },
         )
         .await
         .expect("login");
@@ -56700,7 +56706,10 @@ async fn saving_a_queue_forgets_the_logins_of_a_member_who_left_or_stopped_loggi
             &tenant,
             &queue,
             &ExtensionId::from(number),
-            true,
+            queue_agents::AgentChange {
+                logged_in: Some(true),
+                ..Default::default()
+            },
         )
         .await
         .expect("login");

@@ -95,6 +95,9 @@ pub struct SimulateRequest {
     call_handling_writes: Option<CallHandlingAnswer>,
     #[serde(default)]
     queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
+    /// Which members are on a break from which queue, by queue id. The organisation's breaks when left out.
+    #[serde(default)]
+    queue_pauses: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
     /// Which extensions have a call ringing at them for a Pick up block to take, longest-ringing first.
     /// Nothing said means the office is quiet, so a pickup takes its `nothing_ringing` port — the
     /// honest default, since it is what a code pressed on a quiet afternoon does.
@@ -249,6 +252,7 @@ pub(crate) async fn run(
         override_writes: request.override_writes,
         call_handling_writes: request.call_handling_writes,
         queue_logins: request.queue_logins,
+        queue_pauses: request.queue_pauses,
         ringing_elsewhere: request.ringing_elsewhere,
         pickups: request.pickups,
         outside: request.outside,
