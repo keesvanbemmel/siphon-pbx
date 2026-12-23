@@ -1463,11 +1463,11 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0168_queue_agents.sql"),
     },
     Migration {
-        version: 167,
+        version: 169,
         name: "queue agent pauses",
         // Expanding: a new table the release before never reads.
-        compatible_from: 166,
-        sql: include_str!("../migrations/0167_queue_agent_pauses.sql"),
+        compatible_from: 168,
+        sql: include_str!("../migrations/0169_queue_agent_pauses.sql"),
     },
 ];
 

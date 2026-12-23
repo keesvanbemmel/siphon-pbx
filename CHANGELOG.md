@@ -28,7 +28,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   stays in the queue and is offered no caller until `{"paused": false}` or a logout, and does not count as staffing it:
   a queue whose agents are all on a break behaves as one nobody has logged in to (`leave_when_empty`,
   `join_when_empty`). It works for every phone in a queue, also one that does not log in. The reason is optional, only stored and shown, and gone when the break ends.
-  Kept in its own table (migration 0167).
+  Kept in its own table (migration 0169).
 
 ### Changed
 
