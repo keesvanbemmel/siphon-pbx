@@ -17226,6 +17226,10 @@ fn token_route(method: &str, path: &str) -> bool {
     if path.starts_with("/api/v1/prompts") {
         return false;
     }
+    // The queue status is the console's too, in the queues section.
+    if path == "/api/v1/queues/status" {
+        return false;
+    }
     // And the transfer settings, the integrations section's own, which a token with a transfer scope reaches.
     if path == "/api/v1/settings/transfer-destinations" {
         return false;
@@ -27620,7 +27624,7 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 18] = [
+const EVERY_OPERATOR_SCOPE: [&str; 19] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
@@ -27639,6 +27643,7 @@ const EVERY_OPERATOR_SCOPE: [&str; 18] = [
     "cdrs:read",
     "prompts:read",
     "prompts:write",
+    "queues:read",
 ];
 
 /// The operator audit log's entries for `action`, newest first.
@@ -44958,6 +44963,15 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
     );
 
     // Prompts: audio goes up as a WAV body, so these are walked by hand, each answer held to the document.
+    api.call(
+        &mut operator,
+        "GET",
+        "/operator/organisations/{id}/queues/status",
+        &me,
+        None,
+        200,
+    )
+    .await;
     {
         let tpl = "/operator/organisations/{id}/prompts";
         let tpl_one = "/operator/organisations/{id}/prompts/{prompt_id}";
@@ -46472,7 +46486,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 13);
+    assert_eq!(organisation_walked, 14);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -46872,6 +46886,7 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
         "prompts:write",
         "transfers:read",
         "transfers:write",
+        "queues:read",
     ];
     let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
 
@@ -56790,5 +56805,224 @@ async fn replacing_the_default_flow_takes_a_listener_and_refuses_a_wrong_listene
             .iter()
             .all(|node| node["block"]["type"] != "listen")
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── how the queues are doing right now ──────────────────────────────────────────────────────────────────
+
+const QUEUE_STATUS: &str = "/api/v1/queues/status";
+
+/// Holds an answer of `GET template` to the document's schema.
+fn fits_the_document(template: &str, reply: &Reply) {
+    Documented::new(String::new()).hold("GET", template, 200, reply);
+}
+
+#[tokio::test]
+async fn a_token_reads_each_queues_line_and_agents_and_the_operator_reads_the_same() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let token = token_with(&mut office, "Wallboard", json!(["queues:read"])).await;
+
+    let none = office
+        .as_a_backend("GET", QUEUE_STATUS, Some(&token), None)
+        .await;
+    assert_eq!(none.status, StatusCode::OK, "{}", none.body);
+    assert_eq!(none.body, json!({ "queues": [], "partial": false }));
+
+    let sales = four_destinations(&mut office).await;
+    // A second queue: 202, who must log in and has not, and a voice bot.
+    let bot = a_voice_bot(&mut office, "Assistant").await;
+    let support = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            json!({
+                "name": "Support", "strategy": "linear", "max_wait_secs": 120,
+                "join_when_empty": true, "leave_when_empty": false, "agent_ring_secs": 20,
+                "agent_retry_secs": 5, "wrap_up_secs": 10,
+                "members": [
+                    { "extension": "202", "priority": 1, "dynamic": true },
+                    { "bot": bot, "priority": 2, "max_concurrent": 1 }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(support.status, StatusCode::CREATED, "{}", support.body);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+
+    let mut office = office.where_the_cluster_says(
+        &["201"],
+        QueueLine {
+            waiting: 3,
+            longest_wait_secs: 42,
+        },
+    );
+    let read = office
+        .as_a_backend("GET", QUEUE_STATUS, Some(&token), None)
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    assert_eq!(read.cache_control.as_deref(), Some("no-store"));
+    fits_the_document("/queues/status", &read);
+    assert_eq!(
+        read.body,
+        json!({
+            "queues": [
+                { "id": sales, "name": "Sales", "waiting": 3, "longest_wait_secs": 42,
+                  "agents": { "total": 2, "available": 1 } },
+                { "id": support.body["id"], "name": "Support", "waiting": 3, "longest_wait_secs": 42,
+                  "agents": { "total": 2, "available": 1 } }
+            ],
+            "partial": false
+        }),
+        "201 is on a call, 202 is not logged in to Support, and the bot has room"
+    );
+    // The console's session reads the same at the same address, and the operator at theirs.
+    assert_eq!(office.get(QUEUE_STATUS).await.body, read.body);
+    let mut operator = operator.where_the_cluster_says(
+        &["201"],
+        QueueLine {
+            waiting: 3,
+            longest_wait_secs: 42,
+        },
+    );
+    let (provisioning, _) = operator_token(&mut operator, "Wallboards", &["queues:read"]).await;
+    let by_operator = operator
+        .as_a_program(
+            "GET",
+            &format!("/api/v1/operator/organisations/{office_id}/queues/status"),
+            &provisioning,
+            None,
+        )
+        .await;
+    assert_eq!(by_operator.status, StatusCode::OK, "{}", by_operator.body);
+    assert_eq!(by_operator.body, read.body);
+    let unknown = operator
+        .as_a_program(
+            "GET",
+            "/api/v1/operator/organisations/00000000-0000-4000-8000-000000000000/queues/status",
+            &provisioning,
+            None,
+        )
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_agent_on_do_not_disturb_is_not_available_in_the_queue_status() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    four_destinations(&mut office).await;
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    phones_registered(&test, "node-a").await;
+    let mut office = office.where_the_cluster_says(&[], QueueLine::default());
+    // The positive control: both phones are registered and on no call.
+    let before = office.get(QUEUE_STATUS).await;
+    assert_eq!(before.body["queues"][0]["agents"]["available"], 2);
+    let set = office
+        .json(
+            "PUT",
+            "/api/v1/extensions/202/do-not-disturb",
+            json!({ "on": true }),
+        )
+        .await;
+    assert!(set.status.is_success(), "{} {}", set.status, set.body);
+    let after = office.get(QUEUE_STATUS).await;
+    assert_eq!(
+        after.body["queues"][0]["agents"],
+        json!({ "total": 2, "available": 1 })
+    );
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn queue_status_needs_its_scope_and_its_own_organisation_and_never_a_browser() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    four_destinations(&mut office).await;
+    let reader = token_with(&mut office, "Reader", json!(["queues:read"])).await;
+    let elsewhere = token_with(&mut office, "Elsewhere", json!(["cdrs:read"])).await;
+    let theirs = token_with(&mut other, "Theirs", json!(["queues:read"])).await;
+
+    let read = office
+        .as_a_backend("GET", QUEUE_STATUS, Some(&reader), None)
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.body);
+    let refused = office
+        .as_a_backend("GET", QUEUE_STATUS, Some(&elsewhere), None)
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "insufficient_scope"),
+        "{}",
+        refused.body
+    );
+    let refused = office
+        .as_a_backend("GET", QUEUE_STATUS, Some(&theirs), None)
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    // At their own hostname the same token reads their queues, of which there are none.
+    let own = other
+        .as_a_backend("GET", QUEUE_STATUS, Some(&theirs), None)
+        .await;
+    assert_eq!(own.body, json!({ "queues": [], "partial": false }));
+    // The scope reads the status and nothing else of a queue.
+    for (method, path) in [("GET", "/api/v1/queues"), ("GET", "/api/v1/calls/live")] {
+        let refused = office.as_a_backend(method, path, Some(&reader), None).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    let from_a_page = office
+        .send(
+            Request::builder()
+                .uri(QUEUE_STATUS)
+                .header(header::HOST, &office.host)
+                .header(header::AUTHORIZATION, format!("Bearer {reader}"))
+                .header(header::ORIGIN, "https://evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(from_a_page.status, StatusCode::FORBIDDEN);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn queue_status_adds_the_nodes_up_and_says_when_one_did_not_answer() {
+    use siphon_pbx_core::queue_lines::QueueLine;
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    four_destinations(&mut office).await;
+    let line = |waiting, longest_wait_secs| QueueLine {
+        waiting,
+        longest_wait_secs,
+    };
+    let node_b =
+        office
+            .where_the_cluster_says(&[], line(2, 75))
+            .as_a_node("node-b", 0, CLUSTER_NETWORK);
+    let port = listening(siphon_pbx_api::cluster_router(node_b.state.clone())).await;
+    let mut node_a =
+        office
+            .where_the_cluster_says(&[], line(1, 30))
+            .as_a_node("node-a", port, CLUSTER_NETWORK);
+    a_live_member(&test, "node-a", "127.0.0.1").await;
+    a_live_member(&test, "node-b", "127.0.0.1").await;
+
+    let whole = node_a.get(QUEUE_STATUS).await;
+    assert_eq!(whole.status, StatusCode::OK, "{}", whole.body);
+    assert_eq!(whole.body["queues"][0]["waiting"], 3);
+    assert_eq!(whole.body["queues"][0]["longest_wait_secs"], 75);
+    assert_eq!(whole.body["partial"], false);
+
+    a_live_member(&test, "node-c", "127.0.0.2").await;
+    let partial = node_a.get(QUEUE_STATUS).await;
+    assert_eq!(partial.body["queues"][0]["waiting"], 3);
+    assert_eq!(partial.body["partial"], true, "{}", partial.body);
+    assert!(!partial.body.to_string().contains("node-c"));
     test.finish().await.expect("cleanup");
 }

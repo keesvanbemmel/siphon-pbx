@@ -328,6 +328,28 @@ pub fn admits(id: &QueueId, settings: &QueueSettings, directory: &dyn Directory)
         })
 }
 
+/// Whether `member` could be offered a caller now, as far as the directory can tell: a phone that is logged in
+/// (if dynamic), can take a call and is not on do-not-disturb, or a voice bot the organisation has that holds
+/// fewer calls than its maximum.
+///
+/// For a reader outside the running queue, as [`admits`] is. An agent wrapping up, resting after an unanswered
+/// offer or on a call their phone's state does not show is the running queue's to know, so a reader that has the
+/// cluster's word on who is busy takes those out as well.
+pub fn member_available(id: &QueueId, member: &QueueMember, directory: &dyn Directory) -> bool {
+    match &member.agent {
+        QueueAgent::Extension(extension) => {
+            (!member.dynamic || directory.queue_member_logged_in(id, extension))
+                && agent_state(directory, extension) == ExtensionState::Available
+        }
+        QueueAgent::Bot(bot) => {
+            directory.has_voice_bot(bot)
+                && member
+                    .max_concurrent
+                    .is_none_or(|most| directory.bot_active_calls(bot) < most)
+        }
+    }
+}
+
 fn is_reachable(directory: &dyn Directory, extension: &ExtensionId) -> bool {
     agent_state(directory, extension) != ExtensionState::Unavailable
 }
@@ -1145,6 +1167,58 @@ fn agent_state(directory: &dyn Directory, extension: &ExtensionId) -> ExtensionS
 mod tests {
     use super::*;
     use crate::directory::StaticDirectory;
+
+    #[test]
+    fn a_member_is_available_when_logged_in_reachable_and_free_and_a_bot_when_it_has_room() {
+        use crate::directory::ExtensionState;
+        let sales = QueueId::from("sales");
+        let desk = QueueMember::extension(ExtensionId::from("201"), 1);
+        let registered = StaticDirectory::new().with_extension("201", true);
+        assert!(member_available(&sales, &desk, &registered));
+        assert!(!member_available(&sales, &desk, &StaticDirectory::new()));
+        assert!(!member_available(
+            &sales,
+            &desk,
+            &StaticDirectory::new().with_extension_state("201", ExtensionState::Busy)
+        ));
+        assert!(!member_available(
+            &sales,
+            &desk,
+            &registered.clone().with_do_not_disturb("201")
+        ));
+
+        // A dynamic member counts in the queue they are logged in to, and in no other.
+        let dynamic = QueueMember {
+            dynamic: true,
+            ..desk
+        };
+        assert!(!member_available(&sales, &dynamic, &registered));
+        let logged_in = registered.with_queue_login("sales", "201");
+        assert!(member_available(&sales, &dynamic, &logged_in));
+        assert!(!member_available(
+            &QueueId::from("support"),
+            &dynamic,
+            &logged_in
+        ));
+
+        let bot = QueueMember {
+            agent: QueueAgent::Bot(VoiceBotId::from("assistant")),
+            max_concurrent: Some(2),
+            ..QueueMember::extension(ExtensionId::from("201"), 1)
+        };
+        let has_bot = StaticDirectory::new().with_voice_bot("assistant");
+        assert!(!member_available(&sales, &bot, &StaticDirectory::new()));
+        assert!(member_available(
+            &sales,
+            &bot,
+            &has_bot.clone().with_bot_active_calls("assistant", 1)
+        ));
+        assert!(!member_available(
+            &sales,
+            &bot,
+            &has_bot.with_bot_active_calls("assistant", 2)
+        ));
+    }
 
     fn at(text: &str) -> Timestamp {
         text.parse().expect("timestamp")

@@ -87,6 +87,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `prompts:read` | `GET` of an organisation's [prompts](#prompts) and of a prompt's audio. What a prompt holds is what callers are played, so no other scope implies it. |
 | `prompts:write` | Uploading a prompt, replacing a prompt's audio and deleting a prompt that nothing uses. No other scope implies it. |
 | `cdrs:read` | `GET /operator/cdrs`: every organisation's [call detail records](call-detail-records.md#pulling-cdrs) by cursor, or one organisation's. Billing data of every organisation, so no other scope implies it; it does not reach where records are delivered. |
+| `queues:read` | `GET` of an organisation's [queue status](#queue-status): callers waiting, the longest wait and the agents free, as counts. No other scope implies it. |
 
 The scopes for organisations and the voice bot (`organisations:read`, `organisations:write`, `voice-bot:write`)
 are described in [architecture.md](architecture.md). **No scope reads a flow's blocks**: an operator token has no
@@ -625,6 +626,41 @@ organisation's own, so there is no organisation in the path, and a token of anot
 token at all (401). A request carrying an `Origin` is refused (403 `forbidden`), and a token that lacks the scope is
 403 `insufficient_scope`. Every change is in the organisation's audit log as the account that issued the token, with
 the token's name beside it.
+
+## Queue status
+
+How an organisation's queues are doing right now, for a wallboard or a supervisor's screen. Two routes give the
+same answer:
+
+| Route | Takes |
+| --- | --- |
+| `GET /api/v1/queues/status` at the organisation's own hostname | an organisation API token with `queues:read`, or a console session with the queues section |
+| `GET /operator/organisations/{organisation}/queues/status` | an operator token with `queues:read`, or an operator's session |
+
+```json
+{
+  "queues": [
+    {
+      "id": "00000000-0000-0000-0000-000000000000",
+      "name": "Sales",
+      "waiting": 3,
+      "longest_wait_secs": 42,
+      "agents": { "total": 6, "available": 1 }
+    }
+  ],
+  "partial": false
+}
+```
+
+- Every queue of the organisation is in it, by name. An organisation without queues has an empty list.
+- `waiting` and `longest_wait_secs` are added up over every node of the cluster.
+- `agents.total` counts the queue's members, voice bots included. `agents.available` counts those who could take a
+  call now: a phone that can be reached, on no call, not wrapping up, not on do-not-disturb and, for a member who
+  logs in, logged in; a voice bot that holds fewer calls than its maximum.
+- `partial` is `true` when a node of the cluster could not be asked. The counts are then what is known and may be
+  off.
+- No caller and no agent is named. The answer is `Cache-Control: no-store`; polling every few seconds is fine
+  within the token's request limit.
 
 ## Extensions and their SIP credentials
 

@@ -31,6 +31,7 @@ pub mod permission_groups;
 pub mod placed_calls;
 pub mod prompts;
 pub mod provisioning;
+pub mod queue_status;
 pub mod queues;
 pub mod recording_delivery;
 pub mod recordings;

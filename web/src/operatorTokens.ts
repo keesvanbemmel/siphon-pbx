@@ -107,6 +107,12 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
     opens:
       "Upload, replace and delete an organisation's prompts, so a hold prompt or a flow has audio to point at. A prompt that is still used cannot be deleted. No other scope implies it.",
   },
+  {
+    scope: "queues:read",
+    label: "Queue status",
+    opens:
+      "Read how an organisation's queues are doing right now: callers waiting, the longest wait and how many agents are free. Counts only, never who is calling or who answers. No other scope implies it.",
+  },
 ];
 
 /** What no operator token can do, whatever its scopes: said on the page so nobody issues one hoping it might. */
