@@ -21,7 +21,7 @@ All notable changes to siphon-pbx are documented here. The format follows
   because nothing could log them in. `PUT /api/v1/queues/{id}/agents/{number}` with `{"logged_in": true}` now does, and
   `GET /api/v1/queues/{id}/agents` lists who is, with a console session or an organisation API token; the operator has
   the same two routes under `/operator/organisations/{id}`. The scope is a new one, `queues:agents`, on both token
-  kinds (migration 0166, contracting, as 0152 was). Per queue, kept apart from its settings, on every node within a few
+  kinds (migration 0168, contracting, as 0152 was). Per queue, kept apart from its settings, on every node within a few
   seconds, and in the audit log. An agent who logs out during a call keeps it. A voice bot reading its destinations
   counts a logged-in agent as available.
 

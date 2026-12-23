@@ -4480,8 +4480,8 @@ fn block_of(from: &str, to: &str) -> NumberRange {
     }
 }
 
-/// On a schema older than 0166, the table of who is logged in to a queue, which the directory reads. Whether it was
-/// only a stand-in, which the caller drops before migrating past 0166.
+/// On a schema older than 0168, the table of who is logged in to a queue, which the directory reads. Whether it was
+/// only a stand-in, which the caller drops before migrating past 0168.
 async fn stand_in_queue_agents(database: &siphon_pbx_core::db::Database) -> bool {
     let connection = database.get().await.expect("connection");
     let stood_in = connection

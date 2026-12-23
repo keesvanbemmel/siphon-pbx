@@ -121,7 +121,7 @@ pub enum Scope {
 
 impl Scope {
     /// Every scope, in the order a list shows them.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::OrganisationsRead,
         Self::OrganisationsWrite,
         Self::VoiceBotWrite,
@@ -539,7 +539,7 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be issued,
         // with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0166_queue_agents.sql");
+        let allowed = include_str!("../migrations/0168_queue_agents.sql");
         for scope in Scope::ALL {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),

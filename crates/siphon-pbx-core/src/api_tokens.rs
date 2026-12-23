@@ -88,7 +88,7 @@ impl Scope {
     /// a place here fails to compile, and the test beside it fails until the list holds it; the database test
     /// then checks that the latest `api_tokens_scopes_check` admits every one of them, so a migration that
     /// rewrites the constraint with only its own scope fails CI instead of refusing the others' tokens.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::FlowsRead,
         Self::CallsOriginate,
         Self::RecordingsRead,
@@ -101,6 +101,7 @@ impl Scope {
         Self::TransfersWrite,
         Self::QueuesRead,
         Self::CallsLive,
+        Self::QueuesAgents,
     ];
 
     /// The scope's place in [`Self::ALL`].
@@ -119,6 +120,7 @@ impl Scope {
             Self::TransfersWrite => 9,
             Self::QueuesRead => 10,
             Self::CallsLive => 11,
+            Self::QueuesAgents => 12,
         }
     }
 
@@ -543,7 +545,7 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be
         // issued, with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0166_queue_agents.sql");
+        let allowed = include_str!("../migrations/0168_queue_agents.sql");
         for scope in [
             Scope::FlowsRead,
             Scope::CallsOriginate,

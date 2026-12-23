@@ -1459,8 +1459,8 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "queue agents",
         // **Contracting.** The release before this reads a token's scopes into a closed enum that refuses one
         // it does not know, so a token carrying the new scope fails its whole token list there.
-        compatible_from: 166,
-        sql: include_str!("../migrations/0166_queue_agents.sql"),
+        compatible_from: 168,
+        sql: include_str!("../migrations/0168_queue_agents.sql"),
     },
 ];
 

@@ -27626,7 +27626,7 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 19] = [
+const EVERY_OPERATOR_SCOPE: [&str; 20] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
