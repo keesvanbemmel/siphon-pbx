@@ -539,6 +539,62 @@ fn the_number_of_a_leg_is_the_user_part_of_what_it_rang() {
     }
 }
 
+#[test]
+fn a_call_that_waited_in_queues_names_each_with_its_wait_and_every_other_has_no_such_key() {
+    let plain = frozen(&call());
+    assert!(plain.get("queues").is_none(), "{plain}");
+
+    let line = |seconds: i64, step: &str, more: Value| {
+        let mut line = json!({"at": at(seconds), "node": "q", "step": step});
+        line.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        line
+    };
+    let mut queued = call();
+    queued.trace = json!([
+        entered("queue", "q"),
+        line(
+            1,
+            "joined_queue",
+            json!({"queue": "sales", "name": "Sales"})
+        ),
+        line(
+            31,
+            "left_queue",
+            json!({"queue": "sales", "result": "failed_over"})
+        ),
+        line(31, "joined_queue", json!({"queue": "support"})),
+        line(
+            33,
+            "left_queue",
+            json!({"queue": "support", "result": "answered"})
+        ),
+    ]);
+    let record = frozen(&queued);
+    assert_eq!(
+        record["queues"],
+        json!([
+            {"id": "sales", "name": "Sales", "joined_at": at(1), "left_at": at(31), "wait_ms": 30_000,
+             "result": "failed_over"},
+            {"id": "support", "name": null, "joined_at": at(31), "left_at": at(33), "wait_ms": 2_000,
+             "result": "answered"},
+        ])
+    );
+    assert_eq!(checked_against_the_schema(&record), Vec::<String>::new());
+
+    // A trace that stops while the caller is in line: the wait runs to the end of the call.
+    queued.trace = json!([line(
+        3,
+        "joined_queue",
+        json!({"queue": "sales", "name": "Sales"})
+    )]);
+    let record = frozen(&queued);
+    assert_eq!(record["queues"][0]["left_at"], json!(at(63)));
+    assert_eq!(record["queues"][0]["wait_ms"], 60_000);
+    assert_eq!(record["queues"][0]["result"], "ended");
+}
+
 // ── the published schema ─────────────────────────────────────────────────────────────────────────────
 
 /// The schema the documentation publishes, `docs/schemas/cdr-v1.schema.json`.

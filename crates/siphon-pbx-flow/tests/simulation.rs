@@ -18,8 +18,8 @@ use siphon_pbx_flow::distribution::Ledger;
 use siphon_pbx_flow::executor::{
     BotReport, CALL_HANDLING_MS, CONSULT_MS, CallExecutor, CallInfo, Command, ConsultRecord,
     ConsultTarget, DivertTo, Event, HangupCause, LISTEN_START_MS, LoadedFlow, MAX_FLOW_HANDOFFS,
-    MAX_FORWARD_HOPS, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, RECORDING_START_MS,
-    REFER_VERDICT_MS, Resumed, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS,
+    MAX_FORWARD_HOPS, MEDIA_SETTLE_MS, OVERRIDE_SET_MS, Outcome, PICK_UP_MS, QueueExit,
+    RECORDING_START_MS, REFER_VERDICT_MS, Resumed, Step, TRANSCRIPTION_START_MS, TRANSFER_RING_MS,
     TRANSLATION_START_MS, TimerId, TransferLeg, TransferVerdict, VOICEMAIL_BEEP_GAP_MS,
     VoiceBotVisit, VoiceOption,
 };
@@ -3279,6 +3279,66 @@ fn a_caller_hanging_up_in_the_queue_leaves_it() {
             .any(|timed| matches!(timed.action, QueueAction::CancelTimer { .. })),
         "the queue forgets the caller's timers"
     );
+}
+
+/// The waits a trace holds: each queue joined, with how it ended and after how many milliseconds.
+fn queue_waits(simulation: &Simulation) -> Vec<(String, QueueExit, i64)> {
+    let mut joined = None;
+    let mut waits = Vec::new();
+    for entry in &simulation.trace {
+        match &entry.step {
+            Step::JoinedQueue { queue, name } => {
+                assert_eq!(joined, None, "joined a second queue while in the first");
+                assert!(name.is_some(), "the queue's name is in the line");
+                joined = Some((queue.clone(), entry.at));
+            }
+            Step::LeftQueue { queue, result } => {
+                let (was_in, since) = joined.take().expect("left a queue it never joined");
+                assert_eq!(&was_in, queue);
+                let waited = entry.at.as_millisecond() - since.as_millisecond();
+                waits.push((queue.to_string(), *result, waited));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(joined, None, "a finished call has left its queue");
+    waits
+}
+
+#[test]
+fn the_trace_says_which_queue_the_caller_waited_in_how_long_and_how_it_ended() {
+    let answering = &[("201", phone(PhoneState::Available, Some(4_000)))];
+    let busy = &[("201", phone(PhoneState::Busy, None))];
+    let sales = |result, waited| vec![("sales_q".to_owned(), result, waited)];
+    // Through a Queue block.
+    let flow = || queue_flow("sales_q", Some('0'));
+    let answered = run(flow(), &with_phones(scenario(WEDNESDAY_1728), answering));
+    assert_eq!(queue_waits(&answered), sales(QueueExit::Answered, 4_000));
+    let waiting = with_phones(scenario(WEDNESDAY_1728), busy);
+    let failed_over = run(flow(), &waiting);
+    assert_eq!(
+        queue_waits(&failed_over),
+        sales(QueueExit::FailedOver, 60_000)
+    );
+    let broke_out = run(flow(), &with_keys(waiting.clone(), &[(20_000, '0')]));
+    assert_eq!(queue_waits(&broke_out), sales(QueueExit::BrokeOut, 20_000));
+    let mut gives_up = waiting.clone();
+    gives_up.caller_hangs_up_at_ms = Some(30_000);
+    let abandoned = run(flow(), &gives_up);
+    assert_eq!(queue_waits(&abandoned), sales(QueueExit::Abandoned, 30_000));
+
+    // Put there by a voice bot's transfer five seconds in.
+    let mut by_bot = with_phones(scenario(WEDNESDAY_1728), answering);
+    by_bot.bot = transfers(5_000, into_queue("sales_q", None), None);
+    let answered = run(bot_flow(300), &by_bot);
+    assert_eq!(queue_waits(&answered), sales(QueueExit::Answered, 4_000));
+    gives_up.bot = transfers(5_000, into_queue("sales_q", None), None);
+    let abandoned = run(bot_flow(300), &gives_up);
+    assert_eq!(queue_waits(&abandoned), sales(QueueExit::Abandoned, 25_000));
+    // The control: a call that joins no queue says nothing of one.
+    let mut no_queue = scenario(WEDNESDAY_1728);
+    no_queue.caller_hangs_up_at_ms = Some(30_000);
+    assert_eq!(queue_waits(&run(bot_flow(300), &no_queue)), vec![]);
 }
 
 #[test]
