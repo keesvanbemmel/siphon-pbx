@@ -73,6 +73,10 @@ pub enum Scope {
     /// free, as counts. It names no caller and no agent. No other scope implies it.
     #[serde(rename = "queues:read")]
     QueuesRead,
+    /// Read the organisation's calls that are up right now: who calls, what was dialled, whose phone rings and
+    /// who is connected. It names callers, so no other scope implies it, and it ends or changes no call.
+    #[serde(rename = "calls:live")]
+    CallsLive,
 }
 
 impl Scope {
@@ -125,6 +129,7 @@ impl Scope {
             Self::TransfersRead => "transfers:read",
             Self::TransfersWrite => "transfers:write",
             Self::QueuesRead => "queues:read",
+            Self::CallsLive => "calls:live",
         }
     }
 
@@ -141,6 +146,7 @@ impl Scope {
             "transfers:read" => Some(Self::TransfersRead),
             "transfers:write" => Some(Self::TransfersWrite),
             "queues:read" => Some(Self::QueuesRead),
+            "calls:live" => Some(Self::CallsLive),
             _ => None,
         }
     }
@@ -503,6 +509,7 @@ mod tests {
             Scope::TransfersRead,
             Scope::TransfersWrite,
             Scope::QueuesRead,
+            Scope::CallsLive,
         ] {
             assert_eq!(
                 serde_json::to_string(&scope).expect("json"),
@@ -528,6 +535,7 @@ mod tests {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be
         // issued, with a constraint violation in place of the reason.
         let allowed = include_str!("../migrations/0166_queues_read_scope.sql");
+        let allowed = include_str!("../migrations/0166_calls_live_scope.sql");
         for scope in [
             Scope::FlowsRead,
             Scope::CallsOriginate,
@@ -540,6 +548,7 @@ mod tests {
             Scope::TransfersRead,
             Scope::TransfersWrite,
             Scope::QueuesRead,
+            Scope::CallsLive,
         ] {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),

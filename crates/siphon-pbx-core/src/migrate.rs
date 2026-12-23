@@ -1445,6 +1445,11 @@ pub const MIGRATIONS: &[Migration] = &[
         // it does not know, so a token carrying the new scope fails its whole token list there.
         compatible_from: 166,
         sql: include_str!("../migrations/0166_queues_read_scope.sql"),
+        name: "calls live scope",
+        // **Contracting.** The release before this reads an API token's scopes into a closed enum that refuses
+        // one it does not know, so a token carrying the new scope fails its whole token list there.
+        compatible_from: 166,
+        sql: include_str!("../migrations/0166_calls_live_scope.sql"),
     },
 ];
 

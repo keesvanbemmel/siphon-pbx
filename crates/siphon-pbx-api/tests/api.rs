@@ -46486,7 +46486,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 14);
+    assert_eq!(organisation_walked, 15);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -46887,6 +46887,7 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
         "transfers:read",
         "transfers:write",
         "queues:read",
+        "calls:live",
     ];
     let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
 
@@ -57081,5 +57082,105 @@ async fn queue_status_is_partial_when_the_other_nodes_could_not_even_be_listed()
         unknown.body["queues"][0]["waiting"], 1,
         "this node's line is still given"
     );
+    test.finish().await.expect("cleanup");
+}
+
+// ── the live calls, read by a program ───────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_token_with_the_live_scope_reads_the_organisations_live_calls_and_ends_none() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let registry = Arc::clone(&office.state.live_call_registry);
+    let actor = an_actor_for(
+        &registry,
+        a_live_call(&tenant, "siphon-pbx", "ours@example.invalid", &["201"]),
+        None,
+    );
+    let path = "/api/v1/calls/live";
+    let token = token_with(&mut office, "Screens", json!(["calls:live"])).await;
+    let elsewhere = token_with(&mut office, "Records", json!(["cdrs:read"])).await;
+    let theirs = token_with(&mut other, "Theirs", json!(["calls:live"])).await;
+
+    let read = office.as_a_backend("GET", path, Some(&token), None).await;
+    Documented::new(String::new()).hold("GET", "/calls/live", 200, &read);
+    assert_eq!(read.body["calls"][0]["id"], "ours@example.invalid");
+    assert_eq!(read.body["calls"][0]["ringing"], json!(["201"]));
+    // The console's administrator is answered the same.
+    assert_eq!(office.get(path).await.body, read.body);
+
+    let refused = office
+        .as_a_backend("GET", path, Some(&elsewhere), None)
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "insufficient_scope"),
+        "{}",
+        refused.body
+    );
+    // Another organisation's token is no token here, and at its own hostname sees none of these calls.
+    let refused = office.as_a_backend("GET", path, Some(&theirs), None).await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{}", refused.body);
+    let own = other.as_a_backend("GET", path, Some(&theirs), None).await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(own.body["calls"], json!([]));
+    // A page in a browser cannot use a token it holds.
+    let from_a_page = office
+        .send(
+            Request::builder()
+                .uri(path)
+                .header(header::HOST, &office.host)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::ORIGIN, "https://evil.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(from_a_page.status, StatusCode::FORBIDDEN);
+    // The scope reads: it ends no call and switches no translation, and the call's actor is never asked. The
+    // hang-up is a route for a session, so a bearer token at it is no credential at all (401 `unauthorized`);
+    // the translation takes a token with its own scope, and `calls:live` is not it (403 `insufficient_scope`).
+    for (action, expected) in [
+        ("hang-up", (StatusCode::UNAUTHORIZED, "unauthorized")),
+        ("translation", (StatusCode::FORBIDDEN, "insufficient_scope")),
+    ] {
+        let refused = office
+            .as_a_backend(
+                "POST",
+                &format!("{path}/ours@example.invalid/{action}"),
+                Some(&token),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(
+            (refused.status, error_code(&refused)),
+            expected,
+            "{action}: {}",
+            refused.body
+        );
+    }
+    assert!(!actor.is_finished(), "the call was asked to end");
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_session_with_an_invalid_bearer_is_refused_the_live_calls_and_never_falls_back_to_the_session()
+ {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let path = "/api/v1/calls/live";
+    // The positive control: the same session, with no Authorization header, reads the list.
+    let session = office.get(path).await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+    // The same session and a bearer that is no token of the organisation: the header decides alone.
+    let request = office
+        .builder("GET", path)
+        .header(header::AUTHORIZATION, "Bearer not-a-token")
+        .body(Body::empty())
+        .unwrap();
+    let junk = office.send(request).await;
+    assert_eq!(junk.status, StatusCode::UNAUTHORIZED, "{}", junk.body);
     test.finish().await.expect("cleanup");
 }

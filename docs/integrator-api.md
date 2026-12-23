@@ -1509,6 +1509,21 @@ how many web calls the organisation may have up at once (1 to 1000) and how many
 minute (1 to 6000). An organisation with no limits of its own has the values above. The concurrent limit is
 counted across every node of the deployment. A web call that ends, and one whose node stopped, free their slot.
 
+## Live calls
+
+`GET /api/v1/calls/live` at the organisation's own hostname lists its calls that are up right now, for a program with
+an organisation API token that carries `calls:live`. It is the list the console's live calls page shows an
+administrator: per call the caller, the dialled number, the direction, the flow and the `block` the call is in, the
+extensions `ringing`, who it is `connected_to` and when it started and was answered. `id` is the call's SIP Call-ID,
+the `sip_call_id` of its [call detail record](call-detail-records.md).
+
+- Calls on every node are in it, oldest first. `unreachable_nodes` names a node that did not answer, whose calls may
+  be missing.
+- The scope names callers, so no other scope implies it. It reads and nothing else: ending a call takes a console
+  session, and switching translation takes `calls:translate`.
+- An operator token has no such scope: no operator token reads an organisation's calls.
+- It is a snapshot to poll, not a feed: a call that rings for less than your interval may never be in one.
+
 ## Placed calls
 
 An operator token holding `calls:originate` asks the PBX to call a number for an organisation and hand the call

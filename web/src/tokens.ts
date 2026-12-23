@@ -15,6 +15,7 @@ export const TOKEN_SCOPES: { scope: ApiTokenScope; label: string }[] = [
   { scope: "transfers:read", label: "Read the voice bot's transfer destinations (GET /api/v1/settings/transfer-destinations)" },
   { scope: "transfers:write", label: "Replace the voice bot's transfer destinations (PUT /api/v1/settings/transfer-destinations)" },
   { scope: "queues:read", label: "Read how the queues are doing right now (GET /api/v1/queues/status)" },
+  { scope: "calls:live", label: "Read the calls that are up right now, callers included (GET /api/v1/calls/live)" },
 ];
 
 /** What one of a token's scopes lets it do, in a few words for its row in the list. */
@@ -42,6 +43,8 @@ export function scopeSummary(scope: ApiTokenScope): string {
       return "sets transfer destinations";
     case "queues:read":
       return "reads queue status";
+    case "calls:live":
+      return "reads live calls";
   }
 }
 
