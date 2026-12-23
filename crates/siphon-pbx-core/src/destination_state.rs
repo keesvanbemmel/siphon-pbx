@@ -72,6 +72,8 @@ pub struct QueueInput {
     pub line: QueueLine,
     /// The queue's members who log in and are logged in now.
     pub logged_in: std::collections::BTreeSet<ExtensionId>,
+    /// The queue's members who are on a break now.
+    pub paused: std::collections::BTreeSet<ExtensionId>,
     /// How many of the queue's voice bot agents could take a call now: the organisation still has the bot
     /// and it holds fewer calls than its maximum. See [`bot_agents_with_room`].
     pub bot_agents_available: u32,
@@ -143,7 +145,7 @@ pub fn read(
                 Reading::Queue {
                     waiting: input.line.waiting,
                     // The engine's own reading of who is free: a member who is logged in, if they log in at
-                    // all, and whose extension is available. A member on a call or wrapping up
+                    // all, and not on a break, and whose extension is available. A member on a call or wrapping up
                     // anywhere in the cluster is busy, which is why this reads the cluster-wide states.
                     agents_available: count(
                         input
@@ -152,7 +154,8 @@ pub fn read(
                             .iter()
                             .filter_map(|member| Some((member.dynamic, member.agent.extension()?)))
                             .filter(|(dynamic, extension)| {
-                                !dynamic || input.logged_in.contains(*extension)
+                                (!dynamic || input.logged_in.contains(*extension))
+                                    && !input.paused.contains(*extension)
                             })
                             .map(|(_, extension)| extension)
                             .filter(|extension| {
@@ -269,6 +272,7 @@ mod tests {
                     longest_wait_secs: 42,
                 },
                 logged_in: std::collections::BTreeSet::new(),
+                paused: std::collections::BTreeSet::new(),
                 bot_agents_available: 0,
             },
         )])
@@ -303,6 +307,7 @@ mod tests {
                 longest_wait_secs: 0,
             },
             logged_in: std::collections::BTreeSet::new(),
+            paused: std::collections::BTreeSet::new(),
             bot_agents_available: 1,
         };
         let readings = read(
@@ -322,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn a_member_who_logs_in_counts_as_available_only_while_logged_in() {
+    fn a_member_counts_as_available_only_while_logged_in_and_not_on_a_break() {
         let available = |queues: &BTreeMap<QueueId, QueueInput>| {
             let readings = serde_json::to_value(read(&listed(), None, &live(), queues));
             readings.expect("serialises")[3]["agents_available"].clone()
@@ -333,6 +338,11 @@ mod tests {
             input.logged_in.insert(ExtensionId::from("203"));
         }
         assert_eq!(available(&queues), 3);
+        // 203 and 202 take a break, one who logs in and one who does not.
+        for input in queues.values_mut() {
+            input.paused = ["202", "203"].map(ExtensionId::from).into();
+        }
+        assert_eq!(available(&queues), 1);
     }
 
     #[test]

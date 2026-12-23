@@ -1,6 +1,6 @@
-//! `/queues/{id}/agents`: who is logged in to a queue, and logging them in and out.
+//! `/queues/{id}/agents`: who is logged in to a queue or on a break, and changing it.
 //!
-//! For the members whose settings say they log in (`dynamic`). A session in the queues section or an API token with
+//! Logging in is for the members whose settings say they do (`dynamic`); a break is for any. A session in the queues section or an API token with
 //! `queues:agents` reaches the organisation's own routes, and an operator (or their token with that scope) the same
 //! at the operator address. Nothing else of a queue is reachable here.
 
@@ -11,7 +11,7 @@ use axum::http::request::Parts;
 use serde::Deserialize;
 use siphon_pbx_core::api_tokens::{Scope, TokenGrant};
 use siphon_pbx_core::audit::{Actor, Author};
-use siphon_pbx_core::queue_agents::{self, AgentLogin};
+use siphon_pbx_core::queue_agents::{self, AgentChange, AgentLogin};
 use siphon_pbx_core::{TenantId, tenants};
 use siphon_pbx_flow::ids::{ExtensionId, QueueId};
 
@@ -69,14 +69,29 @@ impl FromRequestParts<AppState> for ManagingAgents {
     }
 }
 
-/// What an agent's state in the queue should be.
+/// What an agent's state in the queue should be. What is left out stays as it is.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentUpdate {
-    logged_in: bool,
+    #[serde(default)]
+    logged_in: Option<bool>,
+    #[serde(default)]
+    paused: Option<bool>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
-/// `GET /queues/{id}/agents`: the queue's phones and which are logged in.
+impl From<AgentUpdate> for AgentChange {
+    fn from(update: AgentUpdate) -> Self {
+        Self {
+            logged_in: update.logged_in,
+            paused: update.paused,
+            reason: update.reason,
+        }
+    }
+}
+
+/// `GET /queues/{id}/agents`: the queue's phones, which are logged in and which are on a break.
 pub async fn list(
     State(state): State<AppState>,
     managing: ManagingAgents,
@@ -88,7 +103,7 @@ pub async fn list(
     ))
 }
 
-/// `PUT /queues/{id}/agents/{number}`: log an agent in or out.
+/// `PUT /queues/{id}/agents/{number}`: log an agent in or out, or start or end their break.
 pub async fn set(
     State(state): State<AppState>,
     managing: ManagingAgents,
@@ -102,7 +117,7 @@ pub async fn set(
             managing.organisation(),
             &QueueId::from(queue),
             &ExtensionId::from(number),
-            update.logged_in,
+            update.into(),
         )
         .await?,
     ))
@@ -137,7 +152,7 @@ pub async fn operator_set(
             &tenant,
             &QueueId::from(queue),
             &ExtensionId::from(number),
-            update.logged_in,
+            update.into(),
         )
         .await?,
     ))

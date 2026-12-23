@@ -1920,6 +1920,10 @@ impl Directory for ScenarioDirectory<'_> {
             None => self.inner.queue_member_logged_in(queue, extension),
         }
     }
+
+    fn queue_member_paused(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
+        self.inner.queue_member_paused(queue, extension)
+    }
 }
 
 /// Run `flow` against `scenario`.

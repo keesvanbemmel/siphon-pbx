@@ -88,7 +88,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `prompts:write` | Uploading a prompt, replacing a prompt's audio and deleting a prompt that nothing uses. No other scope implies it. |
 | `cdrs:read` | `GET /operator/cdrs`: every organisation's [call detail records](call-detail-records.md#pulling-cdrs) by cursor, or one organisation's. Billing data of every organisation, so no other scope implies it; it does not reach where records are delivered. |
 | `queues:read` | `GET` of an organisation's [queue status](#queue-status): callers waiting, the longest wait and the agents free, as counts. No other scope implies it. |
-| `queues:agents` | Reading who is [logged in to an organisation's queues](#queue-agents), and logging them in and out. It changes nothing else of a queue, and no other scope implies it. |
+| `queues:agents` | Reading who is [logged in to an organisation's queues](#queue-agents), logging them in and out, and putting them on a break. It changes nothing else of a queue, and no other scope implies it. |
 
 The scopes for organisations and the voice bot (`organisations:read`, `organisations:write`, `voice-bot:write`)
 are described in [architecture.md](architecture.md). **No scope reads a flow's blocks**: an operator token has no
@@ -666,27 +666,37 @@ same answer:
 
 ## Queue agents
 
-A member of a queue whose settings say they log in (`dynamic`) is offered callers only while logged in. A program,
-such as an agent's desktop, reads and sets that per queue:
+A member of a queue whose settings say they log in (`dynamic`) is offered callers only while logged in, and any
+member can take a break. A program, such as an agent's desktop, reads and sets both per queue:
 
 | Route | Takes |
 | --- | --- |
 | `GET /api/v1/queues/{id}/agents` and `PUT /api/v1/queues/{id}/agents/{number}` at the organisation's own hostname | an organisation API token with `queues:agents`, or a console session with the queues section |
 | `GET /operator/organisations/{organisation}/queues/{queue_id}/agents` and `PUT .../agents/{number}` | an operator token with `queues:agents`, or an operator's session |
 
-`PUT` takes `{"logged_in": true}` or `{"logged_in": false}` and answers with the agent; `GET` answers a list of them:
+`PUT` takes `logged_in`, `paused` or both, with an optional `reason` beside `paused: true`, and leaves what is not
+in the body as it is. It answers with the agent; `GET` answers a list of them:
 
 ```json
-{ "extension": "202", "dynamic": true, "logged_in": true, "logged_in_at": "2026-12-01T09:00:00Z" }
+{ "extension": "202", "dynamic": true, "logged_in": true, "logged_in_at": "2026-12-01T09:00:00Z",
+  "paused": true, "paused_at": "2026-12-01T12:00:00Z", "pause_reason": "lunch" }
 ```
 
-- Setting what it already is changes nothing: `logged_in_at` stays the time of the first login.
-- A login or a logout reaches every node within a few seconds. An agent who logs out during a call keeps it and is
-  offered no other.
+- Setting what it already is changes nothing: `logged_in_at` and `paused_at` stay the time of the first request. A
+  repeated `paused: true` does replace the reason, by none if it gives none.
+- An agent on a break (`paused`) is in the queue still and is offered no caller, whether they log in or not. A queue
+  whose agents are all on a break keeps its callers waiting up to its maximum wait; one whose agents have all logged
+  out has nobody, and follows its settings for that.
+- `reason` is one line of at most 100 characters. It is only stored and shown, goes when the break ends, and is not
+  in the audit log.
+- Logging out ends the break. A break of an agent who is not logged in is `409`.
+- Any of this reaches every node within a few seconds. An agent who logs out or takes a break during a call
+  keeps it and is offered no other.
 - A member who does not log in (`dynamic` is `false`) is always in the queue: `logged_in` is `true`, and logging them
   out is `409`. An extension that is not a member is `404`. Voice bots are not listed.
-- Saving the queue's settings leaves logins alone. Taking a member out of the queue ends their login.
-- Each change is in the organisation's audit log (`queue.agent_logged_in`, `queue.agent_logged_out`).
+- Saving the queue's settings leaves logins and breaks alone. Taking a member out of the queue ends both.
+- Each change is in the organisation's audit log (`queue.agent_logged_in`, `queue.agent_logged_out`,
+  `queue.agent_paused`, `queue.agent_resumed`).
 
 ## Extensions and their SIP credentials
 

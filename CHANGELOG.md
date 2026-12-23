@@ -24,6 +24,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   kinds (migration 0168, contracting, as 0152 was). Per queue, kept apart from its settings, on every node within a few
   seconds, and in the audit log. An agent who logs out during a call keeps it. A voice bot reading its destinations
   counts a logged-in agent as available.
+- **An agent can take a break from a queue.** The same route takes `{"paused": true, "reason": "lunch"}`: the agent
+  stays in the queue and is offered no caller until `{"paused": false}` or a logout. It works for every phone in a
+  queue, also one that does not log in. The reason is optional, only stored and shown, and gone when the break ends.
+  Kept in its own table (migration 0167).
 
 ### Changed
 

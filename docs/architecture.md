@@ -1657,7 +1657,8 @@ the validator warns at publish time wherever a queue asks for it. A dynamic memb
 logged in to the queue. A login is a row of `queue_agents` (migration 0168), apart from the queue's settings so that
 saving those cannot undo it, and is set through `PUT /queues/{id}/agents/{number}` by a session, an API token or an
 operator token with `queues:agents`. The live directory carries it, so every node's engine reads the same logins
-within the couple of seconds its snapshot is good for.
+within the couple of seconds its snapshot is good for. A break is kept the same way in `queue_agent_pauses`
+(migration 0167), for any member: the agent is offered no caller but still staffs the queue, so its callers wait.
 
 **Call pickup is the other thing that reaches past one call, and it is built the same way.** A phone
 dialling `*8` has to find a *different* call — one still ringing somewhere in the same organisation — stop

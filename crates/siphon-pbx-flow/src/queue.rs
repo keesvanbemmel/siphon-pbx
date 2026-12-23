@@ -925,11 +925,13 @@ impl QueueEngine {
     }
 
     /// Whether `member` is taking this queue's calls at all, as opposed to being busy with one: a phone that is
-    /// logged in (if dynamic) and registered and not on do-not-disturb, or a voice bot the organisation has.
+    /// logged in (if dynamic), not on a break, registered and not on do-not-disturb, or a voice bot the
+    /// organisation has.
     fn is_present(&self, member: &QueueMember, directory: &dyn Directory) -> bool {
         match &member.agent {
             QueueAgent::Extension(extension) => {
                 (!member.dynamic || directory.queue_member_logged_in(&self.id, extension))
+                    && !directory.queue_member_paused(&self.id, extension)
                     && is_reachable(directory, extension)
             }
             QueueAgent::Bot(bot) => directory.has_voice_bot(bot),
@@ -938,8 +940,8 @@ impl QueueEngine {
 
     /// Whether `member` can be offered `waiter` now.
     ///
-    /// A phone is free when it is registered and idle, logged in if dynamic, and not on a queue call, being
-    /// offered one, in wrap-up or resting after an unanswered offer. A voice bot is free when the
+    /// A phone is free when it is registered and idle, logged in if dynamic, not on a break, and not on a
+    /// queue call, being offered one, in wrap-up or resting after an unanswered offer. A voice bot is free when the
     /// organisation still has it, it holds fewer calls than its maximum (see [`QueueEngine::bot_load`]) and
     /// this caller has not already been offered to it in vain. **Wrap-up and the retry pause do not apply to
     /// a bot**: it has no desk to recover at, and it can take its next call the moment one ends.
@@ -961,7 +963,8 @@ impl QueueEngine {
                         || state.wrap_up_until.is_some_and(|until| until > now)
                         || state.retry_until.is_some_and(|until| until > now)
                 });
-                logged_in && available && !resting
+                let paused = directory.queue_member_paused(&self.id, extension);
+                logged_in && !paused && available && !resting
             }
             QueueAgent::Bot(bot) => {
                 let tried = waiter.is_some_and(|waiter| waiter.tried_bots.contains(bot));
@@ -994,8 +997,9 @@ impl QueueEngine {
             .max(u32::try_from(own).unwrap_or(u32::MAX))
     }
 
-    /// Whether anyone is staffing the queue: logged in and registered, even if busy right now. A voice
-    /// bot staffs it while the organisation has the bot, however many calls it holds.
+    /// Whether anyone is staffing the queue: logged in and registered, even if busy right now or on a break,
+    /// from which they come back: a queue whose agents all take the same break keeps its callers. A voice bot
+    /// staffs it while the organisation has the bot, however many calls it holds.
     fn staffed(&self, directory: &dyn Directory) -> bool {
         self.settings
             .members
@@ -1033,7 +1037,10 @@ impl QueueEngine {
                 QueueAgent::Extension(extension) => {
                     let logged_in =
                         !member.dynamic || directory.queue_member_logged_in(&self.id, extension);
-                    (logged_in && agent_state(directory, extension) == ExtensionState::Available)
+                    let paused = directory.queue_member_paused(&self.id, extension);
+                    (logged_in
+                        && !paused
+                        && agent_state(directory, extension) == ExtensionState::Available)
                         .then(|| self.agents.get(&member.agent))
                         .flatten()
                 }
@@ -1947,6 +1954,33 @@ mod tests {
             offers(&queue.join(CALLER, at(T0), &directory)),
             vec![vec!["201", "202"]]
         );
+    }
+
+    #[test]
+    fn a_member_on_a_break_is_offered_no_caller_and_still_staffs_the_queue() {
+        let mut settings = settings(QueueStrategy::RingAll, vec![member("201", 1)]);
+        settings.leave_when_empty = true;
+        settings.join_when_empty = false;
+        let working = states(&[("201", ExtensionState::Available)]);
+        let on_a_break = working.clone().with_queue_pause("sales", "201");
+        assert!(admits(&QueueId::from("sales"), &settings, &on_a_break));
+
+        // A break in another queue is not one here.
+        let elsewhere = working.clone().with_queue_pause("support", "201");
+        let mut other = engine(settings.clone());
+        assert_eq!(
+            offers(&other.join(CALLER, at(T0), &elsewhere)),
+            vec![vec!["201"]]
+        );
+
+        let mut queue = engine(settings);
+        let joined = queue.join(CALLER, at(T0), &on_a_break);
+        assert_eq!(offers(&joined), Vec::<Vec<&str>>::new());
+        let waiting = queue.agents_changed(later(at(T0), 30), &on_a_break);
+        let gave_up = |action: &QueueAction| matches!(action, QueueAction::Failover { .. });
+        assert!(!joined.iter().chain(&waiting).any(gave_up), "{waiting:?}");
+        let resumed = queue.agents_changed(later(at(T0), 40), &working);
+        assert_eq!(offers(&resumed), vec![vec!["201"]]);
     }
 
     #[test]

@@ -8285,7 +8285,7 @@
           "organisations"
         ],
         "operationId": "get_operator_organisations_id_queues_queue_id_agents",
-        "description": "The queue's phones, in the order its settings list them, with whether each logs in (`dynamic`) and is logged in now. A phone that does not log in is always in the queue. Voice bots are not listed: a bot never logs in.",
+        "description": "The queue's phones, in the order its settings list them, with whether each logs in (`dynamic`) and is logged in now. A phone that does not log in is always in the queue. `paused` says who is on a break, and `pause_reason` why. Voice bots are not listed: a bot neither logs in nor takes a break.",
         "security": [
           {
             "operatorToken": [
@@ -8346,12 +8346,12 @@
     },
     "/operator/organisations/{id}/queues/{queue_id}/agents/{number}": {
       "put": {
-        "summary": "Log an agent in to a queue, or out of it",
+        "summary": "Log an agent in to a queue or out of it, or start or end their break",
         "tags": [
           "organisations"
         ],
         "operationId": "put_operator_organisations_id_queues_queue_id_agents_number",
-        "description": "Log an agent in to the queue or out of it. Setting what it already is changes nothing. An agent who logs out during a call keeps the call and is offered no other. An extension that is not a member of the queue is `404`; logging out a member who does not log in is `409`.",
+        "description": "Log an agent in to the queue or out of it (`logged_in`), or start or end their break there (`paused`). What is left out stays as it is, and setting what it already is changes nothing. An agent on a break is offered no caller; logging out ends the break. An agent who logs out or takes a break during a call keeps the call and is offered no other. An extension that is not a member of the queue is `404`; logging out a member who does not log in, or a break of one who is not logged in, is `409`.",
         "security": [
           {
             "operatorToken": [
@@ -8399,15 +8399,21 @@
                 "properties": {
                   "logged_in": {
                     "type": "boolean"
+                  },
+                  "paused": {
+                    "type": "boolean",
+                    "description": "Whether the agent is on a break: in the queue still, and offered no caller."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "description": "Why, in at most 100 characters. Only beside `paused: true`; stored and shown, and gone when the break ends."
                   }
                 },
-                "required": [
-                  "logged_in"
-                ],
                 "additionalProperties": false
               },
               "example": {
-                "logged_in": true
+                "paused": true,
+                "reason": "lunch"
               }
             }
           }
@@ -8961,7 +8967,7 @@
           "queues"
         ],
         "operationId": "get_queues_id_agents",
-        "description": "The queue's phones, in the order its settings list them, with whether each logs in (`dynamic`) and is logged in now. A phone that does not log in is always in the queue. Voice bots are not listed: a bot never logs in.",
+        "description": "The queue's phones, in the order its settings list them, with whether each logs in (`dynamic`) and is logged in now. A phone that does not log in is always in the queue. `paused` says who is on a break, and `pause_reason` why. Voice bots are not listed: a bot neither logs in nor takes a break.",
         "security": [
           {
             "apiToken": [
@@ -9018,12 +9024,12 @@
     },
     "/queues/{id}/agents/{number}": {
       "put": {
-        "summary": "Log an agent in to a queue, or out of it",
+        "summary": "Log an agent in to a queue or out of it, or start or end their break",
         "tags": [
           "queues"
         ],
         "operationId": "put_queues_id_agents_number",
-        "description": "Log an agent in to the queue or out of it. Setting what it already is changes nothing. An agent who logs out during a call keeps the call and is offered no other. An extension that is not a member of the queue is `404`; logging out a member who does not log in is `409`.",
+        "description": "Log an agent in to the queue or out of it (`logged_in`), or start or end their break there (`paused`). What is left out stays as it is, and setting what it already is changes nothing. An agent on a break is offered no caller; logging out ends the break. An agent who logs out or takes a break during a call keeps the call and is offered no other. An extension that is not a member of the queue is `404`; logging out a member who does not log in, or a break of one who is not logged in, is `409`.",
         "security": [
           {
             "apiToken": [
@@ -9067,15 +9073,21 @@
                 "properties": {
                   "logged_in": {
                     "type": "boolean"
+                  },
+                  "paused": {
+                    "type": "boolean",
+                    "description": "Whether the agent is on a break: in the queue still, and offered no caller."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "description": "Why, in at most 100 characters. Only beside `paused: true`; stored and shown, and gone when the break ends."
                   }
                 },
-                "required": [
-                  "logged_in"
-                ],
                 "additionalProperties": false
               },
               "example": {
-                "logged_in": true
+                "paused": true,
+                "reason": "lunch"
               }
             }
           }
@@ -15211,7 +15223,10 @@
           "extension",
           "dynamic",
           "logged_in",
-          "logged_in_at"
+          "logged_in_at",
+          "paused",
+          "paused_at",
+          "pause_reason"
         ],
         "properties": {
           "extension": {
@@ -15231,6 +15246,23 @@
             ],
             "format": "date-time",
             "description": "Since when, for a member who logs in and is logged in."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "Whether the agent is on a break: in the queue still, and offered no caller."
+          },
+          "paused_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "pause_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },
