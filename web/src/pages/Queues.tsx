@@ -30,19 +30,17 @@ export function Queues() {
         }
       />
       <div className="page stack">
-        {/* What a queue does on a live call, and the two parts of it that do not. Kept as a notice
-            rather than dropped with the release refusal it used to carry: a dynamic member taking no
-            live call, and a caller's place not being read out, are both settings an administrator can
-            turn on here and would otherwise find out about from a caller. */}
+        {/* What a queue does on a live call, and the part of it that does not. Kept as a notice: an agent who
+            logs in and has not, and a caller's place not being read out, are both settings an administrator
+            can turn on here and would otherwise find out about from a caller. */}
         <div className="notice info">
           <Icon name="queue" />
           <span>
             A queue holds callers in line with hold music, rings the agents you list and connects the one who answers.
-            Two things on this page do not reach a live call yet: a <strong>dynamic</strong> member takes calls only
-            while logged in to the queue, and there is no way to log in to one, so a queue of dynamic members rings
-            nobody. And telling callers their <strong>place in the line</strong> records it against the call without
-            reading it out — speaking a number needs number audio this release does not have. Both work in the
-            simulator.
+            An agent who <strong>logs in</strong> takes calls only while logged in to the queue, which a program does for
+            them through the API; until then the queue does not ring them. One thing on this page does not reach a live
+            call yet: telling callers their <strong>place in the line</strong> records it against the call without
+            reading it out — speaking a number needs number audio this release does not have. It works in the simulator.
           </span>
         </div>
         {!directory.loaded ? (

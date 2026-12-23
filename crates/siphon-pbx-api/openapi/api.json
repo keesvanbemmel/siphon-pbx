@@ -3,7 +3,7 @@
   "info": {
     "title": "siphon-pbx API",
     "version": "1",
-    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor), and `GET /queues/status` (it reads how its queues are doing right now), and `GET /calls/live` (it reads the calls that are up). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate`, `cdrs:read`, `queues:read` or `calls:live` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor), and `GET /queues/status` (it reads how its queues are doing right now), and `GET /calls/live` (it reads the calls that are up), and `GET /queues/{id}/agents` and `PUT /queues/{id}/agents/{number}` (it reads who is logged in to a queue, and logs them in and out). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate`, `cdrs:read`, `queues:read`, `calls:live` or `queues:agents` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
@@ -8278,6 +8278,178 @@
         }
       }
     },
+    "/operator/organisations/{id}/queues/{queue_id}/agents": {
+      "get": {
+        "summary": "List who is logged in to a queue",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "get_operator_organisations_id_queues_queue_id_agents",
+        "description": "The queue's phones, in the order its settings list them, with whether each logs in (`dynamic`) and is logged in now. A phone that does not log in is always in the queue. Voice bots are not listed: a bot never logs in.",
+        "security": [
+          {
+            "operatorToken": [
+              "queues:agents"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "description": "The queue's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AgentLogin"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/operator/organisations/{id}/queues/{queue_id}/agents/{number}": {
+      "put": {
+        "summary": "Log an agent in to a queue, or out of it",
+        "tags": [
+          "organisations"
+        ],
+        "operationId": "put_operator_organisations_id_queues_queue_id_agents_number",
+        "description": "Log an agent in to the queue or out of it. Setting what it already is changes nothing. An agent who logs out during a call keeps the call and is offered no other. An extension that is not a member of the queue is `404`; logging out a member who does not log in is `409`.",
+        "security": [
+          {
+            "operatorToken": [
+              "queues:agents"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The organisation's id, as the organisations routes return it.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "queue_id",
+            "in": "path",
+            "required": true,
+            "description": "The queue's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "logged_in": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "logged_in"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "logged_in": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The agent as they are now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentLogin"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/operator/organisations/{id}/prompts": {
       "get": {
         "summary": "List the organisation's prompts",
@@ -8775,6 +8947,170 @@
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{id}/agents": {
+      "get": {
+        "summary": "List who is logged in to a queue",
+        "tags": [
+          "queues"
+        ],
+        "operationId": "get_queues_id_agents",
+        "description": "The queue's phones, in the order its settings list them, with whether each logs in (`dynamic`) and is logged in now. A phone that does not log in is always in the queue. Voice bots are not listed: a bot never logs in.",
+        "security": [
+          {
+            "apiToken": [
+              "queues:agents"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The queue's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AgentLogin"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/queues/{id}/agents/{number}": {
+      "put": {
+        "summary": "Log an agent in to a queue, or out of it",
+        "tags": [
+          "queues"
+        ],
+        "operationId": "put_queues_id_agents_number",
+        "description": "Log an agent in to the queue or out of it. Setting what it already is changes nothing. An agent who logs out during a call keeps the call and is offered no other. An extension that is not a member of the queue is `404`; logging out a member who does not log in is `409`.",
+        "security": [
+          {
+            "apiToken": [
+              "queues:agents"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "The queue's id.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "number",
+            "in": "path",
+            "required": true,
+            "description": "The extension's number.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "logged_in": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "logged_in"
+                ],
+                "additionalProperties": false
+              },
+              "example": {
+                "logged_in": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The agent as they are now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentLogin"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Invalid"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -14865,6 +15201,36 @@
                 "minimum": 0
               }
             }
+          }
+        }
+      },
+      "AgentLogin": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "extension",
+          "dynamic",
+          "logged_in",
+          "logged_in_at"
+        ],
+        "properties": {
+          "extension": {
+            "type": "string"
+          },
+          "dynamic": {
+            "type": "boolean",
+            "description": "Whether the member logs in at all. One who does not is always in the queue."
+          },
+          "logged_in": {
+            "type": "boolean"
+          },
+          "logged_in_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when, for a member who logs in and is logged in."
           }
         }
       },

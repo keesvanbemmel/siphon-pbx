@@ -1058,6 +1058,14 @@ pub fn router(state: AppState) -> Router {
             "/operator/organisations/{id}/queues/status",
             get(routes::queue_status::operator_get),
         )
+        .route(
+            "/operator/organisations/{id}/queues/{queue_id}/agents",
+            get(routes::queue_agents::operator_list),
+        )
+        .route(
+            "/operator/organisations/{id}/queues/{queue_id}/agents/{number}",
+            put(routes::queue_agents::operator_set),
+        )
         // An organisation's prompts, for a provisioning system: list, upload, fetch and replace audio, delete.
         .route(
             "/operator/organisations/{id}/prompts",
@@ -1494,6 +1502,11 @@ pub fn router(state: AppState) -> Router {
             get(routes::queues::list).post(routes::queues::create),
         )
         .route("/queues/status", get(routes::queue_status::get))
+        .route("/queues/{id}/agents", get(routes::queue_agents::list))
+        .route(
+            "/queues/{id}/agents/{number}",
+            put(routes::queue_agents::set),
+        )
         .route(
             "/queues/{id}",
             get(routes::queues::get)

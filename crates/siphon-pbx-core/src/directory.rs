@@ -277,6 +277,10 @@ pub async fn load_with_cluster_busy(
         };
         directory = directory.with_flow(row.get::<_, String>(0), direction, row.get(1));
     }
+    // Who is logged in to which queue: what makes a member who logs in one the queue may offer a caller to.
+    for (queue, extension) in crate::queue_agents::logins(&*connection, tenant).await? {
+        directory = directory.with_queue_login(queue, extension);
+    }
     drop(connection);
     // Through the schedules' own read, so an override that has lapsed is cleared here as well.
     for record in schedules::list(database, tenant, now).await? {

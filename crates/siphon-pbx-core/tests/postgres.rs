@@ -1957,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161, 162, 163, 164, 165, 166, 167,
+            159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
         ]
     );
     drop(connection);
@@ -4027,7 +4027,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167,
+                156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
             ]
         );
     }
@@ -4480,6 +4480,28 @@ fn block_of(from: &str, to: &str) -> NumberRange {
     }
 }
 
+/// On a schema older than 0166, the table of who is logged in to a queue, which the directory reads. Whether it was
+/// only a stand-in, which the caller drops before migrating past 0166.
+async fn stand_in_queue_agents(database: &siphon_pbx_core::db::Database) -> bool {
+    let connection = database.get().await.expect("connection");
+    let stood_in = connection
+        .query_one("SELECT to_regclass('queue_agents') IS NULL", &[])
+        .await
+        .expect("whether the table is there")
+        .get::<_, bool>(0);
+    if stood_in {
+        connection
+            .execute(
+                "CREATE TABLE queue_agents \
+                 (tenant_id uuid NOT NULL, queue_id uuid NOT NULL, extension text NOT NULL)",
+                &[],
+            )
+            .await
+            .expect("the stand-in logins table");
+    }
+    stood_in
+}
+
 /// Create, draft and publish a flow of `tenant` claiming `claim`; the flow's id, or why publishing was
 /// refused.
 /// On a schema older than 0165, what every read and write of a trunk now names: its two call limits (columns
@@ -4656,9 +4678,19 @@ async fn publish_claiming(
             .expect("the table the directory reads");
     }
     let slots_stood_in = stand_in_trunk_limits(database).await;
+    let agents_stood_in = stand_in_queue_agents(database).await;
     let seen = directory::load(database, tenant, now())
         .await
         .expect("directory");
+    if agents_stood_in {
+        database
+            .get()
+            .await
+            .expect("connection")
+            .execute("DROP TABLE queue_agents", &[])
+            .await
+            .expect("the stand-in table removed");
+    }
     if slots_stood_in {
         database
             .get()
@@ -44764,7 +44796,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167,
+            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
         ]
     );
     drop(connection);
@@ -45168,7 +45200,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167
+            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -45209,6 +45241,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("password_failures".to_owned(), 0);
     expected.insert("deployment_security_policy".to_owned(), 1);
     expected.insert("queue_agent_claims".to_owned(), 0);
+    expected.insert("queue_agents".to_owned(), 0);
     expected.insert("queue_owner_leases".to_owned(), 0);
     expected.insert("whatsapp_numbers".to_owned(), 0);
     expected.insert("extension_device_credentials".to_owned(), 0);

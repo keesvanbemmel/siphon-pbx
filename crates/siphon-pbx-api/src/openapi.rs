@@ -343,6 +343,10 @@ mod tests {
             ("PUT", "/operator/organisations/{id}/extensions/{number}/outbound-flow") => {
                 reads_as::<extensions::OutboundFlowBody>
             }
+            ("PUT", "/operator/organisations/{id}/queues/{queue_id}/agents/{number}")
+            | ("PUT", "/queues/{id}/agents/{number}") => {
+                reads_as::<crate::routes::queue_agents::AgentUpdate>
+            }
             ("PUT", "/operator/organisations/{id}/numbers/{number}")
             | ("PUT", "/operator/organisations/{id}/number-ranges/{range}") => {
                 reads_as::<numbers::Target>

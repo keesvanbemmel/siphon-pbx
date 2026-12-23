@@ -17,6 +17,13 @@ All notable changes to siphon-pbx are documented here. The format follows
   contracting, as 0152 was) opens `GET /api/v1/calls/live` to a program: every call of the organisation, as an
   administrator sees them. It reads only; ending a call still takes a console session, and operator tokens have no
   such scope. The OpenAPI document and `docs/integrator-api.md` describe the route.
+- **An agent can be logged in to a queue and out of it.** A queue member set to log in was never offered a live call,
+  because nothing could log them in. `PUT /api/v1/queues/{id}/agents/{number}` with `{"logged_in": true}` now does, and
+  `GET /api/v1/queues/{id}/agents` lists who is, with a console session or an organisation API token; the operator has
+  the same two routes under `/operator/organisations/{id}`. The scope is a new one, `queues:agents`, on both token
+  kinds (migration 0166, contracting, as 0152 was). Per queue, kept apart from its settings, on every node within a few
+  seconds, and in the audit log. An agent who logs out during a call keeps it. A voice bot reading its destinations
+  counts a logged-in agent as available.
 
 ### Changed
 

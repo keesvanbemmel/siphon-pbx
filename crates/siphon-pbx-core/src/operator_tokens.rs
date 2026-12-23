@@ -113,6 +113,10 @@ pub enum Scope {
     /// free, as counts. No other scope implies it.
     #[serde(rename = "queues:read")]
     QueuesRead,
+    /// Read which agents are logged in to an organisation's queues, and log them in and out. It changes nothing
+    /// else of a queue, and no other scope implies it.
+    #[serde(rename = "queues:agents")]
+    QueuesAgents,
 }
 
 impl Scope {
@@ -137,6 +141,7 @@ impl Scope {
         Self::PromptsRead,
         Self::PromptsWrite,
         Self::QueuesRead,
+        Self::QueuesAgents,
     ];
 
     /// The scope as the API and the database name it.
@@ -161,6 +166,7 @@ impl Scope {
             Self::PromptsRead => "prompts:read",
             Self::PromptsWrite => "prompts:write",
             Self::QueuesRead => "queues:read",
+            Self::QueuesAgents => "queues:agents",
         }
     }
 
@@ -533,7 +539,7 @@ mod tests {
     fn every_scope_this_release_issues_is_one_the_database_allows() {
         // The column's CHECK lists them; a scope added here and not there is a token that fails to be issued,
         // with a constraint violation in place of the reason.
-        let allowed = include_str!("../migrations/0166_queues_read_scope.sql");
+        let allowed = include_str!("../migrations/0166_queue_agents.sql");
         for scope in Scope::ALL {
             assert!(
                 allowed.contains(&format!("'{}'", scope.as_str())),
