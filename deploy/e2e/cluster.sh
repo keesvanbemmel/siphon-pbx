@@ -1861,6 +1861,12 @@ for _ in $(seq 15); do
 done
 [ "$status_seen" = "0 0 false | 0 0 false" ] ||
   fail "the queue of both nodes was not empty on both nodes before the caller: $status_seen"
+# The queue offers its caller to 202 at 5081 meanwhile, and Q1's phone there has exited: an INVITE nobody answers
+# is retransmitted over UDP for 32 seconds (RFC 3261 Timer B), a CANCEL does not stop that, and the next phone
+# bound at 5081 (Q3's) would count the stray copy as a ring of its own. A phone answering 180 here stops them.
+status_agent="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
+  python /scenarios/queue_agent_counter.py --host "$second_address" --port 5081 --ring-seconds 3 --duration 60)"
+phone_containers+=("$status_agent")
 status_caller="$(sipp_detached -sf /scenarios/invite_queue_waits_uac.xml -i "$second_address" -p 5305 \
   -mi "$second_address" -mp 6305 -s +15550150 -m 1 -timeout 60s -timeout_error "$second_address:5060")"
 status_seen=""
@@ -1885,6 +1891,8 @@ for _ in $(seq 15); do
 done
 [ "$status_seen" = "0 0 false | 0 0 false" ] ||
   fail "the line was not empty on both nodes once the caller hung up: $status_seen"
+# The line is empty, so every offer has been answered or CANCELled; the phone at 5081 is not needed past here.
+docker rm --force "$status_agent" >/dev/null 2>&1 || true
 step "the status of a queue read from either node counts a caller parked on the other: passed"
 
 # ── Q2: the queue's owner killed outright ─────────────────────────────────────────────────────────────────
@@ -2012,6 +2020,8 @@ sleep 10
   fail "202 was rung after it logged out: $rung_settled, then $(rang "$login_counter") INVITEs"
 printf '   (202 was rung %s times while logged in, and none while logged out or after)\n' "$rung_settled"
 phone_passed "$login_caller" "the caller waited in the queue through the login and the logout"
+# The agent is logged out and the caller gone, so nothing rings 202 any more; free 5081 for the steps after this.
+docker rm --force "$login_counter" >/dev/null 2>&1 || true
 api_call DELETE "/flows/$login_flow" >/dev/null || fail "the login queue's flow was not deleted"
 api_call DELETE "/queues/$login_queue" >/dev/null || fail "the login queue was not deleted"
 step "a dynamic agent's login on one node reaches the queue held on the other, and its logout stops the ringing: passed"
