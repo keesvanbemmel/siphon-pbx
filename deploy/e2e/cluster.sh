@@ -2029,6 +2029,9 @@ step "a dynamic agent's login on one node reaches the queue held on the other, a
 # ── R2: the second node's siphon-sip restarted ────────────────────────────────────────────────────────────
 
 step "R2: the second node's siphon-sip restarts and reads 202's binding back from its registrar store ($registrar_mode)"
+# 201 registered once at B and siphon-sip grants at most 300 seconds, which the queue steps since have outlasted;
+# it registers again on the first node, which this restart does not touch, so the check below still reads both.
+register "$first_address" 201 "$password_201" 5071
 second restart siphon-sip >/dev/null 2>&1 || fail "the second node's siphon-sip did not restart"
 # 203 registers as soon as the restarted siphon-sip answers, whether or not siphon-pbx's control client is
 # back yet: an event siphon-sip sends while no app is connected is not kept for it, but the client announces
