@@ -79,6 +79,7 @@ const CDRS_READ: Access = Access::Token(Scope::CdrsRead);
 const PROMPTS_READ: Access = Access::Token(Scope::PromptsRead);
 const PROMPTS_WRITE: Access = Access::Token(Scope::PromptsWrite);
 const QUEUES_READ: Access = Access::Token(Scope::QueuesRead);
+const QUEUES_AGENTS: Access = Access::Token(Scope::QueuesAgents);
 const SESSION: Access = Access::Session;
 const OPEN: Access = Access::Open;
 
@@ -551,6 +552,17 @@ pub const ROUTES: &[Route] = &[
         "GET",
         "/operator/organisations/{id}/queues/status",
         QUEUES_READ,
+    ),
+    // Who is logged in to an organisation's queues, for the system its agents work in.
+    route(
+        "GET",
+        "/operator/organisations/{id}/queues/{queue_id}/agents",
+        QUEUES_AGENTS,
+    ),
+    route(
+        "PUT",
+        "/operator/organisations/{id}/queues/{queue_id}/agents/{number}",
+        QUEUES_AGENTS,
     ),
     route("POST", "/operator/cdr-deliveries/{id}/resend", SESSION),
     route("POST", "/operator/cdr-deliveries/resend-from", SESSION),

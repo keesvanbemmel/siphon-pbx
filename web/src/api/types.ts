@@ -1534,7 +1534,8 @@ export type ApiTokenScope =
   | "transfers:read"
   | "transfers:write"
   | "queues:read"
-  | "calls:live";
+  | "calls:live"
+  | "queues:agents";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {
@@ -1583,7 +1584,8 @@ export type OperatorTokenScope =
   | "cdrs:read"
   | "prompts:read"
   | "prompts:write"
-  | "queues:read";
+  | "queues:read"
+  | "queues:agents";
 
 /** An operator token as the list shows it: never the token itself. It acts as the operator who issued it. */
 export interface OperatorToken {

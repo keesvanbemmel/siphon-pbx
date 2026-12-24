@@ -275,6 +275,7 @@ pub async fn update(
         }))?
         .ok_or(Error::NotFound("queue"))?;
     let record = from_row(&row)?;
+    crate::queue_agents::keep_members(&transaction, id, &settings).await?;
     audit::record(
         &transaction,
         Some(tenant),

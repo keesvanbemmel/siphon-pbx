@@ -17230,6 +17230,10 @@ fn token_route(method: &str, path: &str) -> bool {
     if path == "/api/v1/queues/status" {
         return false;
     }
+    // Who is logged in to a queue is the console's too, in the queues section.
+    if path.starts_with("/api/v1/queues/") {
+        return false;
+    }
     // And the transfer settings, the integrations section's own, which a token with a transfer scope reaches.
     if path == "/api/v1/settings/transfer-destinations" {
         return false;
@@ -27624,7 +27628,7 @@ async fn operator_token(operator: &mut App, name: &str, scopes: &[&str]) -> (Str
 }
 
 /// Every scope an operator token can carry.
-const EVERY_OPERATOR_SCOPE: [&str; 19] = [
+const EVERY_OPERATOR_SCOPE: [&str; 20] = [
     "organisations:read",
     "organisations:write",
     "voice-bot:write",
@@ -27644,6 +27648,7 @@ const EVERY_OPERATOR_SCOPE: [&str; 19] = [
     "prompts:read",
     "prompts:write",
     "queues:read",
+    "queues:agents",
 ];
 
 /// The operator audit log's entries for `action`, newest first.
@@ -28084,6 +28089,7 @@ async fn every_operator_route_answers_a_token_as_its_entry_in_the_table_says() {
             .replace("{kind}", "logo")
             .replace("{trunk_id}", "00000000-0000-4000-8000-0000000000aa")
             .replace("{prompt_id}", "00000000-0000-4000-8000-0000000000dd")
+            .replace("{queue_id}", "00000000-0000-4000-8000-0000000000ee")
             .replace("{bot_id}", "00000000-0000-4000-8000-0000000000cc")
             .replace("{call_id}", "00000000-0000-4000-8000-0000000000bb")
             .replace("{name}", "calls")
@@ -45713,6 +45719,34 @@ async fn every_answer_of_an_operator_route_fits_the_schema_the_document_gives_it
         204,
     )
     .await;
+    // The agents of a queue: one phone that logs in, logged in.
+    let queue = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            json!({
+                "name": "Documented", "strategy": "linear", "max_wait_secs": 120,
+                "join_when_empty": true, "leave_when_empty": false, "agent_ring_secs": 20,
+                "agent_retry_secs": 5, "wrap_up_secs": 10,
+                "members": [{ "extension": "301", "priority": 1, "dynamic": true }]
+            }),
+        )
+        .await;
+    assert_eq!(queue.status, StatusCode::CREATED, "{}", queue.body);
+    let queue = queue.body["id"].as_str().expect("queue id").to_owned();
+    let agents = format!("{by_id}/queues/{{queue_id}}/agents");
+    let agent = [
+        ("id", id.as_str()),
+        ("queue_id", queue.as_str()),
+        ("number", "301"),
+    ];
+    api.call(&mut operator, "GET", &agents, &agent[..2], None, 200)
+        .await;
+    let one = format!("{agents}/{{number}}");
+    let on = Some(json!({ "logged_in": true }));
+    api.call(&mut operator, "PUT", &one, &agent, on, 200).await;
+    let gone = office.delete(&format!("/api/v1/queues/{queue}")).await;
+    assert!(gone.status.is_success(), "{}", gone.body);
     api.call(&mut operator, "PUT", &format!("{by_id}/transfer-destinations"), &me, Some(json!({ "destinations": [{ "name": "front-desk", "description": "The front desk", "target": { "extension": "301" }, "modes": ["cold", "warm"] }, { "name": "everyone", "description": "Both phones", "target": { "ring_group": ["301", "302"] }, "modes": ["cold"] }, { "name": "mobile", "description": "A mobile", "target": { "number": "+15550199" }, "modes": ["refer"] }] })), 200).await;
     api.call(
         &mut operator,
@@ -46441,7 +46475,9 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
             if parameter["in"] == "path" {
                 let name = parameter["name"].as_str().expect("name");
                 let value = match name {
-                    "id" | "trunk_id" | "prompt_id" => "00000000-0000-4000-8000-000000000000",
+                    "id" | "trunk_id" | "prompt_id" | "queue_id" => {
+                        "00000000-0000-4000-8000-000000000000"
+                    }
                     "range" => "15550140-15550149",
                     "kind" => "recordings",
                     _ => "999",
@@ -46486,7 +46522,7 @@ async fn every_operation_of_the_document_is_a_route_the_router_serves_with_that_
         );
         organisation_walked += 1;
     }
-    assert_eq!(organisation_walked, 15);
+    assert_eq!(organisation_walked, 17);
     // The positive control: a method the router does not serve on a documented path is not a route.
     let absent = operator
         .as_a_program("PATCH", "/api/v1/operator/organisations", &token, None)
@@ -46888,6 +46924,7 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
         "transfers:write",
         "queues:read",
         "calls:live",
+        "queues:agents",
     ];
     let body = json!({ "to": "+15550100", "destination": { "voice_bot": bot } });
 
@@ -46901,7 +46938,8 @@ async fn an_organisation_token_route_needs_exactly_the_scope_its_table_row_names
     for route in siphon_pbx_api::ORGANISATION_TOKEN_ROUTES {
         let filled = route
             .path
-            .replace("{id}", "00000000-0000-4000-8000-000000000000");
+            .replace("{id}", "00000000-0000-4000-8000-000000000000")
+            .replace("{number}", "299");
         assert!(
             mounted
                 .iter()
@@ -57196,5 +57234,191 @@ async fn a_session_with_an_invalid_bearer_is_refused_the_live_calls_and_never_fa
         .unwrap();
     let junk = office.send(request).await;
     assert_eq!(junk.status, StatusCode::UNAUTHORIZED, "{}", junk.body);
+    test.finish().await.expect("cleanup");
+}
+
+// ── logging agents in and out of a queue ────────────────────────────────────────────────────────────────
+
+/// A queue of 201, who is always in it, and 202, who logs in. Returns its id.
+async fn a_queue_202_logs_in_to(office: &mut App) -> String {
+    four_destinations(office).await;
+    let queue = office
+        .json(
+            "POST",
+            "/api/v1/queues",
+            json!({
+                "name": "Support", "strategy": "linear", "max_wait_secs": 120,
+                "join_when_empty": true, "leave_when_empty": false, "agent_ring_secs": 20,
+                "agent_retry_secs": 5, "wrap_up_secs": 10,
+                "members": [
+                    { "extension": "201", "priority": 1 },
+                    { "extension": "202", "priority": 1, "dynamic": true }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(queue.status, StatusCode::CREATED, "{}", queue.body);
+    queue.body["id"].as_str().expect("queue id").to_owned()
+}
+
+#[tokio::test]
+async fn a_token_logs_an_agent_in_and_out_of_a_queue_and_the_log_names_it() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let queue = a_queue_202_logs_in_to(&mut office).await;
+    let token = token_with(&mut office, "Agent desktop", json!(["queues:agents"])).await;
+    let agents = format!("/api/v1/queues/{queue}/agents");
+    let agent = format!("{agents}/202");
+    let mut documented = Documented::new(String::new());
+
+    let before = office
+        .as_a_backend("GET", &agents, Some(&token), None)
+        .await;
+    documented.hold("GET", "/queues/{id}/agents", 200, &before);
+    assert_eq!(
+        before.body,
+        json!([
+            { "extension": "201", "dynamic": false, "logged_in": true, "logged_in_at": null },
+            { "extension": "202", "dynamic": true, "logged_in": false, "logged_in_at": null }
+        ])
+    );
+    let log_in = |on: bool| Some(json!({ "logged_in": on }));
+    let on = office
+        .as_a_backend("PUT", &agent, Some(&token), log_in(true))
+        .await;
+    documented.hold("PUT", "/queues/{id}/agents/{number}", 200, &on);
+    assert_eq!(on.body["logged_in"], true);
+    assert!(on.body["logged_in_at"].is_string(), "{}", on.body);
+    // Again: nothing changes, the time of the login included.
+    let again = office
+        .as_a_backend("PUT", &agent, Some(&token), log_in(true))
+        .await;
+    assert_eq!(again.body, on.body);
+    // The console's session reads what the token wrote, and may log the agent out as well.
+    assert_eq!(office.get(&agents).await.body[1], on.body);
+    let off = office
+        .json("PUT", &agent, json!({ "logged_in": false }))
+        .await;
+    assert_eq!(off.status, StatusCode::OK, "{}", off.body);
+    assert_eq!(off.body["logged_in"], false);
+    let log = office.get("/api/v1/audit?limit=2").await;
+    assert_eq!(log.body[0]["action"], "queue.agent_logged_out");
+    assert_eq!(log.body[0]["subject"], "Support: 202");
+    assert_eq!(log.body[1]["action"], "queue.agent_logged_in");
+    assert_eq!(log.body[1]["token"], "Agent desktop");
+
+    // Who is not a member, and who does not log in.
+    let stranger = office
+        .as_a_backend("PUT", &format!("{agents}/203"), Some(&token), log_in(true))
+        .await;
+    assert_eq!(stranger.status, StatusCode::NOT_FOUND, "{}", stranger.body);
+    let fixed = format!("{agents}/201");
+    let refused = office
+        .as_a_backend("PUT", &fixed, Some(&token), log_in(false))
+        .await;
+    documented.hold("PUT", "/queues/{id}/agents/{number}", 409, &refused);
+    let already = office
+        .as_a_backend("PUT", &fixed, Some(&token), log_in(true))
+        .await;
+    assert_eq!(already.status, StatusCode::OK, "{}", already.body);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn logging_agents_in_needs_the_scope_and_stays_within_the_organisation() {
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (mut operator, mut office) = onboard(&test).await;
+    let (mut other, _) = onboard_other(&mut operator, "other.test", "other@example.com").await;
+    let queue = a_queue_202_logs_in_to(&mut office).await;
+    let agent = format!("/api/v1/queues/{queue}/agents/202");
+    let on = || Some(json!({ "logged_in": true }));
+    let elsewhere = token_with(&mut office, "Records", json!(["cdrs:read"])).await;
+    let theirs = token_with(&mut other, "Theirs", json!(["queues:agents"])).await;
+    let ours = token_with(&mut office, "Ours", json!(["queues:agents"])).await;
+
+    let refused = office
+        .as_a_backend("PUT", &agent, Some(&elsewhere), on())
+        .await;
+    assert_eq!(
+        (refused.status, error_code(&refused)),
+        (StatusCode::FORBIDDEN, "insufficient_scope")
+    );
+    let refused = office
+        .as_a_backend("PUT", &agent, Some(&theirs), on())
+        .await;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    // At their own hostname this queue is not one of theirs.
+    let refused = other.as_a_backend("PUT", &agent, Some(&theirs), on()).await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    let agents = format!("/api/v1/queues/{queue}/agents");
+    let read = office.as_a_backend("GET", &agents, Some(&ours), None).await;
+    assert_eq!(read.body[1]["logged_in"], false, "a refusal logged them in");
+    let done = office.as_a_backend("PUT", &agent, Some(&ours), on()).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+
+    // The operator's token, for the organisation it names and no other.
+    let office_id = organisation_id(&mut operator, "office.test").await;
+    let other_id = organisation_id(&mut operator, "other.test").await;
+    let (token, _) = operator_token(&mut operator, "Desktops", &["queues:agents"]).await;
+    let template = "/operator/organisations/{id}/queues/{queue_id}/agents";
+    let mut api = Documented::new(token);
+    let values = [("id", office_id.as_str()), ("queue_id", queue.as_str())];
+    let read = api
+        .call(&mut operator, "GET", template, &values, None, 200)
+        .await;
+    assert_eq!(read.body[1]["logged_in"], true);
+    let one = format!("{template}/{{number}}");
+    let mut named = values.to_vec();
+    named.push(("number", "202"));
+    let off = Some(json!({ "logged_in": false }));
+    let off = api.call(&mut operator, "PUT", &one, &named, off, 200).await;
+    assert_eq!(off.body["logged_in"], false);
+    let elsewhere = [("id", other_id.as_str()), ("queue_id", queue.as_str())];
+    api.call(&mut operator, "GET", template, &elsewhere, None, 404)
+        .await;
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn the_directory_a_queue_runs_against_knows_who_is_logged_in_until_they_leave_the_queue() {
+    use siphon_pbx_flow::directory::Directory;
+    use siphon_pbx_flow::ids::{ExtensionId, QueueId};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let queue = a_queue_202_logs_in_to(&mut office).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let agent = format!("/api/v1/queues/{queue}/agents/202");
+    let id = QueueId::from(queue.as_str());
+    let logged_in = async || {
+        siphon_pbx_core::directory::load(&test.database, &tenant, jiff::Timestamp::now())
+            .await
+            .expect("directory")
+            .queue_member_logged_in(&id, &ExtensionId::from("202"))
+    };
+    assert!(!logged_in().await);
+    let on = office
+        .json("PUT", &agent, json!({ "logged_in": true }))
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{}", on.body);
+    assert!(logged_in().await);
+
+    // Saving the queue's settings leaves the login alone.
+    let path = format!("/api/v1/queues/{queue}");
+    let mut settings = office.get(&path).await.body;
+    for read_only in ["id", "updated_at"] {
+        settings.as_object_mut().expect("queue").remove(read_only);
+    }
+    settings["wrap_up_secs"] = json!(20);
+    let saved = office.json("PUT", &path, settings.clone()).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert!(logged_in().await);
+    // Taken out of the queue and put back, the agent has to log in again.
+    let members = settings["members"].clone();
+    for members in [json!([]), members] {
+        settings["members"] = members;
+        let saved = office.json("PUT", &path, settings.clone()).await;
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    }
+    assert!(!logged_in().await);
     test.finish().await.expect("cleanup");
 }

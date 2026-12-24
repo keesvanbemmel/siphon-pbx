@@ -1654,8 +1654,10 @@ with an error logged, and is never left with nothing driving the call.
 A queue's periodic announcement plays its prompt; the caller's place in the line is recorded against the
 call and **not read out**, because speaking a number needs number audio this release does not have, and
 the validator warns at publish time wherever a queue asks for it. A dynamic member takes calls only while
-logged in to the queue, and there is no way to log in to one yet, so a queue of dynamic members rings
-nobody on a live call.
+logged in to the queue. A login is a row of `queue_agents` (migration 0168), apart from the queue's settings so that
+saving those cannot undo it, and is set through `PUT /queues/{id}/agents/{number}` by a session, an API token or an
+operator token with `queues:agents`. The live directory carries it, so every node's engine reads the same logins
+within the couple of seconds its snapshot is good for.
 
 **Call pickup is the other thing that reaches past one call, and it is built the same way.** A phone
 dialling `*8` has to find a *different* call — one still ringing somewhere in the same organisation — stop

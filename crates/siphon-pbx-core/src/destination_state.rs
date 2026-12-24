@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 use siphon_pbx_flow::directory::ExtensionState;
-use siphon_pbx_flow::ids::{QueueId, TransferDestinationName};
+use siphon_pbx_flow::ids::{ExtensionId, QueueId, TransferDestinationName};
 use siphon_pbx_flow::queue::QueueSettings;
 
 use crate::directory::LiveExtensionStates;
@@ -70,6 +70,8 @@ pub struct DestinationReading {
 pub struct QueueInput {
     pub settings: QueueSettings,
     pub line: QueueLine,
+    /// The queue's members who log in and are logged in now.
+    pub logged_in: std::collections::BTreeSet<ExtensionId>,
     /// How many of the queue's voice bot agents could take a call now: the organisation still has the bot
     /// and it holds fewer calls than its maximum. See [`bot_agents_with_room`].
     pub bot_agents_available: u32,
@@ -140,17 +142,19 @@ pub fn read(
                 };
                 Reading::Queue {
                     waiting: input.line.waiting,
-                    // The engine's own reading of who is free: a member who is not dynamic (a dynamic
-                    // member is free only while logged in, and nothing in the live directory carries a
-                    // login yet) and whose extension is available. A member on a call or wrapping up
+                    // The engine's own reading of who is free: a member who is logged in, if they log in at
+                    // all, and whose extension is available. A member on a call or wrapping up
                     // anywhere in the cluster is busy, which is why this reads the cluster-wide states.
                     agents_available: count(
                         input
                             .settings
                             .members
                             .iter()
-                            .filter(|member| !member.dynamic)
-                            .filter_map(|member| member.agent.extension())
+                            .filter_map(|member| Some((member.dynamic, member.agent.extension()?)))
+                            .filter(|(dynamic, extension)| {
+                                !dynamic || input.logged_in.contains(*extension)
+                            })
+                            .map(|(_, extension)| extension)
                             .filter(|extension| {
                                 extensions.state_of(extension) == ExtensionState::Available
                             })
@@ -179,7 +183,6 @@ mod tests {
     use super::*;
     use crate::transfer_destinations::TransferMode;
     use serde_json::json;
-    use siphon_pbx_flow::ids::ExtensionId;
     use siphon_pbx_flow::queue::{QueueMember, QueueStrategy};
 
     fn destination(name: &str, target: TransferTarget) -> TransferDestination {
@@ -252,7 +255,7 @@ mod tests {
         BTreeMap::from([(
             QueueId::from("sales"),
             QueueInput {
-                // 201 is busy, 202 and 204 are free, 203 is dynamic and so not logged in, 205 is not
+                // 201 is busy, 202 and 204 are free, 203 logs in and has not, 205 is not
                 // registered at all.
                 settings: queue(&[
                     ("201", false),
@@ -265,6 +268,7 @@ mod tests {
                     waiting: 3,
                     longest_wait_secs: 42,
                 },
+                logged_in: std::collections::BTreeSet::new(),
                 bot_agents_available: 0,
             },
         )])
@@ -298,6 +302,7 @@ mod tests {
                 waiting: 0,
                 longest_wait_secs: 0,
             },
+            logged_in: std::collections::BTreeSet::new(),
             bot_agents_available: 1,
         };
         let readings = read(
@@ -314,6 +319,20 @@ mod tests {
             2,
             "one free phone and one bot with room"
         );
+    }
+
+    #[test]
+    fn a_member_who_logs_in_counts_as_available_only_while_logged_in() {
+        let available = |queues: &BTreeMap<QueueId, QueueInput>| {
+            let readings = serde_json::to_value(read(&listed(), None, &live(), queues));
+            readings.expect("serialises")[3]["agents_available"].clone()
+        };
+        let mut queues = queues();
+        assert_eq!(available(&queues), 2);
+        for input in queues.values_mut() {
+            input.logged_in.insert(ExtensionId::from("203"));
+        }
+        assert_eq!(available(&queues), 3);
     }
 
     #[test]

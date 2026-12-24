@@ -88,6 +88,7 @@ A response to every route in this document carries `Cache-Control: no-store`.
 | `prompts:write` | Uploading a prompt, replacing a prompt's audio and deleting a prompt that nothing uses. No other scope implies it. |
 | `cdrs:read` | `GET /operator/cdrs`: every organisation's [call detail records](call-detail-records.md#pulling-cdrs) by cursor, or one organisation's. Billing data of every organisation, so no other scope implies it; it does not reach where records are delivered. |
 | `queues:read` | `GET` of an organisation's [queue status](#queue-status): callers waiting, the longest wait and the agents free, as counts. No other scope implies it. |
+| `queues:agents` | Reading who is [logged in to an organisation's queues](#queue-agents), and logging them in and out. It changes nothing else of a queue, and no other scope implies it. |
 
 The scopes for organisations and the voice bot (`organisations:read`, `organisations:write`, `voice-bot:write`)
 are described in [architecture.md](architecture.md). **No scope reads a flow's blocks**: an operator token has no
@@ -662,6 +663,30 @@ same answer:
   all so none was asked. The counts are then what is known and may be off.
 - No caller and no agent is named. The answer is `Cache-Control: no-store`; polling every few seconds is fine
   within the token's request limit.
+
+## Queue agents
+
+A member of a queue whose settings say they log in (`dynamic`) is offered callers only while logged in. A program,
+such as an agent's desktop, reads and sets that per queue:
+
+| Route | Takes |
+| --- | --- |
+| `GET /api/v1/queues/{id}/agents` and `PUT /api/v1/queues/{id}/agents/{number}` at the organisation's own hostname | an organisation API token with `queues:agents`, or a console session with the queues section |
+| `GET /operator/organisations/{organisation}/queues/{queue_id}/agents` and `PUT .../agents/{number}` | an operator token with `queues:agents`, or an operator's session |
+
+`PUT` takes `{"logged_in": true}` or `{"logged_in": false}` and answers with the agent; `GET` answers a list of them:
+
+```json
+{ "extension": "202", "dynamic": true, "logged_in": true, "logged_in_at": "2026-12-01T09:00:00Z" }
+```
+
+- Setting what it already is changes nothing: `logged_in_at` stays the time of the first login.
+- A login or a logout reaches every node within a few seconds. An agent who logs out during a call keeps it and is
+  offered no other.
+- A member who does not log in (`dynamic` is `false`) is always in the queue: `logged_in` is `true`, and logging them
+  out is `409`. An extension that is not a member is `404`. Voice bots are not listed.
+- Saving the queue's settings leaves logins alone. Taking a member out of the queue ends their login.
+- Each change is in the organisation's audit log (`queue.agent_logged_in`, `queue.agent_logged_out`).
 
 ## Extensions and their SIP credentials
 

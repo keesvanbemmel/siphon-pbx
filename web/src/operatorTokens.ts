@@ -113,6 +113,12 @@ export const OPERATOR_SCOPES: { scope: OperatorTokenScope; label: string; opens:
     opens:
       "Read how an organisation's queues are doing right now: callers waiting, the longest wait and how many agents are free. Counts only, never who is calling or who answers. No other scope implies it.",
   },
+  {
+    scope: "queues:agents",
+    label: "Queue agents",
+    opens:
+      "Read which agents are logged in to an organisation's queues, and log them in and out. It decides who is offered callers and changes nothing else of a queue. No other scope implies it.",
+  },
 ];
 
 /** What no operator token can do, whatever its scopes: said on the page so nobody issues one hoping it might. */

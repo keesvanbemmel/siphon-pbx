@@ -36,6 +36,7 @@ describe("operator tokens", () => {
       "prompts:read",
       "prompts:write",
       "queues:read",
+      "queues:agents",
     ]);
     for (const scope of issued.scopes) {
       expect(OPERATOR_SCOPES.some((entry) => entry.scope === scope)).toBe(true);

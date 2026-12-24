@@ -16,6 +16,7 @@ describe("TOKEN_SCOPES", () => {
       "transfers:write",
       "queues:read",
       "calls:live",
+      "queues:agents",
     ]);
     expect(TOKEN_SCOPES.map((each) => scopeSummary(each.scope))).toEqual([
       "reads flows",
@@ -30,6 +31,7 @@ describe("TOKEN_SCOPES", () => {
       "sets transfer destinations",
       "reads queue status",
       "reads live calls",
+      "logs queue agents in and out",
     ]);
   });
 });
