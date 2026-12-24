@@ -169,6 +169,12 @@ fn directory_without_bots() -> StaticDirectory {
         .with_queue("sales_q", queue_settings(QueueStrategy::Linear, true))
         .with_queue("all_q", queue_settings(QueueStrategy::RingAll, true))
         .with_queue("strict_q", queue_settings(QueueStrategy::Linear, false))
+        .with_queue("leaving_q", {
+            let mut settings = queue_settings(QueueStrategy::RingAll, true);
+            settings.leave_when_empty = true;
+            settings.members.truncate(2);
+            settings
+        })
 }
 
 /// The organisation's bots. Two of them, so a block naming one is proved to reach that one and not
@@ -353,6 +359,7 @@ fn scenario(start: &str) -> Scenario {
         call_handling_writes: None,
         recording: None,
         queue_logins: None,
+        queue_pauses: None,
         ringing_elsewhere: Vec::new(),
         pickups: None,
         outside: None,
@@ -3121,6 +3128,95 @@ fn a_dynamic_member_takes_calls_only_while_logged_in() {
     logged_out.queue_logins = Some(BTreeMap::new());
     let simulation = run(queue_flow("sales_q", None), &logged_out);
     assert_eq!(ended_at_node(&simulation), "end:queue:failover");
+}
+
+/// `members` on a break from `leaving_q`.
+fn on_a_break(mut scenario: Scenario, members: &[&str]) -> Scenario {
+    scenario.queue_pauses = Some(BTreeMap::from([(
+        QueueId::from("leaving_q"),
+        members
+            .iter()
+            .map(|member| ExtensionId::from(*member))
+            .collect(),
+    )]));
+    scenario
+}
+
+#[test]
+fn a_queue_whose_members_are_all_on_a_break_sends_its_caller_on_as_empty() {
+    let busy = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Busy, None)),
+            ("202", phone(PhoneState::Busy, None)),
+        ],
+    );
+    let directory = directory();
+    let simulation = run_with(
+        queue_flow("leaving_q", None),
+        &directory,
+        &on_a_break(busy, &["201", "202"]),
+    );
+    assert_eq!(ended_at_node(&simulation), "end:queue:failover");
+    let reason = simulation
+        .trace
+        .iter()
+        .find_map(|entry| match &entry.step {
+            Step::Left { port, reason } if port.as_str() == port::FAILOVER => Some(reason.clone()),
+            _ => None,
+        })
+        .expect("left through failover");
+    assert_eq!(reason, "nobody is staffing the queue");
+}
+
+#[test]
+fn a_caller_keeps_waiting_while_one_member_is_on_a_break_and_another_is_busy_on_a_call() {
+    let busy = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(1_000))),
+            ("202", phone(PhoneState::Busy, None)),
+        ],
+    );
+    let directory = directory();
+    let scenario = on_a_break(busy, &["201"]);
+    let simulation = run_with(queue_flow("leaving_q", None), &directory, &scenario);
+    // 202 staffs the queue though it is on a call, and 201 is offered nobody: the caller waits out the maximum
+    // wait and leaves by it, not as empty.
+    assert_eq!(ended_at_node(&simulation), "end:queue:failover");
+    assert_eq!(elapsed_ms(&simulation, &scenario), 60_000);
+    assert_eq!(offers(&simulation), Vec::<Vec<&str>>::new());
+    assert!(simulation.trace.iter().any(|entry| matches!(
+        &entry.step,
+        Step::Left { reason, .. } if reason == "waited the maximum time"
+    )));
+}
+
+#[test]
+fn a_caller_is_offered_the_member_who_is_not_on_a_break_while_the_other_is() {
+    let phones = with_phones(
+        scenario(WEDNESDAY_1728),
+        &[
+            ("201", phone(PhoneState::Available, Some(1_000))),
+            ("202", phone(PhoneState::Available, Some(2_000))),
+        ],
+    );
+    let directory = directory();
+    // The control for the two above: nobody on a break, and the quicker phone takes the call.
+    let simulation = run_with(queue_flow("leaving_q", None), &directory, &phones);
+    assert_eq!(offers(&simulation), vec![vec!["201", "202"]]);
+    let simulation = run_with(
+        queue_flow("leaving_q", None),
+        &directory,
+        &on_a_break(phones, &["201"]),
+    );
+    assert_eq!(offers(&simulation), vec![vec!["202"]]);
+    assert_eq!(
+        simulation.outcome,
+        Outcome::Answered {
+            by: ExtensionId::from("202")
+        }
+    );
 }
 
 #[test]

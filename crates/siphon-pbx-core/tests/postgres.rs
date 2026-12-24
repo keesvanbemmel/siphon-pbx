@@ -1957,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
+            159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169,
         ]
     );
     drop(connection);
@@ -4027,7 +4027,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123,
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-                156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
+                156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169,
             ]
         );
     }
@@ -4480,8 +4480,8 @@ fn block_of(from: &str, to: &str) -> NumberRange {
     }
 }
 
-/// On a schema older than 0168, the table of who is logged in to a queue, which the directory reads. Whether it was
-/// only a stand-in, which the caller drops before migrating past 0168.
+/// On a schema older than 0168, the tables of who is logged in to a queue and who is on a break (0169), which the
+/// directory reads. Whether they were only stand-ins, which the caller drops before migrating past 0168.
 async fn stand_in_queue_agents(database: &siphon_pbx_core::db::Database) -> bool {
     let connection = database.get().await.expect("connection");
     let stood_in = connection
@@ -4491,13 +4491,14 @@ async fn stand_in_queue_agents(database: &siphon_pbx_core::db::Database) -> bool
         .get::<_, bool>(0);
     if stood_in {
         connection
-            .execute(
+            .batch_execute(
                 "CREATE TABLE queue_agents \
+                 (tenant_id uuid NOT NULL, queue_id uuid NOT NULL, extension text NOT NULL); \
+                 CREATE TABLE queue_agent_pauses \
                  (tenant_id uuid NOT NULL, queue_id uuid NOT NULL, extension text NOT NULL)",
-                &[],
             )
             .await
-            .expect("the stand-in logins table");
+            .expect("the stand-in logins and breaks tables");
     }
     stood_in
 }
@@ -4687,7 +4688,7 @@ async fn publish_claiming(
             .get()
             .await
             .expect("connection")
-            .execute("DROP TABLE queue_agents", &[])
+            .execute("DROP TABLE queue_agents, queue_agent_pauses", &[])
             .await
             .expect("the stand-in table removed");
     }
@@ -44796,7 +44797,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
+            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169,
         ]
     );
     drop(connection);
@@ -45200,7 +45201,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168
+            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169
         ]
     );
     assert_eq!(report.schema_version, latest_version());
@@ -45242,6 +45243,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
     expected.insert("deployment_security_policy".to_owned(), 1);
     expected.insert("queue_agent_claims".to_owned(), 0);
     expected.insert("queue_agents".to_owned(), 0);
+    expected.insert("queue_agent_pauses".to_owned(), 0);
     expected.insert("queue_owner_leases".to_owned(), 0);
     expected.insert("whatsapp_numbers".to_owned(), 0);
     expected.insert("extension_device_credentials".to_owned(), 0);
@@ -56630,7 +56632,10 @@ async fn deleting_a_queue_takes_its_logins_and_leaves_those_of_another_queue() {
             &tenant,
             queue,
             &ExtensionId::from("201"),
-            true,
+            queue_agents::AgentChange {
+                logged_in: Some(true),
+                ..Default::default()
+            },
         )
         .await
         .expect("login");
@@ -56660,7 +56665,10 @@ async fn deleting_an_extension_takes_its_logins_and_leaves_those_of_another() {
             &tenant,
             &queue,
             &ExtensionId::from(number),
-            true,
+            queue_agents::AgentChange {
+                logged_in: Some(true),
+                ..Default::default()
+            },
         )
         .await
         .expect("login");
@@ -56698,7 +56706,10 @@ async fn saving_a_queue_forgets_the_logins_of_a_member_who_left_or_stopped_loggi
             &tenant,
             &queue,
             &ExtensionId::from(number),
-            true,
+            queue_agents::AgentChange {
+                logged_in: Some(true),
+                ..Default::default()
+            },
         )
         .await
         .expect("login");

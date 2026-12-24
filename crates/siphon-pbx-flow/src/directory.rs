@@ -198,6 +198,8 @@ pub trait Directory {
     fn queue(&self, queue: &QueueId) -> Option<&QueueSettings>;
     /// Whether a dynamic member is logged in to the queue.
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool;
+    /// Whether a member is on a break: in the queue, and offered no caller until it is over.
+    fn queue_member_paused(&self, queue: &QueueId, extension: &ExtensionId) -> bool;
     /// How many of the queue's calls `agent` has answered today, in the organisation's own day.
     ///
     /// What a queue that offers by percentage ([`crate::queue::QueueStrategy::Weighted`]) judges each agent's
@@ -494,6 +496,7 @@ pub struct StaticDirectory {
     toggles: BTreeMap<ToggleId, bool>,
     queues: BTreeMap<QueueId, QueueSettings>,
     queue_logins: BTreeSet<(QueueId, ExtensionId)>,
+    queue_pauses: BTreeSet<(QueueId, ExtensionId)>,
     queue_answered: BTreeMap<(QueueId, QueueAgent), u64>,
     trunks: BTreeSet<TrunkId>,
     trunks_carrying_extensions: BTreeSet<TrunkId>,
@@ -559,6 +562,16 @@ impl StaticDirectory {
         extension: impl Into<ExtensionId>,
     ) -> Self {
         self.queue_logins.insert((queue.into(), extension.into()));
+        self
+    }
+
+    /// Put a member of a queue on a break.
+    pub fn with_queue_pause(
+        mut self,
+        queue: impl Into<QueueId>,
+        extension: impl Into<ExtensionId>,
+    ) -> Self {
+        self.queue_pauses.insert((queue.into(), extension.into()));
         self
     }
 
@@ -847,6 +860,11 @@ impl Directory for StaticDirectory {
 
     fn queue_member_logged_in(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
         self.queue_logins
+            .contains(&(queue.clone(), extension.clone()))
+    }
+
+    fn queue_member_paused(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
+        self.queue_pauses
             .contains(&(queue.clone(), extension.clone()))
     }
 

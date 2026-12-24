@@ -57278,8 +57278,10 @@ async fn a_token_logs_an_agent_in_and_out_of_a_queue_and_the_log_names_it() {
     assert_eq!(
         before.body,
         json!([
-            { "extension": "201", "dynamic": false, "logged_in": true, "logged_in_at": null },
-            { "extension": "202", "dynamic": true, "logged_in": false, "logged_in_at": null }
+            { "extension": "201", "dynamic": false, "logged_in": true, "logged_in_at": null,
+              "paused": false, "paused_at": null, "pause_reason": null },
+            { "extension": "202", "dynamic": true, "logged_in": false, "logged_in_at": null,
+              "paused": false, "paused_at": null, "pause_reason": null }
         ])
     );
     let log_in = |on: bool| Some(json!({ "logged_in": on }));
@@ -57420,5 +57422,99 @@ async fn the_directory_a_queue_runs_against_knows_who_is_logged_in_until_they_le
         assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
     }
     assert!(!logged_in().await);
+    test.finish().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn an_agent_takes_a_break_with_a_reason_and_it_ends_when_they_come_back_or_log_out() {
+    use siphon_pbx_flow::directory::Directory;
+    use siphon_pbx_flow::ids::{ExtensionId, QueueId};
+    let test = TestDatabase::migrated().await.expect("test database");
+    let (_operator, mut office) = onboard(&test).await;
+    let queue = a_queue_202_logs_in_to(&mut office).await;
+    let tenant = tenant_of(&test, "office.test").await;
+    let token = token_with(&mut office, "Agent desktop", json!(["queues:agents"])).await;
+    let agents = format!("/api/v1/queues/{queue}/agents");
+    let paused = async |extension: &str| {
+        siphon_pbx_core::directory::load(&test.database, &tenant, jiff::Timestamp::now())
+            .await
+            .expect("directory")
+            .queue_member_paused(
+                &QueueId::from(queue.as_str()),
+                &ExtensionId::from(extension),
+            )
+    };
+    let mut documented = Documented::new(String::new());
+    let mut put = async |extension: &str, change: Value, status: u16| {
+        let path = format!("{agents}/{extension}");
+        let reply = office
+            .as_a_backend("PUT", &path, Some(&token), Some(change))
+            .await;
+        documented.hold("PUT", "/queues/{id}/agents/{number}", status, &reply);
+        reply.body
+    };
+
+    // One who has not logged in has no break to take; one who never logs in does.
+    put("202", json!({ "paused": true }), 409).await;
+    let on = put("201", json!({ "paused": true, "reason": " lunch " }), 200).await;
+    assert_eq!(on["paused"], true);
+    assert_eq!(on["pause_reason"], "lunch");
+    assert_eq!(on["logged_in"], true);
+    assert!(paused("201").await && !paused("202").await);
+    // Again with another reason: the same break, so the same start.
+    let again = put("201", json!({ "paused": true, "reason": "training" }), 200).await;
+    assert_eq!(again["paused_at"], on["paused_at"]);
+    assert_eq!(again["pause_reason"], "training");
+    let off = put("201", json!({ "paused": false }), 200).await;
+    assert_eq!(off["paused"], false);
+    assert_eq!(off["pause_reason"], Value::Null);
+    assert!(!paused("201").await);
+
+    // Logging in and starting a break in one request; logging in again keeps it, logging out ends it.
+    let both = put("202", json!({ "logged_in": true, "paused": true }), 200).await;
+    assert_eq!(both["paused"], true);
+    assert_eq!(both["pause_reason"], Value::Null);
+    let kept = put("202", json!({ "logged_in": true }), 200).await;
+    assert_eq!(kept, both);
+    let out = put("202", json!({ "logged_in": false }), 200).await;
+    assert_eq!(out["paused"], false);
+    let back = put("202", json!({ "logged_in": true }), 200).await;
+    assert_eq!(
+        back["paused"], false,
+        "an old break came back with the login"
+    );
+
+    for refused in [
+        json!({}),
+        json!({ "reason": "lunch" }),
+        json!({ "paused": false, "reason": "lunch" }),
+        json!({ "logged_in": false, "paused": true }),
+        json!({ "paused": true, "reason": "x".repeat(101) }),
+        json!({ "paused": true, "reason": "two\nlines" }),
+    ] {
+        put("201", refused, 422).await;
+    }
+    assert!(!paused("201").await, "a refusal started a break");
+    // The log says that a break began and ended, and not why.
+    let log = office.get("/api/v1/audit?limit=20").await.body;
+    let done: Vec<&str> = log
+        .as_array()
+        .expect("log")
+        .iter()
+        .filter_map(|entry| entry["action"].as_str())
+        .filter(|action| action.starts_with("queue.agent_"))
+        .collect();
+    assert_eq!(
+        done,
+        [
+            "queue.agent_logged_in",
+            "queue.agent_logged_out",
+            "queue.agent_paused",
+            "queue.agent_logged_in",
+            "queue.agent_resumed",
+            "queue.agent_paused",
+        ]
+    );
+    assert!(!log.to_string().contains("training"));
     test.finish().await.expect("cleanup");
 }

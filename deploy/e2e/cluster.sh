@@ -1954,7 +1954,7 @@ step "the owner of a queue killed outright: its caller on the other node stays u
 
 # ── Q3: an agent who logs in, with the login made on one node and the caller waiting on the other ─────────
 
-step "Q3: a dynamic agent is not rung while logged out, is rung once logged in on the other node, and not after logging out"
+step "Q3: a dynamic agent is not rung while logged out or on a break, is rung once logged in or back from the break on the other node, and not after logging out"
 # A queue's login is read from the database by every node's queue owner every one to three seconds, so a login made
 # through the first node has to reach the engine that holds the caller on the second. The caller waits on the second
 # node; the agent's phone, 202, is registered there too and counts each INVITE the moment it arrives
@@ -1992,7 +1992,7 @@ agent_logged() { # <true|false>
     jq -e --argjson on "$1" '.logged_in == $on' >/dev/null || fail "202 was not set logged_in=$1 on the first node"
 }
 login_counter="$(docker run --detach --network host --volume "$work/scenarios:/scenarios:ro" "$python_image" \
-  python /scenarios/queue_agent_counter.py --host "$second_address" --port 5081 --ring-seconds 3 --duration 70)"
+  python /scenarios/queue_agent_counter.py --host "$second_address" --port 5081 --ring-seconds 3 --duration 90)"
 phone_containers+=("$login_counter")
 sleep 2
 login_caller="$(sipp_detached -sf /scenarios/invite_queue_waits_long_uac.xml -i "$second_address" -p 5306 \
@@ -2011,20 +2011,41 @@ for _ in $(seq 20); do
 done
 [ "${rung_after_login:-0}" -ge 1 ] ||
   fail "202 was not rung within 20s of logging in on the first node, with the caller waiting on the second"
+# A break while the caller waits: the agent stays logged in, and is offered no caller. What was on its way when the
+# break was made may still arrive; after that the count must not move, and it moves again when the break ends.
+agent_paused() { # <true|false>
+  api_call PUT "/queues/$login_queue/agents/202" "$(jq -cn --argjson on "$1" '{paused: $on}')" |
+    jq -e --argjson on "$1" '.paused == $on' >/dev/null || fail "202 was not set paused=$1 on the first node"
+}
+agent_paused true
+sleep 6
+rung_on_break="$(rang "$login_counter")"
+sleep 6
+[ "$(rang "$login_counter")" = "$rung_on_break" ] ||
+  fail "202 was rung while on a break: $rung_on_break, then $(rang "$login_counter") INVITEs"
+agent_paused false
+rung_after_break=""
+for _ in $(seq 20); do
+  rung_after_break="$(rang "$login_counter")"
+  [ "${rung_after_break:-0}" -gt "$rung_on_break" ] && break
+  sleep 1
+done
+[ "${rung_after_break:-0}" -gt "$rung_on_break" ] ||
+  fail "202 was not rung within 20s of the break ending on the first node: still $rung_on_break INVITEs"
 agent_logged false
 # What was on its way when the logout was made may still arrive; after that the phone must not be rung again.
-sleep 8
+sleep 6
 rung_settled="$(rang "$login_counter")"
-sleep 10
+sleep 6
 [ "$(rang "$login_counter")" = "$rung_settled" ] ||
   fail "202 was rung after it logged out: $rung_settled, then $(rang "$login_counter") INVITEs"
-printf '   (202 was rung %s times while logged in, and none while logged out or after)\n' "$rung_settled"
+printf '   (202 was rung %s times in all, and none while logged out, on a break or after logging out)\n' "$rung_settled"
 phone_passed "$login_caller" "the caller waited in the queue through the login and the logout"
 # The agent is logged out and the caller gone, so nothing rings 202 any more; free 5081 for the steps after this.
 docker rm --force "$login_counter" >/dev/null 2>&1 || true
 api_call DELETE "/flows/$login_flow" >/dev/null || fail "the login queue's flow was not deleted"
 api_call DELETE "/queues/$login_queue" >/dev/null || fail "the login queue was not deleted"
-step "a dynamic agent's login on one node reaches the queue held on the other, and its logout stops the ringing: passed"
+step "a dynamic agent's login, break and logout on one node reach the queue held on the other: passed"
 
 # ── R2: the second node's siphon-sip restarted ────────────────────────────────────────────────────────────
 

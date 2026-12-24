@@ -3,16 +3,16 @@
 
 <!--
   A caller who waits in a queue for a long while: answered by the PBX at once (a queue answers before it rings
-  anybody), then silent for fifty seconds while the queue offers it to its agents, then hangs up.
+  anybody), then silent for seventy seconds while the queue offers it to its agents, then hangs up.
 
-    INVITE -> (100/180) -> 200 -> ACK -> [fifty seconds in the line] -> BYE -> 200
+    INVITE -> (100/180) -> 200 -> ACK -> [seventy seconds in the line] -> BYE -> 200
 
   Long enough for an agent to be logged in and out while this caller waits, with the seconds the queue takes to
   notice each, which is what a test of whether the agent's phone rings has to watch (queue_agent_counter.py).
 
     -s <number>    the dialled number, the Request-URI's user part
 -->
-<scenario name="A caller waits fifty seconds in a queue">
+<scenario name="A caller waits seventy seconds in a queue">
 
   <send retrans="500">
     <![CDATA[
@@ -65,7 +65,7 @@ Content-Length: 0
   </send>
 
   <!-- In the line: the queue offers this caller to its agent, over and over, and nobody answers. -->
-  <pause milliseconds="50000" />
+  <pause milliseconds="70000" />
 
   <send retrans="500">
     <![CDATA[

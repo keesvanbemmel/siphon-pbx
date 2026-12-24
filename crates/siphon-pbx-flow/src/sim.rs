@@ -159,6 +159,10 @@ pub struct Scenario {
     /// Which dynamic members are logged in to which queue. `None` takes the directory's logins.
     #[serde(default)]
     pub queue_logins: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
+    /// Which members are on a break from which queue. `None` takes the directory's breaks. A member on a break
+    /// is offered no caller, and does not count as staffing the queue.
+    #[serde(default)]
+    pub queue_pauses: Option<BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
     /// Extensions of the organisation that have a call ringing at them *now*, which a Pick up block
     /// could take over — longest-ringing first, which is the order group pickup chooses in.
     ///
@@ -1753,6 +1757,7 @@ struct ScenarioDirectory<'a> {
     phones: &'a BTreeMap<ExtensionId, Phone>,
     bot_calls: &'a BTreeMap<VoiceBotId, u32>,
     queue_logins: Option<&'a BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
+    queue_pauses: Option<&'a BTreeMap<QueueId, BTreeSet<ExtensionId>>>,
     /// What each queue's agents have answered on the day the call starts, by (queue scope, agent name): the
     /// ledger's counts as a live queue's directory reads them from the database.
     queue_answered: BTreeMap<(String, String), u64>,
@@ -1920,6 +1925,15 @@ impl Directory for ScenarioDirectory<'_> {
             None => self.inner.queue_member_logged_in(queue, extension),
         }
     }
+
+    fn queue_member_paused(&self, queue: &QueueId, extension: &ExtensionId) -> bool {
+        match self.queue_pauses {
+            Some(pauses) => pauses
+                .get(queue)
+                .is_some_and(|members| members.contains(extension)),
+            None => self.inner.queue_member_paused(queue, extension),
+        }
+    }
 }
 
 /// Run `flow` against `scenario`.
@@ -1947,6 +1961,7 @@ pub fn simulate_with_ledger(
         phones: &scenario.phones,
         bot_calls: &scenario.bot_calls,
         queue_logins: scenario.queue_logins.as_ref(),
+        queue_pauses: scenario.queue_pauses.as_ref(),
         queue_answered: ledger.taken_on(&Day::of(
             scenario.start,
             scenario.time_zone.as_deref().unwrap_or("UTC"),

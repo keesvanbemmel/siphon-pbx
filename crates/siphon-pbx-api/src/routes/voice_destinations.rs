@@ -157,16 +157,15 @@ pub async fn destinations(
                 std::collections::BTreeMap::new(),
             )
         };
-        let logins = match state.database.get().await {
-            Ok(connection) => {
-                siphon_pbx_core::queue_agents::logins(&*connection, &owner.tenant).await
-            }
-            Err(error) => Err(error),
-        };
-        let logins = match logins {
-            Ok(logins) => logins,
-            Err(error) => return unavailable("who is logged in to the queues", &error),
-        };
+        let (logins, pauses) =
+            match siphon_pbx_core::queue_agents::logins_and_pauses(&state.database, &owner.tenant)
+                .await
+            {
+                Ok(both) => both,
+                Err(error) => {
+                    return unavailable("who is logged in to the queues or on a break", &error);
+                }
+            };
         for record in settings {
             if let Some(line) = gathered.lines.get(&record.id) {
                 let bot_agents_available = siphon_pbx_core::destination_state::bot_agents_with_room(
@@ -174,17 +173,24 @@ pub async fn destinations(
                     &existing,
                     &held,
                 );
-                let logged_in = logins
-                    .iter()
-                    .filter(|(queue, _)| *queue == record.id)
-                    .map(|(_, extension)| extension.clone())
-                    .collect();
+                let of_this_queue = |agents: &[(
+                    siphon_pbx_flow::ids::QueueId,
+                    siphon_pbx_flow::ids::ExtensionId,
+                )]| {
+                    agents
+                        .iter()
+                        .filter(|(queue, _)| *queue == record.id)
+                        .map(|(_, extension)| extension.clone())
+                        .collect()
+                };
+                let (logged_in, paused) = (of_this_queue(&logins), of_this_queue(&pauses));
                 queues.insert(
                     record.id,
                     siphon_pbx_core::destination_state::QueueInput {
                         settings: record.settings,
                         line: *line,
                         logged_in,
+                        paused,
                         bot_agents_available,
                     },
                 );

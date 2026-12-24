@@ -281,6 +281,9 @@ pub async fn load_with_cluster_busy(
     for (queue, extension) in crate::queue_agents::logins(&*connection, tenant).await? {
         directory = directory.with_queue_login(queue, extension);
     }
+    for (queue, extension) in crate::queue_agents::pauses(&*connection, tenant).await? {
+        directory = directory.with_queue_pause(queue, extension);
+    }
     drop(connection);
     // Through the schedules' own read, so an override that has lapsed is cleared here as well.
     for record in schedules::list(database, tenant, now).await? {
