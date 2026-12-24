@@ -17,6 +17,9 @@
 //! split was accepted or taken down, `409` when the call is not in a state for it or the engine refused, `422`
 //! when the organisation has no translator or a party has no spoken language on record.
 //!
+//! **The list is a program's too**, with an API token carrying `calls:live`: every call of the organisation, as an
+//! administrator sees them. The scope reads and nothing else; ending a call takes a session.
+//!
 //! **A member sees and may end only the calls on their own extensions** — the ones they placed, or whose
 //! phone is ringing or connected — unless a permission group grants them the `calls` section, as for the call
 //! log. A call that is not theirs is answered "not found", exactly as one that does not exist, so the answer
@@ -155,13 +158,39 @@ async fn visible(state: &AppState, viewer: &Viewer) -> ApiResult<LiveCalls> {
     })
 }
 
+/// Whoever may read the calls that are up: a session as [`Acting`] (members too, their own calls only), or one of
+/// the organisation's API tokens with `calls:live`, which reads every call of the organisation. A request
+/// presenting `Authorization` is decided by the token alone.
+pub struct Watching(Viewer);
+
+impl FromRequestParts<AppState> for Watching {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if parts.headers.contains_key(header::AUTHORIZATION) {
+            let TenantSite(tenant) = TenantSite::from_request_parts(parts, state).await?;
+            placed_calls::token_with(
+                state,
+                &tenant,
+                &parts.headers,
+                Scope::CallsLive,
+                "read the calls that are up",
+            )
+            .await?;
+            return Ok(Self(Viewer::Everything(tenant)));
+        }
+        let MembersToo(acting) =
+            MembersToo::<Acting<section::Calls>>::from_request_parts(parts, state).await?;
+        Ok(Self(acting.viewer()))
+    }
+}
+
 /// The organisation's calls that are up now: who called, what was dialled, the flow and its version, the
 /// block the call is in, who it is ringing or connected to, its direction and when it started.
 pub async fn list(
     State(state): State<AppState>,
-    MembersToo(acting): MembersToo<Acting<section::Calls>>,
+    Watching(viewer): Watching,
 ) -> ApiResult<Json<LiveCalls>> {
-    let viewer = acting.viewer();
     let mut calls = visible(&state, &viewer).await?;
     calls.translator_available = translators::reach(&state.database, viewer.tenant())
         .await?

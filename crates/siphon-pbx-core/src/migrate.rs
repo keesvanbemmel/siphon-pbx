@@ -1446,6 +1446,14 @@ pub const MIGRATIONS: &[Migration] = &[
         compatible_from: 166,
         sql: include_str!("../migrations/0166_queues_read_scope.sql"),
     },
+    Migration {
+        version: 167,
+        name: "calls live scope",
+        // **Contracting.** The release before this reads an API token's scopes into a closed enum that refuses
+        // one it does not know, so a token carrying the new scope fails its whole token list there.
+        compatible_from: 167,
+        sql: include_str!("../migrations/0167_calls_live_scope.sql"),
+    },
 ];
 
 /// The Postgres schema every table, view and sequence of siphon-pbx is in. Connections have it as their

@@ -3,7 +3,7 @@
   "info": {
     "title": "siphon-pbx API",
     "version": "1",
-    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor), and `GET /queues/status` (it reads how its queues are doing right now). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate`, `cdrs:read` or `queues:read` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
+    "description": "Two parts. The operator API: how a system you run provisions organisations on a siphon-pbx deployment with no browser session, with an operator token. Every `/operator/...` route is on the deployment's operator address, never on an organisation's own hostname. An operator issues a token at the console's API tokens page; it acts as that operator within its scopes. Routes not listed here (the console's own, and anything an operator token may not use) answer 403 `session_only` to a token. And the organisation routes `POST /calls` (an organisation's own backend asks its PBX to place a call; an operator token with `calls:originate` does the same at `POST /operator/organisations/{id}/calls`) and `POST /web-calls` (it asks for a single-use token that lets a browser call into one flow), and `POST` and `DELETE /calls/live/{id}/translation` (it switches a live call's translation on and off), and `GET /cdrs` (it pulls its call detail records by cursor), and `GET /queues/status` (it reads how its queues are doing right now), and `GET /calls/live` (it reads the calls that are up). They are on the organisation's own hostname and take an organisation API token with the `calls:originate`, `calls:web`, `calls:translate`, `cdrs:read`, `queues:read` or `calls:live` scope, never an operator token. Every error is `{\"error\": {\"code\", \"message\"}}`; branch on `code`."
   },
   "servers": [
     {
@@ -8688,6 +8688,53 @@
         }
       }
     },
+    "/calls/live": {
+      "get": {
+        "summary": "List the organisation's calls that are up right now",
+        "tags": [
+          "calls"
+        ],
+        "operationId": "get_calls_live",
+        "description": "Every call of the organisation that is up on any node: who called, what was dialled, the flow and the block the call is in, whose phone is ringing and who is connected. The console reaches the same route with a session, a member's for their own calls. It is a read: ending a call takes a console session, and `connected_to` and `ringing` name extensions, never an address of a phone. `unreachable_nodes` names the nodes that did not answer, whose calls may be missing.",
+        "security": [
+          {
+            "apiToken": [
+              "calls:live"
+            ]
+          }
+        ],
+        "servers": [
+          {
+            "url": "/api/v1",
+            "description": "The organisation's own hostname, for example https://office.example.com/api/v1, never the operator address."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The calls that are up, oldest first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveCalls"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
     "/queues/status": {
       "get": {
         "summary": "Read how the organisation's queues are doing right now",
@@ -14609,6 +14656,145 @@
           "more": {
             "type": "boolean",
             "description": "Whether the page stopped at its limit with more behind it. False means caught up for now, not the end for good: call again with `next_cursor` later."
+          }
+        }
+      },
+      "LiveCalls": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "calls",
+          "unreachable_nodes",
+          "translator_available"
+        ],
+        "properties": {
+          "calls": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LiveCall"
+            }
+          },
+          "unreachable_nodes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "translator_available": {
+            "type": "boolean",
+            "description": "Whether the organisation has a translator to switch a call to."
+          }
+        }
+      },
+      "LiveCall": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "node",
+          "caller_number",
+          "caller_name",
+          "dialled_number",
+          "caller_extension",
+          "direction",
+          "flow_id",
+          "flow_name",
+          "flow_version",
+          "block",
+          "ringing",
+          "connected_to",
+          "started_at",
+          "answered_at",
+          "translation",
+          "bot"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The call's id while it is up: the SIP Call-ID, which is `sip_call_id` in its call detail record."
+          },
+          "node": {
+            "type": "string",
+            "description": "The node carrying the call."
+          },
+          "caller_number": {
+            "type": "string"
+          },
+          "caller_name": {
+            "type": "string"
+          },
+          "dialled_number": {
+            "type": "string"
+          },
+          "caller_extension": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The organisation's own extension that placed the call, when one of its phones did."
+          },
+          "direction": {
+            "type": "string",
+            "description": "`inbound` or `outbound`, as the flow the call runs says."
+          },
+          "flow_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flow_name": {
+            "type": "string"
+          },
+          "flow_version": {
+            "type": "integer"
+          },
+          "block": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The flow block the call is in."
+          },
+          "ringing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The extensions ringing now."
+          },
+          "connected_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The extension the caller is connected to."
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "answered_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "translation": {
+            "type": "string",
+            "enum": [
+              "off",
+              "on",
+              "ending"
+            ]
+          },
+          "bot": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The voice bot holding the call's audio now, by its id."
           }
         }
       },

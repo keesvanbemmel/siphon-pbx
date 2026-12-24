@@ -13,6 +13,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   waiting, longest wait and agents (`total` and `available`), added up over the cluster, with `partial` when a node
   could not be asked. Counts only: no caller and no agent is named. The scope is a new one, `queues:read`, on both
   token kinds (migration 0166, contracting, as 0152 was).
+- **An organisation API token can read the calls that are up.** The new scope `calls:live` (migration 0167,
+  contracting, as 0152 was) opens `GET /api/v1/calls/live` to a program: every call of the organisation, as an
+  administrator sees them. It reads only; ending a call still takes a console session, and operator tokens have no
+  such scope. The OpenAPI document and `docs/integrator-api.md` describe the route.
 
 ### Changed
 

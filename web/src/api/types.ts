@@ -1533,7 +1533,8 @@ export type ApiTokenScope =
   | "prompts:write"
   | "transfers:read"
   | "transfers:write"
-  | "queues:read";
+  | "queues:read"
+  | "calls:live";
 
 /** An API token as the list shows it: never the token itself. */
 export interface ApiToken {
