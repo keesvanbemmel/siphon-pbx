@@ -1,6 +1,11 @@
+import { type ReactElement, createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Prompt } from "./api/types";
-import { allowDirectory, fromChoices, refresh, withRecord } from "./directory";
+import type { FlowDirection, Prompt } from "./api/types";
+import { allowDirectory, clearDirectory, fromChoices, refresh, useDirectory, withRecord } from "./directory";
+import { flowChoices } from "./goToFlow";
+import { listedParts } from "./nav";
+import { EVERYTHING } from "./sections";
 
 function prompt(id: string, name: string, durationMs = 2000): Prompt {
   return {
@@ -115,5 +120,83 @@ describe("the directory for a member who holds sections beside flows", () => {
     allowDirectory("choices", ["prompts"]);
     await refresh("prompts");
     expect((fetch.mock.calls as unknown as [string][]).map(([url]) => String(url))).toEqual(["/api/v1/prompts"]);
+  });
+});
+
+/** A stand-in for the go to flow block's picker: it reads the shared directory, as the picker does, and
+ *  offers what `flowChoices` makes of the flows there for a block in the flow `own`. */
+function FlowPicker({ own }: { own: string }): ReactElement {
+  const directory = useDirectory();
+  return createElement(
+    "ul",
+    null,
+    flowChoices(directory.flows, "inbound", own).map((flow) => createElement("li", { key: flow.id }, flow.name)),
+  );
+}
+
+/** The flow names that picker would offer right now. */
+function offered(own: string): string[] {
+  const markup = renderToStaticMarkup(createElement(FlowPicker, { own }));
+  return [...markup.matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1] ?? "");
+}
+
+describe("the flows a go to flow block is offered", () => {
+  afterEach(() => {
+    allowDirectory("lists");
+    clearDirectory();
+    vi.unstubAllGlobals();
+  });
+
+  const flow = (id: string, name: string, direction: FlowDirection) => ({
+    id,
+    name,
+    direction,
+    revision: 1,
+    live_version: 1,
+    latest_version: 1,
+    numbers: [],
+    ranges: [],
+    catch_all: false,
+    draft_changed: false,
+    updated_at: "2026-09-15T09:00:00Z",
+    default_outbound: false,
+  });
+
+  /** A server with three flows, answering every other list as empty. */
+  function server(): string[] {
+    const asked: string[] = [];
+    const bodies: Record<string, unknown> = {
+      "/flows": [flow("f1", "Main line", "inbound"), flow("f2", "After hours", "inbound"), flow("f3", "Calls out", "outbound")],
+      "/provided-voice-bot": null,
+      "/provided-announcement-endpoint": null,
+      "/settings/transfer-destinations": { destinations: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        const path = String(url).replace("/api/v1", "");
+        asked.push(path);
+        return new Response(JSON.stringify(path in bodies ? bodies[path] : []), { status: 200 });
+      }),
+    );
+    return asked;
+  }
+
+  it("is the organisation's other flows going the same way, for an administrator", async () => {
+    const asked = server();
+    allowDirectory("lists", listedParts(EVERYTHING));
+    // Before anything is loaded there is nothing to offer: what follows is the load, not a leftover.
+    expect(offered("f1")).toEqual([]);
+    await refresh();
+    expect(asked).toContain("/flows");
+    expect(offered("f1")).toEqual(["After hours"]);
+  });
+
+  it("is still theirs after the editor reloads the flows alone", async () => {
+    const asked = server();
+    allowDirectory("lists", listedParts(EVERYTHING));
+    await refresh("flows");
+    expect(asked).toEqual(["/flows"]);
+    expect(offered("f2")).toEqual(["Main line"]);
   });
 });
