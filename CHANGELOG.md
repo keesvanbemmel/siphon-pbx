@@ -107,6 +107,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   group and among a queue's free agents, while no flow or queue would ring it. The destinations are now read from the
   directory a call runs against, so an Extension status block, a queue and the bot give one answer.
 - **An agent on a break no longer counts as available in `GET /api/v1/queues/status`.**
+- **An administrator can choose the flow a Go to flow block hands the call to.** The console never loaded the flow
+  list for an administrator, so the block's picker said "No other flow goes in yet" (or "goes out") whatever flows
+  the organisation had, and a block that already named a flow showed it as one the organisation no longer has. A
+  member holding the flows section was not affected: their flows come from the read-only directory route.
 
 ## [1.0.19] - 2026-12-22
 

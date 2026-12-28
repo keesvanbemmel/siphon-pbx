@@ -108,6 +108,15 @@ describe("the directory, for every shape of member", () => {
     expect(asked.sort()).toEqual(["/directory", "/prompts"]);
   });
 
+  it("asks an administrator's flows from their own list, and a flows holder's from the read-only route", async () => {
+    const everything = await load(EVERYTHING, "lists");
+    expect(everything.asked).toContain("/flows");
+    expect(everything.refused).toEqual([]);
+    const me = meOf(["flows"]);
+    const holder = await load(accessOf(me), directorySource(me));
+    expect(holder.asked).toEqual(["/directory"]);
+  });
+
   it("would be refused if a member were loaded as an administrator is, which is what the check exists to catch", async () => {
     // A refused list raises a toast, which needs a window.
     vi.stubGlobal("window", { setTimeout: () => 0 });
