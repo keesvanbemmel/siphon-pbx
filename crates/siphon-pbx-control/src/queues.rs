@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use siphon_pbx_core::TenantId;
-use siphon_pbx_core::cluster_busy::ClusterBusy;
+use siphon_pbx_core::cluster_busy::{Busy, ClusterBusy};
 use siphon_pbx_core::db::Database;
 use siphon_pbx_core::offer_claims::OfferClaims;
 use siphon_pbx_core::queue_leases::QueueLeases;
@@ -48,6 +48,10 @@ use siphon_pbx_flow::queue::{
 };
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::Instant;
+
+#[cfg(test)]
+use crate::queue_idle::Notice;
+use crate::queue_idle::{self, Idle, Skip};
 
 use crate::actor::{CallInput, sleep_until};
 use crate::clock::Clock;
@@ -258,7 +262,14 @@ pub struct Queues {
     /// there.
     #[cfg(test)]
     retire_hook: Option<Arc<RetireHook>>,
+    /// Where a test reads what the tasks said of the callers nobody was rung for.
+    #[cfg(test)]
+    said: Option<Said>,
 }
+
+/// What the queues' tasks said, in the order they said it.
+#[cfg(test)]
+type Said = Arc<std::sync::Mutex<Vec<Notice>>>;
 
 /// A test's hold on the moment a queue task has decided to retire.
 #[cfg(test)]
@@ -345,6 +356,8 @@ impl Queues {
             ownership: None,
             #[cfg(test)]
             retire_hook: None,
+            #[cfg(test)]
+            said: None,
         }
     }
 
@@ -550,8 +563,11 @@ impl Queues {
             snapshot_stale: false,
             look_again_at: None,
             idle_since: Some(Instant::now()),
+            idle: Idle::default(),
             #[cfg(test)]
             retire_hook: self.retire_hook.clone(),
+            #[cfg(test)]
+            said: self.said.clone(),
         };
         tokio::spawn(run(task, mailbox, messages, Arc::clone(&self.live)));
         Ok(handle)
@@ -748,8 +764,12 @@ struct QueueTask {
     look_again_at: Option<Instant>,
     /// Since when the line has been empty with nothing timed.
     idle_since: Option<Instant>,
+    /// What has been said of the callers nobody is being rung for.
+    idle: Idle,
     #[cfg(test)]
     retire_hook: Option<Arc<RetireHook>>,
+    #[cfg(test)]
+    said: Option<Said>,
 }
 
 impl QueueTask {
@@ -839,7 +859,31 @@ impl QueueTask {
                 pending.extend(self.engine.offer_failed(call, now, directory.as_ref()));
             }
         }
+        self.say_why_nobody_is_offered().await;
         self.settle();
+    }
+
+    /// Say, when it is news, why the caller at the front of the line is being rung for by nobody.
+    async fn say_why_nobody_is_offered(&mut self) {
+        let directory = self.directory().await;
+        let now = self.clock.now();
+        let Some((call, reasons)) = self.engine.front_unoffered(now, directory.as_ref()) else {
+            return;
+        };
+        let waited = self
+            .joined
+            .get(&call)
+            .map_or(Duration::ZERO, Instant::elapsed);
+        let ring_secs = u64::from(self.engine.settings().agent_ring_secs);
+        for notice in self.idle.notices(call, &reasons, now, waited, ring_secs) {
+            queue_idle::say(&notice, &self.tenant, &self.queue, call, waited);
+            #[cfg(test)]
+            if let Some(said) = &self.said {
+                said.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(notice);
+            }
+        }
     }
 
     /// Which of `agents` this queue may ring for `call`, claiming each of them.
@@ -871,14 +915,24 @@ impl QueueTask {
         let mut offerable = Vec::new();
         for agent in agents {
             if let Some(busy) = report.busy.get(agent.as_str()) {
-                tracing::debug!(
-                    organisation = %self.tenant,
-                    queue = self.queue.as_str(),
-                    call = call.0,
-                    agent = agent.as_str(),
-                    ?busy,
-                    "an agent is busy elsewhere in the cluster; not offered the caller"
-                );
+                let skip = match busy {
+                    Busy::OnCall { call, node } => Skip::OnCall {
+                        call: call.clone(),
+                        node: node.clone(),
+                    },
+                    Busy::Until(until) => Skip::Held { until: *until },
+                };
+                // Said when it is news, not on every retry: see [`Idle::skip`].
+                if self.idle.skip(call, agent.as_str(), skip) {
+                    tracing::info!(
+                        organisation = %self.tenant,
+                        queue = self.queue.as_str(),
+                        call = call.0,
+                        agent = agent.as_str(),
+                        ?busy,
+                        "an agent is busy elsewhere in the cluster; not offered the caller"
+                    );
+                }
                 continue;
             }
             match self
@@ -888,13 +942,17 @@ impl QueueTask {
                 .await
             {
                 Ok(true) => offerable.push(agent),
-                Ok(false) => tracing::debug!(
-                    organisation = %self.tenant,
-                    queue = self.queue.as_str(),
-                    call = call.0,
-                    agent = agent.as_str(),
-                    "another node is already ringing this agent; not offered the caller"
-                ),
+                Ok(false) => {
+                    if self.idle.skip(call, agent.as_str(), Skip::Claimed) {
+                        tracing::info!(
+                            organisation = %self.tenant,
+                            queue = self.queue.as_str(),
+                            call = call.0,
+                            agent = agent.as_str(),
+                            "another node is already ringing this agent; not offered the caller"
+                        );
+                    }
+                }
                 Err(error) => {
                     tracing::error!(
                         organisation = %self.tenant,
@@ -1019,6 +1077,7 @@ impl QueueTask {
                         unclaimed.push(call);
                         continue;
                     }
+                    self.idle.offered(call);
                     self.offer += 1;
                     let generation = self.offer;
                     tracing::info!(
@@ -1120,6 +1179,7 @@ impl QueueTask {
     fn settle(&mut self) {
         let waiting = self.engine.waiting();
         self.joined.retain(|call, _| waiting.contains(call));
+        self.idle.forget(&waiting);
         if waiting.is_empty() {
             self.look_again_at = None;
             if self.timers.is_empty() {
@@ -2609,7 +2669,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = ClusterBusyReport {
                 busy: busy
                     .iter()
-                    .map(|extension| ((*extension).to_owned(), Busy::OnCall))
+                    .map(|extension| ((*extension).to_owned(), Busy::on_call("call", "node-b")))
                     .collect(),
                 unreachable: unreachable.iter().map(|node| (*node).to_owned()).collect(),
             };
@@ -2720,6 +2780,50 @@ mod tests {
             "with the claim released the other node's caller is offered the agent"
         );
         second.left().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_whose_agents_are_all_on_calls_elsewhere_is_said_to_be_offered_to_nobody_and_why()
+     {
+        let shared = Arc::new(SharedClaims::default());
+        let busy = Arc::new(ScriptedBusy::default());
+        let node = a_node(
+            settings(QueueStrategy::RingAll, &["201", "202"]),
+            "node-a",
+            &shared,
+            &busy,
+            false,
+        );
+        let mut node = Arc::into_inner(node).expect("nobody else holds the queues yet");
+        let said = Said::default();
+        node.said = Some(Arc::clone(&said));
+        let node = Arc::new(node);
+        let heard = || {
+            said.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+
+        busy.set(&["201", "202"], &[]);
+        let (_waiting, mut mailbox) = join(&node).await;
+        assert_eq!(offers_over(&mut mailbox, 30).await, 0);
+        // Said once although the queue tried every few seconds for half a minute, and warned of once the
+        // caller had waited longer than an agent is rung for.
+        let members = "201=on_call(call@node-b) 202=on_call(call@node-b)".to_owned();
+        assert_eq!(
+            heard(),
+            vec![
+                Notice::Nobody {
+                    members: members.clone()
+                },
+                Notice::Stuck { members },
+            ]
+        );
+
+        // The control: the calls end, the caller is offered, and there is nothing more to say.
+        busy.set(&[], &[]);
+        assert!(offers_over(&mut mailbox, 10).await >= 1);
+        assert_eq!(heard().len(), 2);
     }
 
     #[tokio::test(start_paused = true)]

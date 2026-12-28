@@ -15744,7 +15744,7 @@ impl siphon_pbx_core::cluster_busy::ClusterBusy for BusyOn {
                     .map(|extension| {
                         (
                             extension.clone(),
-                            siphon_pbx_core::cluster_busy::Busy::OnCall,
+                            siphon_pbx_core::cluster_busy::Busy::on_call("call", "node-b"),
                         )
                     })
                     .collect(),

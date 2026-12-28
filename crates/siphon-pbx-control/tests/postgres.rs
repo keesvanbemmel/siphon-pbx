@@ -7629,7 +7629,7 @@ async fn a_resolved_directory_reads_an_extension_on_a_call_elsewhere_as_busy() {
                 ClusterBusyReport {
                     busy: extensions
                         .iter()
-                        .map(|extension| (extension.clone(), Busy::OnCall))
+                        .map(|extension| (extension.clone(), Busy::on_call("call", "node-b")))
                         .collect(),
                     unreachable: Vec::new(),
                 }

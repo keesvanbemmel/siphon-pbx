@@ -306,7 +306,7 @@ impl ClusterBusy for ScriptedBusy {
                 busy: extensions
                     .iter()
                     .filter(|extension| busy.contains(extension))
-                    .map(|extension| (extension.clone(), Busy::OnCall))
+                    .map(|extension| (extension.clone(), Busy::on_call("call", "node-b")))
                     .collect(),
                 unreachable: Vec::new(),
             }
