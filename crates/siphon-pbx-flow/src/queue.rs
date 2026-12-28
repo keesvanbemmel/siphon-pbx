@@ -474,6 +474,60 @@ struct Agent {
     retry_until: Option<Timestamp>,
 }
 
+/// Why a member is not offered the caller at the front of the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unoffered {
+    /// A dynamic member who is not logged in to the queue.
+    NotLoggedIn,
+    /// On a break from the queue.
+    OnBreak,
+    /// No phone of theirs is registered, or they are on do-not-disturb with only an app to ring.
+    Unavailable,
+    /// Registered and on a call, as far as the directory says.
+    Busy,
+    /// Talking to a caller of this queue.
+    OnQueueCall,
+    /// Being rung for a caller of this queue.
+    Offered,
+    /// In wrap-up after a queue call, until this instant.
+    WrapUp { until: Timestamp },
+    /// Resting after an offer nobody took, until this instant.
+    Retry { until: Timestamp },
+    /// A voice bot the organisation no longer has.
+    BotGone,
+    /// A voice bot this caller was already offered to in vain.
+    BotTried,
+    /// A voice bot holding as many calls as it may.
+    BotFull,
+}
+
+impl Unoffered {
+    /// The reason as one word, for a log line.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotLoggedIn => "not_logged_in",
+            Self::OnBreak => "on_break",
+            Self::Unavailable => "unavailable",
+            Self::Busy => "busy",
+            Self::OnQueueCall => "on_queue_call",
+            Self::Offered => "offered",
+            Self::WrapUp { .. } => "wrap_up",
+            Self::Retry { .. } => "retry",
+            Self::BotGone => "bot_gone",
+            Self::BotTried => "bot_tried",
+            Self::BotFull => "bot_full",
+        }
+    }
+
+    /// When the reason ends by itself, for the two that do.
+    pub fn until(&self) -> Option<Timestamp> {
+        match self {
+            Self::WrapUp { until } | Self::Retry { until } => Some(*until),
+            _ => None,
+        }
+    }
+}
+
 /// One queue's line and agents.
 #[derive(Debug)]
 pub struct QueueEngine {
@@ -954,29 +1008,79 @@ impl QueueEngine {
         now: Timestamp,
         directory: &dyn Directory,
     ) -> bool {
+        self.unoffered(member, waiter, now, directory).is_none()
+    }
+
+    /// Why `member` cannot be offered `waiter` now, or `None` when they can: the one rule [`is_free`] goes
+    /// by, so what the queue does and what it says of it cannot differ.
+    fn unoffered(
+        &self,
+        member: &QueueMember,
+        waiter: Option<&Waiter>,
+        now: Timestamp,
+        directory: &dyn Directory,
+    ) -> Option<Unoffered> {
         match &member.agent {
             QueueAgent::Extension(extension) => {
-                let logged_in =
-                    !member.dynamic || directory.queue_member_logged_in(&self.id, extension);
-                let available = agent_state(directory, extension) == ExtensionState::Available;
-                let resting = self.agents.get(&member.agent).is_some_and(|state| {
-                    !state.talking.is_empty()
-                        || state.offered_to.is_some()
-                        || state.wrap_up_until.is_some_and(|until| until > now)
-                        || state.retry_until.is_some_and(|until| until > now)
-                });
-                let paused = directory.queue_member_paused(&self.id, extension);
-                logged_in && !paused && available && !resting
+                if member.dynamic && !directory.queue_member_logged_in(&self.id, extension) {
+                    return Some(Unoffered::NotLoggedIn);
+                }
+                if directory.queue_member_paused(&self.id, extension) {
+                    return Some(Unoffered::OnBreak);
+                }
+                match agent_state(directory, extension) {
+                    ExtensionState::Available => {}
+                    ExtensionState::Busy => return Some(Unoffered::Busy),
+                    ExtensionState::Unavailable => return Some(Unoffered::Unavailable),
+                }
+                let state = self.agents.get(&member.agent)?;
+                if !state.talking.is_empty() {
+                    return Some(Unoffered::OnQueueCall);
+                }
+                if state.offered_to.is_some() {
+                    return Some(Unoffered::Offered);
+                }
+                if let Some(until) = state.wrap_up_until.filter(|until| *until > now) {
+                    return Some(Unoffered::WrapUp { until });
+                }
+                state
+                    .retry_until
+                    .filter(|until| *until > now)
+                    .map(|until| Unoffered::Retry { until })
             }
             QueueAgent::Bot(bot) => {
-                let tried = waiter.is_some_and(|waiter| waiter.tried_bots.contains(bot));
-                directory.has_voice_bot(bot)
-                    && !tried
-                    && member
-                        .max_concurrent
-                        .is_none_or(|most| self.bot_load(bot, directory) < most)
+                if !directory.has_voice_bot(bot) {
+                    return Some(Unoffered::BotGone);
+                }
+                if waiter.is_some_and(|waiter| waiter.tried_bots.contains(bot)) {
+                    return Some(Unoffered::BotTried);
+                }
+                member
+                    .max_concurrent
+                    .is_some_and(|most| self.bot_load(bot, directory) >= most)
+                    .then_some(Unoffered::BotFull)
             }
         }
+    }
+
+    /// The caller at the front of the line when nobody is being rung for them, with every member who cannot
+    /// be offered them and why. `None` when the line is empty or the front caller has an offer out.
+    pub fn front_unoffered(
+        &self,
+        now: Timestamp,
+        directory: &dyn Directory,
+    ) -> Option<(CallKey, Vec<(QueueAgent, Unoffered)>)> {
+        let front = self.waiting.first().filter(|front| front.offer.is_none())?;
+        let reasons = self
+            .settings
+            .members
+            .iter()
+            .filter_map(|member| {
+                self.unoffered(member, Some(front), now, directory)
+                    .map(|reason| (member.agent.clone(), reason))
+            })
+            .collect();
+        Some((front.call, reasons))
     }
 
     /// How many calls a voice bot holds now.
@@ -1366,6 +1470,105 @@ mod tests {
             prompt: PromptId::from("hold")
         }));
         assert_eq!(offers(&actions), vec![vec!["201", "202"]]);
+    }
+
+    fn reasons(
+        queue: &QueueEngine,
+        now: Timestamp,
+        directory: &StaticDirectory,
+    ) -> Vec<(String, &'static str)> {
+        let (call, reasons) = queue
+            .front_unoffered(now, directory)
+            .expect("a caller at the front with no offer out");
+        assert_eq!(call, CALLER);
+        reasons
+            .iter()
+            .map(|(agent, reason)| (agent.as_str().to_owned(), reason.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn a_caller_offered_to_nobody_is_told_why_for_every_member() {
+        let mut dynamic = member("204", 1);
+        dynamic.dynamic = true;
+        let mut sales = settings(
+            QueueStrategy::RingAll,
+            vec![
+                member("201", 1),
+                member("202", 1),
+                member("203", 1),
+                dynamic,
+                QueueMember::bot("gone", 1, None),
+                QueueMember::bot("full", 1, Some(2)),
+            ],
+        );
+        sales.hold_music = None;
+        let directory = states(&[
+            ("201", ExtensionState::Busy),
+            ("203", ExtensionState::Available),
+            ("204", ExtensionState::Available),
+        ])
+        .with_queue_pause("sales", "203")
+        .with_voice_bot("full")
+        .with_bot_active_calls("full", 2);
+        let mut queue = engine(sales);
+        let actions = queue.join(CALLER, at(T0), &directory);
+        assert_eq!(offers(&actions), Vec::<Vec<&str>>::new());
+        assert_eq!(
+            reasons(&queue, at(T0), &directory),
+            vec![
+                ("201".to_owned(), "busy"),
+                ("202".to_owned(), "unavailable"),
+                ("203".to_owned(), "on_break"),
+                ("204".to_owned(), "not_logged_in"),
+                ("gone".to_owned(), "bot_gone"),
+                ("full".to_owned(), "bot_full"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_resting_after_an_unanswered_offer_is_said_to_rest_until_then_and_a_free_one_is_not_listed()
+     {
+        let directory = states(&[
+            ("201", ExtensionState::Available),
+            ("202", ExtensionState::Unavailable),
+        ]);
+        let mut queue = engine(settings(
+            QueueStrategy::RingAll,
+            vec![member("201", 1), member("202", 1)],
+        ));
+        let actions = queue.join(CALLER, at(T0), &directory);
+        // The control: 201 is free, so the caller is offered and there is nothing to explain.
+        assert_eq!(offers(&actions), vec![vec!["201"]]);
+        assert_eq!(queue.front_unoffered(at(T0), &directory), None);
+
+        let _ = queue.offer_failed(CALLER, later(at(T0), 3), &directory);
+        let (_, resting) = queue
+            .front_unoffered(later(at(T0), 4), &directory)
+            .expect("no offer is out while 201 rests");
+        assert_eq!(
+            resting,
+            vec![
+                (
+                    QueueAgent::from(ExtensionId::from("201")),
+                    Unoffered::Retry {
+                        until: later(at(T0), 8)
+                    }
+                ),
+                (
+                    QueueAgent::from(ExtensionId::from("202")),
+                    Unoffered::Unavailable
+                ),
+            ]
+        );
+        assert_eq!(resting[0].1.until(), Some(later(at(T0), 8)));
+    }
+
+    #[test]
+    fn an_empty_line_has_nobody_to_explain() {
+        let queue = engine(settings(QueueStrategy::RingAll, vec![member("201", 1)]));
+        assert_eq!(queue.front_unoffered(at(T0), &states(&[])), None);
     }
 
     #[test]

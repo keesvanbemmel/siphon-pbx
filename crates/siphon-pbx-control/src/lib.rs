@@ -32,6 +32,7 @@ pub mod pickup;
 pub mod prepare;
 pub mod presence;
 pub mod prompts;
+mod queue_idle;
 pub mod queues;
 pub mod reattachable;
 pub mod recordings;
