@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import memberSession from "./api/member-session.fixture.json";
 import type { Me, Section } from "./api/types";
+import { emptyDirectory } from "./directory";
 import { directorySource, landingFor, listedParts, navFor, offers, roleOf, showsCount } from "./nav";
 import { type Access, EVERYTHING, NO_SECTIONS, accessOf } from "./sections";
 
@@ -173,7 +174,19 @@ describe("how the directory loads", () => {
     expect(listedParts(member("flows"))).toEqual([]);
     // The trunks section owns the numbers beside the trunks.
     expect(listedParts(member("trunks"))).toEqual(["trunks", "numbers"]);
-    expect(listedParts(EVERYTHING)).toHaveLength(14);
+    expect(listedParts(EVERYTHING)).toHaveLength(15);
+  });
+
+  it("lists the flows for an administrator, and leaves a flows holder to the read-only route", () => {
+    // Left out, an administrator's console never loads the flow list and a go to flow block has no flow to name.
+    expect(listedParts(EVERYTHING)).toContain("flows");
+    expect(listedParts(member("flows"))).not.toContain("flows");
+  });
+
+  it("lists every part the directory loads for an administrator", () => {
+    // A part the directory has and this list lacks is never loaded for an administrator, and nothing says so.
+    const loaded = Object.keys(emptyDirectory()).filter((key) => key !== "loaded");
+    expect([...listedParts(EVERYTHING)].sort()).toEqual(loaded.sort());
   });
 
   it("lists the endpoint the operator provides beside the bot it provides", () => {

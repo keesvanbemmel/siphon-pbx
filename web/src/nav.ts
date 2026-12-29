@@ -23,7 +23,8 @@ export type DirectoryPart =
   | "announcementEndpoints"
   | "providedVoiceBot"
   | "providedAnnouncementEndpoint"
-  | "transferDestinations";
+  | "transferDestinations"
+  | "flows";
 
 const ALL_PARTS: DirectoryPart[] = [
   "extensions",
@@ -40,6 +41,7 @@ const ALL_PARTS: DirectoryPart[] = [
   "providedVoiceBot",
   "providedAnnouncementEndpoint",
   "transferDestinations",
+  "flows",
 ];
 
 /** The parts of the directory a navigation entry shows a count of. */
@@ -189,7 +191,8 @@ export function offers(access: Access, path: string): boolean {
 }
 
 /** The parts of the directory a section owns the lists of. `voiceBots`, the provided bot and the announcement
- *  endpoints are data sharing's, transfer destinations are integrations'. */
+ *  endpoints are data sharing's, transfer destinations are integrations'. The flows are no section's here: a
+ *  flows holder reads them from the read-only route, and only an administrator from their own list. */
 const PARTS_OF: Record<Section, DirectoryPart[]> = {
   flows: [],
   schedules: ["schedules", "toggles"],
