@@ -99,6 +99,15 @@ All notable changes to siphon-pbx are documented here. The format follows
   instead of failing. Its takeover of either party and its join and whisper modes are not used by siphon-pbx yet.
 - **Control SDK 0.25.0** (from 0.23.0). A refused control command now carries siphon-sip's machine-readable details
   (the engine's refusal token and the argument at fault); no behaviour change on its own.
+- **A queue says why the caller at the front of its line is rung for by nobody.** One info line, `a waiting caller
+  is offered to nobody`, names every member with its reason in `members` (`unavailable`, `not_logged_in`,
+  `on_break`, `busy`, `on_queue_call`, `offered`, `wrap_up(12s)`, `retry(3s)`, `on_call(<call id>@<node>)`,
+  `held(12s)`, `claimed`, and for a voice bot `bot_gone`, `bot_tried`, `bot_full`), and is said again only when
+  the reasons change. An agent passed over because the cluster says they are on a call is logged at info, once per
+  call that keeps them busy, with that call's id and node; it was a debug line with neither. A caller who has
+  waited longer than an agent is rung for, while members who could take a call are passed over and none is on a
+  call of the queue, is warned of once. Until now a caller left on hold music beside silent phones left no trace
+  of why at the default log level.
 
 ### Fixed
 

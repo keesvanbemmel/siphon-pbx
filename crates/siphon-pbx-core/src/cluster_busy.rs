@@ -26,12 +26,23 @@ use crate::TenantId;
 use crate::live_call_registry::LiveCall;
 
 /// Why an extension is busy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Busy {
-    /// On a live call, which ends when it ends.
-    OnCall,
+    /// On a live call, which ends when it ends: the call's id and the node carrying it, so a call that is
+    /// wrongly still listed can be found.
+    OnCall { call: String, node: String },
     /// Claimed or in wrap-up until this instant.
     Until(jiff::Timestamp),
+}
+
+impl Busy {
+    /// On the live call `call`, which `node` carries.
+    pub fn on_call(call: impl Into<String>, node: impl Into<String>) -> Self {
+        Self::OnCall {
+            call: call.into(),
+            node: node.into(),
+        }
+    }
 }
 
 /// The busy extensions among those asked about, and the nodes that could not be asked.
@@ -67,7 +78,7 @@ pub fn busy_extensions(
     for call in calls {
         for extension in call.caller_extension.iter().chain(call.connected_to.iter()) {
             if extensions.contains(extension) {
-                let _ = busy.insert(extension.clone(), Busy::OnCall);
+                let _ = busy.insert(extension.clone(), Busy::on_call(&call.id, &call.node));
             }
         }
     }
@@ -133,8 +144,8 @@ mod tests {
     fn the_caller_and_the_connected_party_of_a_live_call_are_busy_and_nobody_else() {
         let calls = [call(Some("201"), Some("202"), &["203"])];
         let busy = busy_extensions(&calls, &[], &names(&["201", "202", "203", "204"]));
-        assert_eq!(busy.get("201"), Some(&Busy::OnCall));
-        assert_eq!(busy.get("202"), Some(&Busy::OnCall));
+        assert_eq!(busy.get("201"), Some(&Busy::on_call("call", "node-b")));
+        assert_eq!(busy.get("202"), Some(&Busy::on_call("call", "node-b")));
         // Ringing is not busy: the extension may still take the call that is ringing it.
         assert_eq!(busy.get("203"), None);
         // The control: an extension on no call is not reported.
@@ -148,7 +159,7 @@ mod tests {
         let calls = [call(None, Some("202"), &[])];
         let busy = busy_extensions(&calls, &holds, &names(&["201", "202"]));
         assert_eq!(busy.get("201"), Some(&Busy::Until(until)));
-        assert_eq!(busy.get("202"), Some(&Busy::OnCall));
+        assert_eq!(busy.get("202"), Some(&Busy::on_call("call", "node-b")));
     }
 
     #[test]
@@ -166,7 +177,7 @@ mod tests {
                     ClusterBusyReport {
                         busy: extensions
                             .iter()
-                            .map(|extension| (extension.clone(), Busy::OnCall))
+                            .map(|extension| (extension.clone(), Busy::on_call("call", "node-b")))
                             .collect(),
                         unreachable: Vec::new(),
                     }

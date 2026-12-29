@@ -1633,6 +1633,15 @@ asked which agents are busy is named in a warning and the offer goes ahead, **fa
 which every node reaches through the one database, still guards against a double ring. Those checks are what
 a cluster of mixed releases runs on, and what still guards the seconds around an owner changing.
 
+**A queue that rings nobody says why.** While the caller at the front has no offer out, the queue's task logs
+`a waiting caller is offered to nobody` at info with every member and its reason in `members`: the engine's own
+(`unavailable` for no registered phone, `not_logged_in`, `on_break`, `busy`, `on_queue_call`, `offered`,
+`wrap_up`, `retry`, and `bot_gone`, `bot_tried`, `bot_full` for a voice bot) or, for an agent the two checks above
+kept it from ringing, what they said: `on_call(<call id>@<node>)`, `held` or `claimed`. The line is written when
+the reasons change, not on every look at the agents, and the call id is what finds a call that is wrongly still
+listed as live. A caller who has waited longer than `agent_ring_secs` while members who could take a call are
+passed over, and none is on a call of this queue, is warned of once (`siphon_pbx_control::queue_idle`).
+
 **Once every live node takes part, a queue is one line, kept by one node.** Each node advertises the capability
 on its heartbeat (`instances.queue_owner`); the owner model is in force only while every live member has it.
 The owner of a (organisation, queue) is the holder of a lease (`siphon_pbx_core::queue_leases`, table
