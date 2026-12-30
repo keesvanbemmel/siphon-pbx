@@ -19,6 +19,11 @@ function extensionLabel(directory: Directory, number: string): string {
   return extension ? `${extension.number} ${extension.name}` : number || "no extension";
 }
 
+/** What a card says when the first trunk its block names is not one the organisation has. Never the id. */
+function noTrunkLabel(trunks: string[], directory: Directory): string {
+  return trunks.length && directory.loaded ? "a trunk that is gone" : "no trunk";
+}
+
 /** The line a pooled block adds under its title: how its calls are spread. */
 function poolLine(pool: BotPool | undefined): string[] {
   if (!pool) return [];
@@ -105,7 +110,7 @@ export function blockTitle(block: Block, directory: Directory): string {
       if (block.whatsapp) return block.whatsapp.business_number ? `WhatsApp from ${block.whatsapp.business_number}` : "WhatsApp";
       if (block.every_outbound_trunk) return "every outbound trunk";
       const first = directory.trunks.find((trunk) => trunk.id === block.trunks[0]);
-      if (!first) return "no trunk";
+      if (!first) return noTrunkLabel(block.trunks, directory);
       return block.trunks.length > 1 ? `${first.name} +${block.trunks.length - 1}` : first.name;
     }
     case "divert":
@@ -217,7 +222,7 @@ export function blockParams(block: Block, directory: Directory): string[] {
       const target = block.target;
       if (target.to === "extension") return [`${why} · ${block.ring_secs} s`];
       const trunk = directory.trunks.find((candidate) => candidate.id === target.trunks[0]);
-      return [`${why} · ${block.ring_secs} s`, trunk ? trunk.name : "no trunk"];
+      return [`${why} · ${block.ring_secs} s`, trunk ? trunk.name : noTrunkLabel(target.trunks, directory)];
     }
     case "transcribe":
       // Said on the block itself and not only in the form. Someone reading a flow they did not draw

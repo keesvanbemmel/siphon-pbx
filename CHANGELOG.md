@@ -142,6 +142,10 @@ All notable changes to siphon-pbx are documented here. The format follows
   list for an administrator, so the block's picker said "No other flow goes in yet" (or "goes out") whatever flows
   the organisation had, and a block that already named a flow showed it as one the organisation no longer has. A
   member holding the flows section was not affected: their flows come from the read-only directory route.
+- **A deleted trunk can be taken out of a Divert or Dial out block.** The block's form showed a switch only for the
+  trunks the organisation has, so the id of a deleted one stayed in the block and the flow could not be published
+  ("trunk … does not exist"), whichever trunk was chosen instead. It is now shown as a trunk this organisation no
+  longer has, switched on, and can be switched off. The card says "a trunk that is gone" instead of "no trunk".
 
 ## [1.0.19] - 2026-12-22
 

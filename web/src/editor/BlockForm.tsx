@@ -578,6 +578,42 @@ function DestinationSubset({
 }
 
 /**
+ * The trunks a block places its call through, in the order they were switched on. A trunk the organisation no
+ * longer has stays shown and switched on, with the id the validator's error names, so it can be switched off.
+ */
+export function TrunkSwitches({
+  directory,
+  value,
+  onChange,
+}: {
+  directory: Directory;
+  value: string[];
+  onChange: (trunks: string[]) => void;
+}) {
+  const without = (id: string) => value.filter((candidate) => candidate !== id);
+  const gone = directory.loaded ? value.filter((id) => !directory.trunks.some((trunk) => trunk.id === id)) : [];
+  return (
+    <div className="stack-tight">
+      {directory.trunks.length ? (
+        directory.trunks.map((trunk) => (
+          <SwitchRow
+            key={trunk.id}
+            label={trunk.name}
+            on={value.includes(trunk.id)}
+            onChange={(on) => onChange(on ? [...value, trunk.id] : without(trunk.id))}
+          />
+        ))
+      ) : (
+        <Missing what="trunks" to="/trunks" />
+      )}
+      {gone.map((id) => (
+        <SwitchRow key={id} label="a trunk this organisation no longer has" hint={id} on onChange={() => onChange(without(id))} />
+      ))}
+    </div>
+  );
+}
+
+/**
  * What an inbound flow claims: numbers one by one, blocks of consecutive numbers, and every other number
  * of the organisation. A call takes the most specific of the three that matches it, which is the order
  * they are shown in — a number named here beats a block that holds it, and both beat every other number.
@@ -1495,30 +1531,11 @@ function Settings({
                 />
               </Field>
               <Field label="Trunks" hint="Tried in order. A second one is a fallback for a carrier that is down.">
-                {directory.trunks.length ? (
-                  <div className="stack-tight">
-                    {directory.trunks.map((trunk) => (
-                      <SwitchRow
-                        key={trunk.id}
-                        label={trunk.name}
-                        on={target.trunks.includes(trunk.id)}
-                        onChange={(on) =>
-                          onChange({
-                            ...block,
-                            target: {
-                              ...target,
-                              trunks: on
-                                ? [...target.trunks, trunk.id]
-                                : target.trunks.filter((id) => id !== trunk.id),
-                            },
-                          })
-                        }
-                      />
-                    ))}
-                  </div>
-                ) : (
-                  <Missing what="trunks" to="/trunks" />
-                )}
+                <TrunkSwitches
+                  directory={directory}
+                  value={target.trunks}
+                  onChange={(trunks) => onChange({ ...block, target: { ...target, trunks } })}
+                />
               </Field>
               <Field label="Send the number as" hint="What the carrier expects on the wire.">
                 <select
@@ -1795,26 +1812,8 @@ function Settings({
                 )
               }
             />
-            {block.every_outbound_trunk ? null : directory.trunks.length ? (
-              <div className="stack-tight">
-                {directory.trunks.map((trunk) => (
-                  <SwitchRow
-                    key={trunk.id}
-                    label={trunk.name}
-                    on={block.trunks.includes(trunk.id)}
-                    onChange={(on) =>
-                      onChange({
-                        ...block,
-                        trunks: on
-                          ? [...block.trunks, trunk.id]
-                          : block.trunks.filter((id) => id !== trunk.id),
-                      })
-                    }
-                  />
-                ))}
-              </div>
-            ) : (
-              <Missing what="trunks" to="/trunks" />
+            {block.every_outbound_trunk ? null : (
+              <TrunkSwitches directory={directory} value={block.trunks} onChange={(trunks) => onChange({ ...block, trunks })} />
             )}
           </Field>
           <Field label="Send the number as" hint="What the carrier expects on the wire.">
