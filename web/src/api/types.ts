@@ -659,7 +659,7 @@ export interface TeamsDeployment {
 /** An extension that rings a Microsoft Teams user. */
 export interface TeamsLine {
   extension: string;
-  /** The Teams user's number, E.164: `+` and digits. */
+  /** The Teams user's number, E.164: `+` and digits, then `;ext=` and digits on a shared main number. */
   number: string;
 }
 

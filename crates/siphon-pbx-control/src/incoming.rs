@@ -60,9 +60,10 @@ pub struct IncomingCall {
     /// it.
     pub caller_uri: String,
     /// The caller's number as the INVITE asserts it: the user part of the first `P-Asserted-Identity`,
-    /// or of the From when there is none. **Read, not believed:** what a call from Microsoft Teams names its
-    /// Teams user by, and counted only for a call from Microsoft's own sources (see
-    /// [`crate::resolve::FlowResolver::resolve`]). `None` when neither header names a user.
+    /// or of the From when there is none, with the extension it names (see `telephone_user`). **Read, not
+    /// believed:** what a call from Microsoft Teams names its Teams user by, and counted only for a call from
+    /// Microsoft's own sources (see [`crate::resolve::FlowResolver::resolve`]). `None` when neither header
+    /// names a user.
     pub asserted_caller: Option<String>,
     /// Whether the caller withheld their identity: a `Privacy` header asking for it, or an anonymous From.
     /// See `siphon_pbx_core::call_context::withheld` for exactly what counts. Read so that a voice bot told
@@ -260,8 +261,8 @@ pub fn parse(payload: &serde_json::Value) -> Result<IncomingCall, IncomingError>
     let asserted_caller = header_values(invite, &["P-Asserted-Identity"])
         .flat_map(split_list)
         .next()
-        .and_then(|identity| uri_user(uri_and_parameters(&identity).0).flatten())
-        .or_else(|| (!caller_number.is_empty()).then(|| caller_number.clone()));
+        .and_then(|identity| telephone_user(uri_and_parameters(&identity).0))
+        .or_else(|| telephone_user(from_uri));
     let authenticated = authenticated(payload, &caller_number);
     Ok(IncomingCall {
         request_uri: ruri.to_owned(),
@@ -514,22 +515,47 @@ pub(crate) fn uri_host(uri: &str) -> Option<String> {
 /// same way a dialled number is, and reading it a second way is how the two would come to disagree
 /// about a percent-encoded `+` or a user parameter.
 pub(crate) fn uri_user(uri: &str) -> Option<Option<String>> {
+    let user = user_with_parameters(uri)?
+        .and_then(|user| user.split(';').next())
+        .filter(|user| !user.is_empty());
+    Some(user.map(percent_decode))
+}
+
+/// The user part as it is written, the `;` parameters of a telephone-subscriber included: what
+/// [`uri_user`] and [`telephone_user`] both read, with the same two kinds of nothing as [`uri_user`].
+fn user_with_parameters(uri: &str) -> Option<Option<&str>> {
     let (scheme, rest) = uri.split_once(':')?;
     if scheme.eq_ignore_ascii_case("tel") {
-        let number = rest.split(';').next().unwrap_or_default();
-        return Some((!number.is_empty()).then(|| percent_decode(number)));
+        return Some(Some(rest));
     }
     if !(scheme.eq_ignore_ascii_case("sip") || scheme.eq_ignore_ascii_case("sips")) {
         return None;
     }
     let before_headers = rest.split('?').next().unwrap_or(rest);
-    let Some((userinfo, _host)) = before_headers.split_once('@') else {
-        return Some(None);
-    };
-    // RFC 3261 §19.1.1: userinfo is the user, then an optional `:password`; a telephone-subscriber
-    // user carries its own `;` parameters.
-    let user = userinfo.split([';', ':']).next().unwrap_or_default();
-    Some((!user.is_empty()).then(|| percent_decode(user)))
+    // RFC 3261 §19.1.1: userinfo is the user, then an optional `:password`.
+    Some(
+        before_headers
+            .split_once('@')
+            .and_then(|(userinfo, _host)| userinfo.split(':').next()),
+    )
+}
+
+/// The user part of a sip, sips or tel URI with the extension it names, `+15550100;ext=201`, which
+/// [`uri_user`] leaves out. Microsoft Teams users who share a main number differ in nothing else. Any other
+/// parameter is dropped, and an extension named twice is kept twice, for the reader to refuse.
+fn telephone_user(uri: &str) -> Option<String> {
+    let user = percent_decode(user_with_parameters(uri)??);
+    let mut parts = user.split(';');
+    let mut number = parts.next().filter(|number| !number.is_empty())?.to_owned();
+    for part in parts {
+        if let Some((name, extension)) = part.split_once('=')
+            && name.eq_ignore_ascii_case("ext")
+        {
+            number.push_str(";ext=");
+            number.push_str(extension);
+        }
+    }
+    Some(number)
 }
 
 fn percent_decode(text: &str) -> String {
@@ -822,6 +848,75 @@ mod tests {
         ))
         .expect("parse");
         assert_eq!(call.asserted_caller, None);
+    }
+
+    #[test]
+    fn the_asserted_caller_keeps_the_extension_of_a_shared_main_number() {
+        for (uri, asserted) in [
+            (
+                "sip:+15550100;ext=201@sip.pstnhub.microsoft.com;user=phone",
+                "+15550100;ext=201",
+            ),
+            (
+                "sips:+15550100;npdi;EXT=0201@example.com",
+                "+15550100;ext=0201",
+            ),
+            (
+                "sip:%2B15550100%3Bext%3D201@example.com",
+                "+15550100;ext=201",
+            ),
+            ("tel:+15550100;ext=201", "+15550100;ext=201"),
+            // Another parameter is not part of the number, and one after the host is the URI's.
+            ("sip:+15550100;npdi@example.com;ext=201", "+15550100"),
+            (
+                "sip:+15550100;ext=201;ext=202@example.com",
+                "+15550100;ext=201;ext=202",
+            ),
+        ] {
+            let named = format!("<{uri}>");
+            let call = parse(&payload_with_headers(
+                "sip:+15550199;ext=9@office.sbc.example.test",
+                vec![json!(["From", FROM]), json!(["P-Asserted-Identity", named])],
+            ))
+            .expect("parse");
+            assert_eq!(call.asserted_caller.as_deref(), Some(asserted), "{uri}");
+            // The number dialled is read as it always was.
+            assert_eq!(call.dialled_number.as_deref(), Some("+15550199"));
+            // With nothing asserted the From names the caller.
+            let call =
+                parse(&payload("sip:202@office.test", &format!("{named};tag=1"))).expect("parse");
+            assert_eq!(call.asserted_caller.as_deref(), Some(asserted), "{uri}");
+        }
+        let from = "<sip:+15550100;ext=201@example.com>;tag=1";
+        let call = parse(&payload("sip:202@office.test", from)).expect("parse");
+        assert_eq!(call.caller_number, "+15550100");
+    }
+
+    /// The identity headers of a call out from a Teams user on a shared main number, as Microsoft sends them:
+    /// the number is a tel URI in the first entry, and the second is the user's sign-in address.
+    #[test]
+    fn a_teams_user_on_a_shared_main_number_is_read_from_the_headers_microsoft_sends() {
+        let call = parse(&payload_with_headers(
+            "sip:+15550199@office.sbc.example.test:5068;user=phone;transport=tls",
+            vec![
+                json!([
+                    "From",
+                    "\"Alex Morgan\"<sip:+15550100;ext=1001@sip.pstnhub.microsoft.com:5061;user=phone>;tag=1"
+                ]),
+                json!([
+                    "P-Asserted-Identity",
+                    "<tel:+15550100;ext=1001>,<sip:alex@example.com>"
+                ]),
+            ],
+        ))
+        .expect("parse");
+        assert_eq!(call.asserted_caller.as_deref(), Some("+15550100;ext=1001"));
+        assert_eq!(call.caller_number, "+15550100");
+        assert_eq!(call.dialled_number.as_deref(), Some("+15550199"));
+        assert_eq!(
+            call.dialled_domain.as_deref(),
+            Some("office.sbc.example.test")
+        );
     }
 
     #[test]

@@ -752,11 +752,18 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   customer tenant by the FQDN in the Contact of the SBC's INVITE, never by number, so that FQDN is also what
   places a call from Teams in an organisation. The label is the operator's because it has to be in DNS and
   in the certificate, neither of which an organisation controls.
-- **Teams lines.** An organisation's own administrator binds an extension to the E.164 number of a Teams
+- **Teams lines.** An organisation's own administrator binds an extension to the number of a Teams
   user (`teams_lines`, migration 0066). The number is unique within the organisation, not across the
   deployment: the organisation is already known from the FQDN, so a number only has to say which of its
   extensions a Teams user is. That is why the administrator may bind it, where an IMS identity is the
   operator's.
+- **Teams users who share a main number.** A Teams line's number may be an extension of a main number,
+  `+15550100;ext=201`, written as Microsoft writes it (migration 0172), and is unique as a whole. The
+  extension is part of the user in both directions: it is in the Request-URI of a call to Teams, before the
+  `@`, and is read from the user part of the identity a call from Teams asserts. A call from Teams that names
+  only a main number whose extensions are bound is refused `404` with a warning, never taken for one of them,
+  because whose call it is decides who a call out is placed as. So a main number cannot be bound on its own
+  beside extensions of it (`409`).
 - **A listener of its own.** siphon-sip is rendered with a second TLS listener on `SIPHON_PBX_TEAMS_PORT`
   (default 5068, the carrier trunk's `-SIPSignalingPort`), advertising `<base>:<port>` (siphon-sip takes a
   port in `advertise` from 1.15.0). It is published directly by `docker-compose.teams.yml`, not through the
@@ -884,10 +891,10 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   add it to a voice route as a derived trunk
   (`Set-CsOnlineVoiceRoute -Identity <route> -OnlinePstnGatewayList @{add="<label>.<base>"}`); and give each
   Teams user their number as a Direct Routing number with a voice routing policy holding that route
-  (`Set-CsPhoneNumberAssignment -Identity <user> -PhoneNumber <number> -PhoneNumberType DirectRouting`).
+  (`Set-CsPhoneNumberAssignment -Identity <user> -PhoneNumber "<number>" -PhoneNumberType DirectRouting`).
 - **The organisation's administrator**, in siphon-pbx: binds extensions on the Microsoft Teams page
   (`GET /api/v1/teams` for the connection and the lines, `PUT /api/v1/teams/lines/{extension}` with
-  `{ "number": "+15550100" }`, `DELETE` to unbind). A binding is refused `409 teams_not_connected` until the
+  `{ "number": "+15550100" }` or `{ "number": "+15550100;ext=201" }`, `DELETE` to unbind). A binding is refused `409 teams_not_connected` until the
   operator has given the organisation a label, and `409 teams_not_enabled` on a deployment that is no SBC.
   An operator acting as the organisation may bind and unbind, recorded against them: unbinding is not a
   carve-out, because nothing is lost that the audit log does not hold, and a bind already replaces a line.
@@ -896,8 +903,11 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
   it.
 
 To confirm on a Microsoft 365 trial tenant before release: that Microsoft's INVITE names the derived-trunk
-FQDN as its Request-URI host, that a Let's Encrypt certificate and the two names above are accepted, and
-Microsoft's real SDP.
+FQDN as its Request-URI host, that a Let's Encrypt certificate and the two names above are accepted,
+Microsoft's real SDP, and that it finds a user on a shared main number from a Request-URI with both `;ext=` and
+`user=phone`, which it does not document. Seen on a real tenant: on a call out, Teams asserts such a user as
+`<tel:+15550100;ext=1001>,<sip:user@example.com>` in `P-Asserted-Identity`, with the `;ext=` in the user part of
+`From` too.
 
 ### With WhatsApp Business Calling
 

@@ -40,6 +40,33 @@ describe("a Teams user's number", () => {
   });
 });
 
+describe("a Teams user's extension of a shared main number", () => {
+  it("is kept as the server keeps it, and no other parameter is taken", () => {
+    for (const [typed, stored] of [
+      ["+15550100;ext=201", "+15550100;ext=201"],
+      [" +1-555-0100;EXT=0201 ", "+15550100;ext=0201"],
+      ["+15550100;ext=123456789012345", "+15550100;ext=123456789012345"],
+    ] as const) {
+      expect(toTeamsNumber(typed), typed).toBe(stored);
+    }
+    for (const refused of [
+      "+15550100;",
+      "+15550100;ext",
+      "+15550100;ext=",
+      "+15550100;ext=2a",
+      "+15550100;ext=2-01",
+      "+15550100;ext=1234567890123456",
+      "+15550100;ext=201;ext=202",
+      "+15550100;foo=1",
+      "+15550100;foo=1;ext=201",
+      "15550100;ext=201",
+      ";ext=201",
+    ]) {
+      expect(toTeamsNumber(refused), refused).toBeNull();
+    }
+  });
+});
+
 describe("the names and commands Microsoft is given", () => {
   it("makes the derived trunk the label under the base, and nothing without either", () => {
     expect(derivedTrunk("office", "sbc.example.com")).toBe("office.sbc.example.com");
@@ -65,8 +92,10 @@ describe("the names and commands Microsoft is given", () => {
       'Set-CsOnlineVoiceRoute -Identity <route> -OnlinePstnGatewayList @{add="office.sbc.example.com"}',
     );
     expect(numberCommand("+15550101")).toBe(
-      "Set-CsPhoneNumberAssignment -Identity <user> -PhoneNumber +15550101 -PhoneNumberType DirectRouting",
+      'Set-CsPhoneNumberAssignment -Identity <user> -PhoneNumber "+15550101" -PhoneNumberType DirectRouting',
     );
+    // A bare ; would end the command and give the user the main number alone.
+    expect(numberCommand("+15550100;ext=201")).toContain('"+15550100;ext=201"');
   });
 
   it("gives the customer tenant four steps with the organisation's own values in them", () => {

@@ -228,7 +228,10 @@ function BindForm({
         </button>
       </div>
       {invalid ? (
-        <span className="hint">The Teams user's number in international form, + and the full number, as Teams shows it.</span>
+        <span className="hint">
+          The Teams user's number in international form, + and the full number, as Teams shows it. Users who share a
+          main number each need an extension of it: +15550100;ext=201.
+        </span>
       ) : null}
     </form>
   );

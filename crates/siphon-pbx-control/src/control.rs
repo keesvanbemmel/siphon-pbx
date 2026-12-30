@@ -918,7 +918,7 @@ pub struct TeamsLeg {
 /// The way to a Teams user through one of Microsoft's proxies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamsHop {
-    /// `sip:<E.164>@<proxy host>;user=phone`: a telephone number, at the proxy, which is the Request-URI
+    /// `sip:<number>@<proxy host>;user=phone`: a telephone number, at the proxy, which is the Request-URI
     /// Microsoft's Direct Routing interface takes.
     pub uri: String,
     /// `sip:<proxy host>:<port>;transport=tls`: where the INVITE actually goes.
@@ -935,7 +935,7 @@ impl TeamsHop {
 }
 
 impl TeamsLeg {
-    /// The Teams user `number` (E.164) of the organisation whose derived-trunk FQDN is `contact_host`,
+    /// The Teams user `number` (E.164, with `;ext=` on a shared main number) of the organisation whose derived-trunk FQDN is `contact_host`,
     /// through `proxies`, `(host, port)` in the order they are tried. `None` when no proxy is named, since a
     /// Teams user cannot be reached through none.
     ///
@@ -980,7 +980,7 @@ impl TeamsLeg {
         self.caller_withheld
     }
 
-    /// The Teams user's number, E.164.
+    /// The Teams user's number, E.164, with `;ext=` on a shared main number.
     pub fn number(&self) -> &str {
         &self.number
     }

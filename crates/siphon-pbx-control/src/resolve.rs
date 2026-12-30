@@ -275,7 +275,7 @@ pub enum TeamsReach {
 /// Where a Teams user is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TeamsDestination {
-    /// The Teams user's number, E.164.
+    /// The Teams user's number, E.164, with `;ext=` on a shared main number.
     pub number: String,
     /// `<label>.<base>`: the organisation's derived trunk, presented in every Contact toward Microsoft.
     pub contact_host: String,
@@ -1275,8 +1275,8 @@ impl DatabaseResolver {
                 organisation = %tenant,
                 caller = asserted_caller,
                 number,
-                "a call from Microsoft Teams comes from a number the organisation has bound to no \
-                 extension; refusing it 404 rather than placing anything for it"
+                "a call from Microsoft Teams comes from a number that is none of the organisation's \
+                 bound extensions; refusing it 404 rather than placing anything for it"
             );
             return Ok(Resolution::Unknown { peer: Peer::Known });
         };

@@ -8,6 +8,15 @@ All notable changes to siphon-pbx are documented here. The format follows
 
 ### Added
 
+- **An extension can be bound to a Teams user on a shared main number (#724).** A Teams line's number takes an
+  extension, `+15550100;ext=201`, so Teams users no longer each need a number of their own. The extension is sent
+  in the Request-URI of a call to Teams and read from the caller a call from Teams asserts. A main number cannot be
+  bound on its own beside extensions of it (`409`), and a call from Teams that names only a shared main number is
+  refused `404` with a warning rather than taken for one of its users. **An extension already bound to a main number
+  on its own, whose Teams user has an extension of it in Teams, has to be bound again with that extension**: Teams
+  asserts it, so the user's calls out, matched on the main number before, are refused `404` until then. The console
+  quotes the number in the PowerShell command it shows, since a bare `;` ends a command there. Migration 0172. Not
+  yet confirmed against Microsoft: that it rings the user from a Request-URI with both `;ext=` and `user=phone`.
 - **The queue status says where each agent stands and how the day went.** `GET /api/v1/queues/status` (and the
   operator's) adds `agents.ringing`, `on_call`, `wrap_up`, `away` and `logged_out`, which with `available` add up to
   `total`, and `today` with `entered`, `answered`, `abandoned` and `failed_over`, counted from the call detail records
