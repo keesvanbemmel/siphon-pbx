@@ -285,6 +285,10 @@ off by default). A transfer to a number, whether named directly or a destination
 the organisation's **default outbound flow**, so an organisation without one refuses it (`no_outbound_flow`): give
 it one with [`POST .../default-outbound-flow`](#post-operatororganisationsorganisationdefault-outbound-flow).
 
+`allow_any_number` also lets a bot answer the prepare step with a number to `dial` instead of taking the call, in
+a flow whose Prepare bot block has its `dial` port connected. That number does **not** go through the outbound
+flow: the flow's own Dial out places it, and only the dialling plan's emergency numbers are refused.
+
 **Letting a bot transfer to any number it names**, for a system that keeps the numbers itself and has the bot
 name them:
 
