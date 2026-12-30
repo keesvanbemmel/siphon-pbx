@@ -22,7 +22,7 @@ use siphon_pbx_core::voice_sessions::{
 };
 use siphon_pbx_flow::directory::{Directory as _, StaticDirectory};
 use siphon_pbx_flow::executor::{
-    CallExecutor, CallInfo, Command, DivertTo, Event, Outcome, TimerId, VoiceOption,
+    CallExecutor, CallInfo, Command, DialPorts, DivertTo, Event, Outcome, TimerId, VoiceOption,
 };
 use siphon_pbx_flow::ids::{ExtensionId, PromptId, TransferDestinationName, TrunkId, VoiceBotId};
 use tokio::sync::mpsc;
@@ -1901,10 +1901,14 @@ pub(crate) async fn run_flow(
                             None => continue,
                         }
                     }
-                    Some(CallInput::VoiceReported { report: VoiceReport::Ready { connect, record } }) => {
-                        match calling.prepared_ready(connect, record) {
+                    Some(CallInput::VoiceReported { report: VoiceReport::Ready { connect, record, dial } }) => {
+                        // A bot that gives a number to dial has not taken the call.
+                        let takes_the_call = dial.is_none();
+                        match calling.prepared_ready(connect, record, dial) {
                             Some(event) => {
-                                calling.the_bot_took_the_call(services).await;
+                                if takes_the_call {
+                                    calling.the_bot_took_the_call(services).await;
+                                }
                                 event
                             }
                             None => continue,
@@ -6900,11 +6904,12 @@ impl Calling<'_> {
                 bot,
                 ring,
                 max_wait_secs,
+                dial,
             } => {
                 self.prepare_voice_bot(
                     bot,
                     ring,
-                    max_wait_secs,
+                    (max_wait_secs, dial),
                     executor,
                     services,
                     directory,
@@ -7672,7 +7677,7 @@ impl Calling<'_> {
         &mut self,
         bot: VoiceBotId,
         ring: bool,
-        max_wait_secs: u16,
+        (max_wait_secs, dial): (u16, DialPorts),
         executor: &mut CallExecutor,
         services: &Services,
         directory: &StaticDirectory,
@@ -7778,7 +7783,7 @@ impl Calling<'_> {
         };
         let reports = services
             .voice_sessions
-            .open_preparing(token.clone(), &owner, brief);
+            .open_preparing(token.clone(), &owner, brief, dial);
         self.prepared = Some(PreparedBot {
             token: token.clone(),
             forwarding: tokio::spawn(forward_reports(reports, self.inputs.clone())),
@@ -7837,7 +7842,10 @@ impl Calling<'_> {
                     "the voice bot is the deployment's own runtime, which has no prepare step and is given \
                      everything when the media connection opens; it is ready"
                 );
-                Some(Event::VoiceBotReady { record: false })
+                Some(Event::VoiceBotReady {
+                    record: false,
+                    dial: None,
+                })
             }
             Ok(Prepared::NotNeeded) => None,
             Err(reason) if held.state == PreparedState::Waiting => {
@@ -7864,7 +7872,12 @@ impl Calling<'_> {
     }
 
     /// The bot says it is ready, naming the instance that took its preparation when it did.
-    fn prepared_ready(&mut self, connect: Option<String>, record: bool) -> Option<Event> {
+    fn prepared_ready(
+        &mut self,
+        connect: Option<String>,
+        record: bool,
+        dial: Option<String>,
+    ) -> Option<Event> {
         match self.prepared.as_mut() {
             Some(held) if held.state == PreparedState::Waiting => {
                 tracing::info!(
@@ -7872,10 +7885,11 @@ impl Calling<'_> {
                     bot = %held.bot,
                     connect = connect.as_deref(),
                     record,
+                    dial = dial.as_deref(),
                     "the voice bot says it is ready for the call"
                 );
                 held.state = PreparedState::Ready { connect };
-                Some(Event::VoiceBotReady { record })
+                Some(Event::VoiceBotReady { record, dial })
             }
             _ => {
                 tracing::warn!(
@@ -11507,7 +11521,8 @@ fn command_arguments(command: &Command) -> String {
             bot,
             ring,
             max_wait_secs,
-        } => format!("bot={bot} ring={ring} max_wait_secs={max_wait_secs}"),
+            dial,
+        } => format!("bot={bot} ring={ring} max_wait_secs={max_wait_secs} dial={dial:?}"),
         Command::Hangup { cause } => format!("cause={cause:?}"),
         Command::StartTimer { timer, after_ms } => format!("timer={timer:?} after_ms={after_ms}"),
         Command::CancelTimer { timer } => format!("timer={timer:?}"),
@@ -11543,6 +11558,7 @@ pub(crate) mod tests {
 
     mod call_events;
     mod listener_join;
+    mod prepared_dial;
 
     /// The services an actor needs, with every one this PBX's placed calls do not touch answered by a fake
     /// that does nothing. For the tests of the code that places a call and then hands it to an actor
@@ -12416,6 +12432,8 @@ pub(crate) mod tests {
         ready: Option<(u64, Option<&'static str>)>,
         /// The ready callback asks for the call to be recorded.
         ready_asks_to_record: bool,
+        /// The ready callback gives this number to dial instead of taking the call.
+        ready_dials: Option<&'static str>,
         /// The caller hangs up this many milliseconds after the post was made.
         caller_hangs_up_after_ms: Option<u64>,
     }
@@ -12457,6 +12475,7 @@ pub(crate) mod tests {
                 }
                 if let Some((after_ms, connect)) = self.script.ready {
                     let record = self.script.ready_asks_to_record;
+                    let dial = self.script.ready_dials.map(str::to_owned);
                     let sessions = Arc::clone(&self.sessions);
                     let owner = SessionOwner {
                         tenant: request.tenant.clone(),
@@ -12465,7 +12484,13 @@ pub(crate) mod tests {
                     let token = request.session.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(after_ms)).await;
-                        let _ = sessions.ready(&token, &owner, connect.map(str::to_owned), record);
+                        let _ = sessions.ready(
+                            &token,
+                            &owner,
+                            connect.map(str::to_owned),
+                            record,
+                            dial,
+                        );
                     });
                 }
                 if let Some(after_ms) = self.script.caller_hangs_up_after_ms {
@@ -15642,6 +15667,7 @@ pub(crate) mod tests {
                         trunks: vec![TrunkId::from("carrier")],
                         every_outbound_trunk: false,
                         whatsapp: None,
+                        to: None,
                         number,
                         caller_id,
                         ring_secs: 30,
@@ -15674,6 +15700,7 @@ pub(crate) mod tests {
                         trunks: vec![TrunkId::from("carrier")],
                         every_outbound_trunk: false,
                         whatsapp: None,
+                        to: None,
                         number: NumberForm::AsDialled,
                         caller_id: CallerId::Trunk,
                         ring_secs: 20,
@@ -25681,6 +25708,7 @@ pub(crate) mod tests {
                         trunks: trunks.iter().map(|trunk| TrunkId::from(*trunk)).collect(),
                         every_outbound_trunk: false,
                         whatsapp: None,
+                        to: None,
                         number: NumberForm::AsDialled,
                         caller_id: CallerId::Trunk,
                         ring_secs: 20,
@@ -37300,6 +37328,7 @@ pub(crate) mod tests {
                         whatsapp: Some(siphon_pbx_flow::model::DialOutWhatsApp {
                             business_number: WHATSAPP_BUSINESS.to_owned(),
                         }),
+                        to: None,
                         number: NumberForm::E164,
                         caller_id: CallerId::Trunk,
                         ring_secs: 30,
