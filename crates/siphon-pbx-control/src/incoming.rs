@@ -892,6 +892,33 @@ mod tests {
         assert_eq!(call.caller_number, "+15550100");
     }
 
+    /// The identity headers of a call out from a Teams user on a shared main number, as Microsoft sends them:
+    /// the number is a tel URI in the first entry, and the second is the user's sign-in address.
+    #[test]
+    fn a_teams_user_on_a_shared_main_number_is_read_from_the_headers_microsoft_sends() {
+        let call = parse(&payload_with_headers(
+            "sip:+15550199@office.sbc.example.test:5068;user=phone;transport=tls",
+            vec![
+                json!([
+                    "From",
+                    "\"Alex Morgan\"<sip:+15550100;ext=1001@sip.pstnhub.microsoft.com:5061;user=phone>;tag=1"
+                ]),
+                json!([
+                    "P-Asserted-Identity",
+                    "<tel:+15550100;ext=1001>,<sip:alex@example.com>"
+                ]),
+            ],
+        ))
+        .expect("parse");
+        assert_eq!(call.asserted_caller.as_deref(), Some("+15550100;ext=1001"));
+        assert_eq!(call.caller_number, "+15550100");
+        assert_eq!(call.dialled_number.as_deref(), Some("+15550199"));
+        assert_eq!(
+            call.dialled_domain.as_deref(),
+            Some("office.sbc.example.test")
+        );
+    }
+
     #[test]
     fn the_request_uri_is_kept_exactly_as_it_arrived() {
         let ruri = "sip:+15550100@pbx.example.com:5060;transport=udp;user=phone";

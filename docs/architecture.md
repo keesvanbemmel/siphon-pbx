@@ -904,9 +904,10 @@ can belong to a Teams user, and calls go both ways. Transfers through Teams do n
 
 To confirm on a Microsoft 365 trial tenant before release: that Microsoft's INVITE names the derived-trunk
 FQDN as its Request-URI host, that a Let's Encrypt certificate and the two names above are accepted,
-Microsoft's real SDP, that Teams asserts the `;ext=` of a user on a shared main number in the user part of
-`P-Asserted-Identity` or `From`, and that it finds that user from a Request-URI with both `;ext=` and
-`user=phone`. Microsoft documents neither of the last two.
+Microsoft's real SDP, and that it finds a user on a shared main number from a Request-URI with both `;ext=` and
+`user=phone`, which it does not document. Seen on a real tenant: on a call out, Teams asserts such a user as
+`<tel:+15550100;ext=1001>,<sip:user@example.com>` in `P-Asserted-Identity`, with the `;ext=` in the user part of
+`From` too.
 
 ### With WhatsApp Business Calling
 

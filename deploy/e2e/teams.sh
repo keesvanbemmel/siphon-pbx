@@ -53,7 +53,7 @@
 #   users on one main number     bound through the API as extensions of it (`;ext=`): each calls out as their
 #                                  own extension and is rung at the Request-URI that carries it; the main
 #                                  number alone is refused 404 and the carrier sees nothing. That Microsoft
-#                                  asserts the extension this way is for a trial tenant to show
+#                                  rings the user from that Request-URI is for a trial tenant to show
 #   an unbound Teams number      404, and the carrier sees nothing (the positive control is the call out)
 #   a source outside Microsoft's no final response at all: the same INVITE that rings the colleague is a
 #     networks                     stranger's from anywhere else (the positive control is the first call)
