@@ -15,12 +15,18 @@ export function toTeamsLabel(text: string): string | null {
 }
 
 /** A Teams user's number as the server stores it: `+` and 2 to 15 digits, the first not 0, with the
- *  separators RFC 3966 allows (`-`, `.`, `(`, `)`) removed. A space is not one of them. */
+ *  separators RFC 3966 allows (`-`, `.`, `(`, `)`) removed. A space is not one of them. Users who share a
+ *  main number each have an extension of it, `;ext=` and 1 to 15 digits. */
 export function toTeamsNumber(text: string): string | null {
   const trimmed = text.trim();
-  if (!trimmed.startsWith("+")) return null;
-  const digits = trimmed.slice(1).replace(/[-.()]/g, "");
-  return /^[1-9][0-9]{1,14}$/.test(digits) ? `+${digits}` : null;
+  const at = trimmed.indexOf(";");
+  const main = at < 0 ? trimmed : trimmed.slice(0, at);
+  if (!main.startsWith("+")) return null;
+  const digits = main.slice(1).replace(/[-.()]/g, "");
+  if (!/^[1-9][0-9]{1,14}$/.test(digits)) return null;
+  if (at < 0) return `+${digits}`;
+  const extension = /^;ext=([0-9]{1,15})$/i.exec(trimmed.slice(at));
+  return extension ? `+${digits};ext=${extension[1]}` : null;
 }
 
 /** `<label>.<base>`: the domain and the derived trunk an organisation is in Teams. */
@@ -45,9 +51,10 @@ export function voiceRouteCommand(fqdn: string): string {
   return `Set-CsOnlineVoiceRoute -Identity <route> -OnlinePstnGatewayList @{add="${fqdn}"}`;
 }
 
-/** A bound number given to the Teams user as their Direct Routing number. `<user>` is the user. */
+/** A bound number given to the Teams user as their Direct Routing number. `<user>` is the user. Quoted, because a
+ *  bare `;` ends a PowerShell command, which would drop the extension of a shared main number. */
 export function numberCommand(number: string): string {
-  return `Set-CsPhoneNumberAssignment -Identity <user> -PhoneNumber ${number} -PhoneNumberType DirectRouting`;
+  return `Set-CsPhoneNumberAssignment -Identity <user> -PhoneNumber "${number}" -PhoneNumberType DirectRouting`;
 }
 
 /** One thing the organisation does in its own Microsoft 365 tenant. */

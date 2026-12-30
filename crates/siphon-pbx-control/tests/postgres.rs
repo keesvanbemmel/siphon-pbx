@@ -5643,6 +5643,79 @@ async fn a_bound_teams_user_calls_out_through_the_outbound_flow_and_nobody_else_
     test.finish().await.expect("cleanup");
 }
 
+/// Teams users who share a main number each call out as their own extension and are rung at the whole
+/// value; the main number alone, or an extension of it nobody is bound to, places nothing.
+#[tokio::test]
+async fn teams_users_who_share_a_main_number_call_out_as_themselves_and_the_number_alone_does_not()
+{
+    use siphon_pbx_control::resolve::TeamsReach;
+    let (test, tenant, operator) = set_up_teams().await;
+    let database = &test.database;
+    let resolver = teams_resolver(database);
+    for extension in ["201", "202"] {
+        siphon_pbx_core::teams::bind(
+            database,
+            Actor::Operator(&operator),
+            &tenant,
+            extension,
+            &siphon_pbx_core::teams::NewTeamsLine {
+                number: format!("+15550100;ext={extension}"),
+            },
+        )
+        .await
+        .expect("bind");
+        match resolver
+            .teams_reach(&tenant, extension)
+            .await
+            .expect("reach")
+        {
+            TeamsReach::Reach(destination) => {
+                assert_eq!(destination.number, format!("+15550100;ext={extension}"));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let resolve = |caller: &'static str| {
+        resolver.resolve(
+            "+15550199",
+            Some(DERIVED_TRUNK),
+            from_microsoft(),
+            None,
+            Some(caller),
+            now(),
+        )
+    };
+    for (caller, extension) in [("+15550100;ext=201", "201"), ("+15550100;ext=202", "202")] {
+        let out = resolve(caller).await.expect("resolve");
+        assert_eq!(placed_by(&out), Some(extension), "{caller}");
+        assert_eq!(teams_of(&out), Some(DERIVED_TRUNK), "{caller}");
+    }
+    for nobody in ["+15550100", "+15550100;ext=203"] {
+        unknown_to_a_peer(&resolve(nobody).await.expect("resolve"));
+    }
+
+    // Bound to the main number on its own, 201 is a call that names that number and no extension of it,
+    // which may be a colleague's who is not bound here.
+    siphon_pbx_core::teams::unbind(database, Actor::Operator(&operator), &tenant, "202")
+        .await
+        .expect("unbind");
+    siphon_pbx_core::teams::bind(
+        database,
+        Actor::Operator(&operator),
+        &tenant,
+        "201",
+        &siphon_pbx_core::teams::NewTeamsLine {
+            number: "+15550100".to_owned(),
+        },
+    )
+    .await
+    .expect("bind the main number");
+    let alone = resolve("+15550100").await.expect("resolve");
+    assert_eq!(placed_by(&alone), Some("201"));
+    unknown_to_a_peer(&resolve("+15550100;ext=201").await.expect("resolve"));
+    test.finish().await.expect("cleanup");
+}
+
 /// An extension bound to a Teams user is reached through **every** one of Microsoft's proxies, in their
 /// order, at the organisation's derived trunk, verified when the deployment says so; one with no binding
 /// rings its phone; and a binding the deployment cannot serve says why.

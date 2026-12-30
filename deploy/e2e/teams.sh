@@ -50,6 +50,10 @@
 #                                  a placed call and a bot's consult reach the Teams user only with the
 #                                  early offer the engine makes; none is refused over the run
 #   an unknown derived trunk     404
+#   users on one main number     bound through the API as extensions of it (`;ext=`): each calls out as their
+#                                  own extension and is rung at the Request-URI that carries it; the main
+#                                  number alone is refused 404 and the carrier sees nothing. That Microsoft
+#                                  asserts the extension this way is for a trial tenant to show
 #   an unbound Teams number      404, and the carrier sees nothing (the positive control is the call out)
 #   a source outside Microsoft's no final response at all: the same INVITE that rings the colleague is a
 #     networks                     stranger's from anywhere else (the positive control is the first call)
@@ -630,6 +634,36 @@ sleep 1
 docker logs "$carrier_container" >"$work/sipp-carrier.log" 2>&1 || true
 [ "$(grep -c 'INVITE sip' "$work/sipp-carrier.log" || true)" = "$invites_before" ] ||
   fail "an unbound Teams number's call reached the carrier"
+
+step "Teams users who share a main number: each calls out as their own extension, the number alone as nobody"
+for shared in 205 206; do
+  api_call POST /extensions "$(jq -cn --arg number "$shared" \
+    '{number: $number, name: "Shared number", voicemail: false}')" >/dev/null
+  bound="$(api_call PUT "/teams/lines/$shared" "$(jq -cn --arg number "+15550105;ext=$shared" '{number: $number}')")"
+  jq -e --arg number "+15550105;ext=$shared" '.number == $number' <<<"$bound" >/dev/null ||
+    fail "binding $shared to an extension of a main number answered $bound"
+done
+for shared in 205 206; do
+  shared_call="teams-shared-$shared-$run@fake.invalid"
+  teams_user "shared-$shared" --source "$microsoft_address" --sni "$derived" --call-id "$shared_call" \
+    --request-uri "sip:+15550199@$derived" --caller "+15550105;ext=$shared" --asserted "+15550105;ext=$shared" --talk 1
+  [ "$(result "shared-$shared" .final)" = 200 ] ||
+    fail "the call out from $shared's Teams user: $(result "shared-$shared" .)"
+  record="$(call_record "$shared_call")"
+  jq -e --arg extension "$shared" '.caller_extension == $extension and .dialled_number == "+15550199"' \
+    <<<"$record" >/dev/null || fail "the call out from $shared's Teams user was recorded as $record"
+done
+sleep 1
+docker logs "$carrier_container" >"$work/sipp-carrier.log" 2>&1 || true
+invites_before="$(grep -c 'INVITE sip' "$work/sipp-carrier.log" || true)"
+teams_user shared-alone --source "$microsoft_address" --sni "$derived" \
+  --request-uri "sip:+15550199@$derived" --caller +15550105 --asserted +15550105
+[ "$(result shared-alone .final)" = 404 ] ||
+  fail "a call naming only the shared main number got $(result shared-alone .)"
+sleep 1
+docker logs "$carrier_container" >"$work/sipp-carrier.log" 2>&1 || true
+[ "$(grep -c 'INVITE sip' "$work/sipp-carrier.log" || true)" = "$invites_before" ] ||
+  fail "a call naming only the shared main number reached the carrier"
 docker rm --force "$carrier_container" >/dev/null 2>&1 || true
 carrier_container=""
 
@@ -688,6 +722,37 @@ record="$(call_record "$to_teams_call")"
 jq -e --arg flow "$teams_flow" '.flow_id == $flow and .outcome.outcome == "answered" and .outcome.by == "201"' \
   <<<"$record" >/dev/null || fail "the call to the Teams user was recorded as $record"
 assert_identity "a direct dial to an extension bound to Teams" "$direct_mark"
+
+step "a call to a Teams user on a shared main number carries their extension in the Request-URI"
+publish_flow '{
+  "name": "Shared main number",
+  "nodes": [
+    {"id": "inbound", "position": {"x": 0, "y": 0}, "block": {"type": "inbound", "numbers": ["+15550116"]}},
+    {"id": "shared", "position": {"x": 200, "y": 0}, "block": {"type": "ring_extension", "extension": "206", "timeout_secs": 20}},
+    {"id": "bye", "position": {"x": 400, "y": 0}, "block": {"type": "hang_up"}}
+  ],
+  "edges": [
+    {"from": "inbound", "port": "next", "to": "shared"},
+    {"from": "shared", "port": "no_answer", "to": "bye"},
+    {"from": "shared", "port": "busy", "to": "bye"},
+    {"from": "shared", "port": "unavailable", "to": "bye"}
+  ]
+}' >/dev/null
+wait_until_connected
+to_shared_call="to-shared-$run@example.invalid"
+shared_mark="$(identity_mark)"
+docker run --rm $(in_the_stack) --volume "$work/scenarios:/scenarios:ro" "$sipp_image" \
+  -sf /scenarios/invite_to_teams_uac.xml -i "$stack_address" -p 5075 -mi "$stack_address" -mp 6075 \
+  -s +15550116 -cid_str "$to_shared_call" -m 1 -timeout 60s -timeout_error "$stack_address:5060" \
+  >"$work/sipp-$to_shared_call.log" 2>&1 ||
+  { tail -n 30 "$work/sipp-$to_shared_call.log" >&2; fail "the call to the Teams user on a shared number was not answered"; }
+invite="$(proxy_log "[.[] | select(.event == \"request\" and .method != \"OPTIONS\")][$shared_mark]")"
+jq -e --arg uri "sip:+15550105;ext=206@$microsoft_address;user=phone" '.method == "INVITE" and .uri == $uri' \
+  <<<"$invite" >/dev/null || fail "the INVITE to the Teams user on a shared number: $invite"
+record="$(call_record "$to_shared_call")"
+jq -e '.outcome.outcome == "answered" and .outcome.by == "206"' <<<"$record" >/dev/null ||
+  fail "the call to the Teams user on a shared number was recorded as $record"
+assert_identity "a call to a Teams user on a shared main number" "$shared_mark"
 
 step "a queue offers its caller to an agent bound to Teams in Teams, never at the agent's desk"
 # The agent has no phone registered here — that is what being bound to Teams means — so this also proves

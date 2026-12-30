@@ -1957,7 +1957,7 @@ async fn the_extensions_an_older_release_stored_are_given_a_mailbox_each() {
             108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
             125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141,
             142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158,
-            159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
+            159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,
         ]
     );
     drop(connection);
@@ -4028,6 +4028,7 @@ async fn the_months_an_older_release_captured_into_become_days_without_their_kee
                 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
                 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
                 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
+                172,
             ]
         );
     }
@@ -32845,6 +32846,105 @@ async fn a_teams_number_binds_to_one_extension_per_organisation_and_is_found_by_
     test.finish().await.expect("cleanup");
 }
 
+/// Teams users who share a main number are bound by their extension of it and found by the whole value, and
+/// the main number alone is never one of them: not bound beside them, and not found when it is there anyway.
+#[tokio::test]
+async fn teams_users_who_share_a_main_number_are_told_apart_by_their_extension() {
+    use siphon_pbx_core::teams::{self, NewTeamsLine};
+    let (test, tenant, _) = set_up().await;
+    let database = &test.database;
+    let administrator = the_administrator(&test, &tenant).await;
+    for number in ["251", "252", "253"] {
+        extensions::create(
+            database,
+            Actor::User(&administrator),
+            &tenant,
+            &NewExtension {
+                number: ExtensionId::from(number),
+                name: "Sam Carter".to_owned(),
+                voicemail: false,
+            },
+        )
+        .await
+        .expect("extension");
+    }
+    let bind = async |extension: &str, number: &str| {
+        teams::bind(
+            database,
+            Actor::User(&administrator),
+            &tenant,
+            extension,
+            &NewTeamsLine {
+                number: number.to_owned(),
+            },
+        )
+        .await
+        .map(|line| line.number)
+    };
+    let found = async |number: &str| {
+        teams::by_number(database, &tenant, number)
+            .await
+            .expect("by number")
+            .map(|line| line.extension.as_str().to_owned())
+    };
+
+    // The positive control of the refusals below: alone, the main number binds and is found.
+    assert_eq!(bind("251", "+15550100").await.expect("alone"), "+15550100");
+    assert_eq!(found("+15550100").await.as_deref(), Some("251"));
+    let refused = bind("252", "+15550100;ext=252").await;
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+
+    // An extension's own binding is replaced, so it does not stand in its own way.
+    assert_eq!(
+        bind("251", "+1-555-0100;EXT=251").await.expect("replace"),
+        "+15550100;ext=251"
+    );
+    bind("252", "+15550100;ext=252").await.expect("a second");
+    // Another main number that starts the same is another number.
+    bind("253", "+155501001").await.expect("a longer number");
+    assert_eq!(found("+15550100;ext=251").await.as_deref(), Some("251"));
+    assert_eq!(found("+15550100;ext=252").await.as_deref(), Some("252"));
+    assert_eq!(found("+155501001").await.as_deref(), Some("253"));
+    assert_eq!(found("+15550100;ext=25").await, None);
+    assert_eq!(found("+15550100").await, None);
+
+    for taken in ["+15550100;ext=252", "+15550100"] {
+        let refused = bind("253", taken).await;
+        assert!(
+            matches!(refused, Err(Error::Conflict(_))),
+            "{taken}: {refused:?}"
+        );
+    }
+
+    // Two binds at once can still leave the mix, and then the main number is found for nobody.
+    let connection = database.get().await.expect("connection");
+    let set = async |number: &str| {
+        connection
+            .execute(
+                "UPDATE teams_lines SET number = $2
+                 WHERE tenant_id = $1::text::uuid AND extension_number = '253'",
+                &[&tenant.as_str(), &number],
+            )
+            .await
+    };
+    set("+15550100").await.expect("the mix");
+    assert_eq!(found("+15550100").await, None);
+    assert_eq!(found("+15550100;ext=252").await.as_deref(), Some("252"));
+
+    // The table holds the same form `check_number` writes.
+    for refused in [
+        "+15550100;ext=",
+        "+15550100;EXT=253",
+        "+15550100;ext=2a",
+        "+15550100;ext=1234567890123456",
+    ] {
+        assert!(set(refused).await.is_err(), "the table took {refused:?}");
+    }
+    set("+15550100;ext=0253").await.expect("an extension");
+    drop(connection);
+    test.finish().await.expect("cleanup");
+}
+
 /// **An Arnacon identity is one extension's across the whole deployment**, unlike a Teams number: the app
 /// listener is one for the deployment, so an identity must say which organisation and extension a call is.
 /// The refusal across two organisations has its positive control: the same identity binds once it is free.
@@ -44797,7 +44897,7 @@ async fn claims_stored_in_either_spelling_are_rewritten_to_one_and_still_route()
             105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
             122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138,
             139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155,
-            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171,
+            156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172,
         ]
     );
     drop(connection);
@@ -45201,7 +45301,7 @@ async fn an_upgraded_database_has_every_row_in_the_schema_and_is_the_same_as_a_n
             106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
             123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139,
             140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156,
-            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171
+            157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172
         ]
     );
     assert_eq!(report.schema_version, latest_version());

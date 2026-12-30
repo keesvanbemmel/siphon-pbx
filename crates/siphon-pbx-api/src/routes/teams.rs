@@ -4,7 +4,7 @@
 //! Who does what, and why:
 //! - **The operator** gives an organisation its subdomain label (`<label>.<base>`), because the name has to
 //!   be in DNS and covered by the SBC certificate, neither of which an organisation controls.
-//! - **The organisation's administrator** binds its own extensions to the E.164 numbers of its Teams users,
+//! - **The organisation's administrator** binds its own extensions to the numbers of its Teams users,
 //!   because they hold the Teams tenant, and a number they bind can only ever reach their own extensions
 //!   (`siphon_pbx_core::teams`).
 //!
