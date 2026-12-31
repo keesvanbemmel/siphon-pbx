@@ -3744,19 +3744,23 @@ number the caller dialled, as it always did. A Prepare bot block that runs again
 out that finds it empty leaves by `no_route`. The `prepared.` names are the engine's: a flow that sets a variable
 of its own by such a name must rename it before it can be published again.
 
-**What a number is refused for**, each `422 {"reason","message"}` with nothing told to the call, so the bot may
-post again within the wait, with another number or with a plain ready: `any_number_not_allowed` (the
-organisation's setting for a bot's transfer to any number, or the operator's over it), `not_a_number` (digits
-with an optional leading `+`), `emergency_number`, `dial_not_connected`, and `dial_beside_connect` (a bot that
-is not taking the call has no media connection to steer). Settings that cannot be read are the bare `404` and an
-error in the log.
+**What a number is refused for**, each `422 {"reason","message"}` with nothing dialled, so the bot may post
+again within the wait, with another number or with a plain ready: `any_number_not_allowed` (the organisation's
+setting for a bot's transfer to any number, or the operator's over it), `not_a_number` (digits with an optional
+leading `+`), `emergency_number`, `dial_not_connected`, `dial_beside_connect` (a bot that is not taking the call
+has no media connection to steer), and, from the call itself, `outbound_flow_refuses` and `no_outbound_flow`.
+Settings that cannot be read are the bare `404` and an error in the log.
 
-**The outbound flow is not asked.** A bot's transfer to a number goes through the organisation's outbound flow,
-which decides what may be called. This number goes from the inbound flow straight to the Dial out's trunks, so
-the emergency numbers of the dialling plan are refused here and the outbound flow's other rules (premium or
-international numbers) do not apply. An organisation with no dialling plan has no emergency numbers to compare
-with, as for a transfer. What stands in their place is the any number setting and the author who
-connected the port; a Match variable block on `prepared.number` ahead of the Dial out filters further.
+**The outbound flow is asked, as for a bot's transfer.** What a bot names is whatever a language model made of a
+stranger's words, so a number that is not one of the organisation's own extensions must be one its outbound flow
+places: the call runs the flow for it exactly as for a bot's transfer to a number, and a flow that hangs up on it,
+plays to the caller first or does anything but reach a Dial out refuses it (`outbound_flow_refuses`), as does an
+organisation with no outbound flow (`no_outbound_flow`). So the outbound flow's rules (premium or international
+numbers, whatever its author refuses) hold for this number as for a phone. The call then still leaves by the
+inbound flow's own Dial out and its trunks. The emergency numbers of the dialling plan are refused whatever the
+outbound flow says, before the call is asked and by the call again, as for a call a bot places. One of the
+organisation's own extensions is not put to the outbound flow, since it is rung with no trunk. The ready post is
+answered once the call has decided; a call that ended or left the block before that is the bare `404`.
 
 **Which number it is** is read as a person in the organisation would dial it, as a transfer's is, and not as a
 carrier delivers one: `0` and the national number is national.

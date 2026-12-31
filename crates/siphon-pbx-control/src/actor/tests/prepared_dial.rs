@@ -56,14 +56,59 @@ fn bot_gives(dial: Option<&'static str>) -> Plan {
     plan
 }
 
+/// The call, with an organisation whose outbound flow places every number out through one trunk.
 async fn called(flow: Flow, plan: Plan) -> Finished {
-    run_call(
-        Lookup::Live(flow),
+    called_placing_out_through(flow, plan, dial_out_flow(CallerId::Trunk)).await
+}
+
+/// The call, with `outbound` as the organisation's outbound flow: what a number the bot gives is put to.
+async fn called_placing_out_through(flow: Flow, plan: Plan, outbound: Flow) -> Finished {
+    run_call_with(
+        FakeResolver::new(Lookup::Live(flow)).placing_calls_out_through(outbound),
         handover(Some(NUMBER)),
         plan,
         FakeHistory::default(),
     )
     .await
+}
+
+/// An outbound flow that places national numbers and refuses international and premium ones: the toll gate
+/// an organisation keeps for its phones. The plan the call reads numbers by is country code 99.
+fn refusing_abroad_and_premium() -> Flow {
+    Flow {
+        name: "Calls out".to_owned(),
+        nodes: vec![
+            node("out", Block::Outbound),
+            node("where", Block::Destination),
+            node(
+                "carrier",
+                Block::DialOut(DialOut {
+                    trunks: vec![TrunkId::from("carrier")],
+                    every_outbound_trunk: false,
+                    whatsapp: None,
+                    to: None,
+                    number: NumberForm::E164,
+                    caller_id: CallerId::Trunk,
+                    ring_secs: 30,
+                }),
+            ),
+            node("refused", Block::HangUp),
+            node("bye", Block::HangUp),
+        ],
+        edges: vec![
+            edge("out", port::NEXT, "where"),
+            edge("where", port::NATIONAL, "carrier"),
+            edge("where", port::INTERNATIONAL, "refused"),
+            edge("where", port::PREMIUM, "refused"),
+            edge("where", port::EMERGENCY, "refused"),
+            edge("where", port::INTERNAL, "refused"),
+            edge("where", port::OTHER, "refused"),
+            edge("carrier", port::NO_ANSWER, "bye"),
+            edge("carrier", port::BUSY, "bye"),
+            edge("carrier", port::REJECTED, "bye"),
+            edge("carrier", port::NO_ROUTE, "bye"),
+        ],
+    }
 }
 
 fn the_record(finished: &Finished) -> &CallRecord {
@@ -166,4 +211,105 @@ async fn a_caller_who_hangs_up_as_the_bot_gives_a_number_leaves_nothing_behind()
         assert_eq!(finished.live_voice_sessions, 0, "{hangs_up_after_ms}");
         assert_eq!(finished.live_calls_left, 0, "{hangs_up_after_ms}");
     }
+}
+
+/// **A number the organisation's outbound flow refuses is not dialled**, as a bot's transfer to it would not be:
+/// the bot is told why and the block goes on waiting, here for the bot to take the call itself. Beside it, a
+/// number the same outbound flow places is dialled, so the refusal is the flow's rule and not the path.
+#[tokio::test(start_paused = true)]
+async fn a_number_the_outbound_flow_refuses_is_not_dialled_and_the_block_still_waits() {
+    let mut plan = bot_gives(Some("+15550142"));
+    plan.prepare.ready_after_a_refused_number = true;
+    let finished = called_placing_out_through(
+        dial_what_the_bot_says(Some(BOT_ID), None),
+        plan,
+        refusing_abroad_and_premium(),
+    )
+    .await;
+    assert!(
+        matches!(
+            finished.dial_answers.as_slice(),
+            [DialAnswer::Refused {
+                code: "outbound_flow_refuses",
+                ..
+            }]
+        ),
+        "{:?}",
+        finished.dial_answers
+    );
+    assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+    assert_eq!(
+        visited(the_record(&finished)),
+        vec!["inbound", "prepare", "bot-has-it"],
+        "the block still waited, and took the bot's next word"
+    );
+
+    // The control: a national number, through the same outbound flow, is dialled.
+    let finished = called_placing_out_through(
+        dial_what_the_bot_says(Some(BOT_ID), None),
+        bot_gives(Some("+9912345678")),
+        refusing_abroad_and_premium(),
+    )
+    .await;
+    assert_eq!(finished.dial_answers, vec![DialAnswer::Accepted]);
+    assert_eq!(
+        visited(the_record(&finished)),
+        vec!["inbound", "prepare", "person", "nobody"]
+    );
+    let [legs] = finished.dials_out.as_slice() else {
+        panic!("expected one call out, got {:?}", finished.dials_out);
+    };
+    assert_eq!(legs[0].uri, "sip:+9912345678@carrier.test:5060");
+}
+
+/// The emergency services are refused by the call whatever the outbound flow says, as for a call a bot places;
+/// the route refuses them before, and this is the check that does not trust it. An organisation with no
+/// outbound flow has nothing that places a number, so a number is refused, while one of its own extensions is
+/// still rung.
+#[tokio::test(start_paused = true)]
+async fn the_emergency_services_and_a_number_with_no_outbound_flow_are_refused_and_an_extension_is_not()
+ {
+    let finished = called_placing_out_through(
+        dial_what_the_bot_says(Some(BOT_ID), None),
+        bot_gives(Some("112")),
+        dial_out_flow_in(CallerId::Trunk, NumberForm::AsDialled),
+    )
+    .await;
+    assert!(
+        matches!(
+            finished.dial_answers.as_slice(),
+            [DialAnswer::Refused {
+                code: "emergency_number",
+                ..
+            }]
+        ),
+        "{:?}",
+        finished.dial_answers
+    );
+    assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+
+    let nothing_out = |dial| {
+        run_call(
+            Lookup::Live(dial_what_the_bot_says(Some(BOT_ID), None)),
+            handover(Some(NUMBER)),
+            bot_gives(Some(dial)),
+            FakeHistory::default(),
+        )
+    };
+    let finished = nothing_out("+9912345678").await;
+    assert!(
+        matches!(
+            finished.dial_answers.as_slice(),
+            [DialAnswer::Refused {
+                code: "no_outbound_flow",
+                ..
+            }]
+        ),
+        "{:?}",
+        finished.dial_answers
+    );
+    assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+    let finished = nothing_out("201").await;
+    assert_eq!(finished.dial_answers, vec![DialAnswer::Accepted]);
+    assert_eq!(finished.dials.len(), 1, "{:?}", finished.dials);
 }

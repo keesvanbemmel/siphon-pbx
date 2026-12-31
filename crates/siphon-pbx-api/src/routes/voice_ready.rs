@@ -1,21 +1,30 @@
 //! A voice bot saying it is ready for a call a Prepare bot block told it about, and the number it may give the
 //! flow to dial instead of taking that call.
 //!
-//! **A number is checked as a bot's transfer to one is** (`bot_transfer::authorise` in the control crate): the
-//! organisation, and the operator over it, must allow its bot any number, and what is named must be one. One
-//! check is stricter. A transfer is placed by the organisation's outbound flow, which decides about the
-//! emergency services; this number goes from an inbound flow straight to a trunk, so they are refused here.
+//! **A number is checked as a bot's transfer to one is.** Here, as `bot_transfer::authorise` does in the control
+//! crate: the organisation, and the operator over it, must allow its bot any number, and what is named must be
+//! one. Then by the call's actor, as `bot_transfer::route_a_number_out` does for a transfer: a number that is
+//! not one of the organisation's own extensions must be one the organisation's outbound flow places, so the
+//! outbound flow's rules (premium, international, whatever its author refuses) hold for it as for a phone or
+//! a transfer, although the call then leaves by the inbound flow's own Dial out. One check is stricter than a
+//! transfer's: the emergency services are refused whatever the outbound flow says, here and again by the
+//! actor, as they are for a call a bot places.
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
-use siphon_pbx_core::voice_sessions::{SessionOwner, SessionToken};
+use siphon_pbx_core::voice_sessions::{
+    DialAnswer, DialAsked, DialReply, Readied, SessionOwner, SessionToken,
+};
 use siphon_pbx_core::{organisation, transfer_destinations};
 use siphon_pbx_flow::validate::is_dialable;
 
-use super::voice::{SessionRoute, answered_elsewhere, authorised, nothing, transfer_refused};
+use super::voice::{
+    ORIGINATE_ANSWER_DEADLINE, SessionRoute, answered_elsewhere, authorised, nothing,
+    transfer_refused,
+};
 use super::voice_connect::checked_connect;
 use crate::AppState;
 
@@ -52,7 +61,8 @@ struct ReadyBody {
 /// Said twice, the second is accepted and tells the call nothing more.
 ///
 /// `dial` is a number for the flow to dial, and the bot not taking the call at all: `422 {reason, message}`
-/// when the flow has no way out for one or the organisation does not allow it.
+/// when the flow has no way out for one, the organisation does not allow it, or the call refuses it because
+/// the organisation's outbound flow would not place it. Answered once the call has decided.
 pub async fn ready(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -107,17 +117,60 @@ pub async fn ready(
             }
         }
     };
+    let (dial, answer) = match dial {
+        Some(number) => {
+            let (reply, answer) = DialReply::new();
+            (Some(DialAsked { number, reply }), Some(answer))
+        }
+        None => (None, None),
+    };
     match state
         .voice_sessions
         .ready(&token, &owner, connect, said.record, dial)
     {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Readied::Asked) => match answer {
+            Some(answer) => dial_answered(&owner, answer).await,
+            None => StatusCode::NO_CONTENT.into_response(),
+        },
+        Ok(Readied::First | Readied::Again) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => {
             tracing::debug!(
                 organisation = %owner.tenant,
                 bot = %owner.bot,
                 %error,
                 "a voice bot's ready callback was not delivered"
+            );
+            nothing()
+        }
+    }
+}
+
+/// What the call's actor said about a number the bot gave: `204` when the flow dials it, `422 {reason, message}`
+/// when it does not (the block still waits, and the bot may post again), and the bare `404` of a late callback
+/// when the call ended or left the block before it was read. The actor reads the organisation's outbound flow
+/// and runs it, and never waits on anything a far end does, so the deadline only meets a call that has stopped
+/// answering for itself, as a bot's request for a call does.
+async fn dial_answered(
+    owner: &SessionOwner,
+    answer: tokio::sync::oneshot::Receiver<DialAnswer>,
+) -> Response {
+    match tokio::time::timeout(ORIGINATE_ANSWER_DEADLINE, answer).await {
+        Ok(Ok(DialAnswer::Accepted)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(DialAnswer::Refused { code, message })) => {
+            tracing::info!(
+                organisation = %owner.tenant,
+                bot = %owner.bot,
+                reason = code,
+                "the call refused a number a voice bot gave for a call it was told about"
+            );
+            transfer_refused(StatusCode::UNPROCESSABLE_ENTITY, code, message)
+        }
+        Ok(Err(_)) => nothing(),
+        Err(_) => {
+            tracing::error!(
+                organisation = %owner.tenant,
+                bot = %owner.bot,
+                "a call did not answer about a number its voice bot gave in time; refusing it"
             );
             nothing()
         }

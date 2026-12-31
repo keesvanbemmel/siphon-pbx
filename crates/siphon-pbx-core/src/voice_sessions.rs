@@ -256,7 +256,7 @@ pub enum VoiceReport {
     Ready {
         connect: Option<String>,
         record: bool,
-        dial: Option<String>,
+        dial: Option<DialAsked>,
     },
     /// A listener asks for a bot to be brought into the call, and is waiting on the answer. Only a listener's
     /// session takes it, and a listener's session takes nothing else: the one thing a bystander may ask.
@@ -385,6 +385,28 @@ pub type TransferStateReply = Reply<Option<TransferStatus>>;
 
 /// Where a bot's request for a new call is answered.
 pub type OriginateReply = Reply<OriginateAnswer>;
+
+/// Where the call's actor answers a number a bot gave a Prepare bot block to dial.
+pub type DialReply = Reply<DialAnswer>;
+
+/// A number a bot gave a Prepare bot block to dial instead of taking the call, and where the call's actor
+/// says whether it may be. Already checked by the route against the organisation's settings; the actor puts
+/// it to the organisation's outbound flow, as a bot's transfer to a number is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialAsked {
+    pub number: String,
+    pub reply: DialReply,
+}
+
+/// What the call's actor says about a number a bot gave to dial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialAnswer {
+    /// The flow dials it.
+    Accepted,
+    /// Not dialled, and the block still waits, so the bot may post again. `code` is the machine-readable
+    /// reason, `message` the words, this side's own and never the bot's.
+    Refused { code: &'static str, message: String },
+}
 
 impl<Answer> Reply<Answer> {
     /// A reply, and the receiver the waiting request reads its answer from.
@@ -543,6 +565,9 @@ pub enum Readied {
     First,
     /// The bot had already said it, so nothing was sent a second time.
     Again,
+    /// The bot gave a number to dial: the call's actor has been asked, and answers on the number's
+    /// [`DialReply`]. Not yet ready: a refused number leaves the block waiting, and the bot may post again.
+    Asked,
 }
 
 /// Why a report was not delivered.
@@ -715,7 +740,8 @@ impl VoiceSessions {
     /// when `record` is set. `connect` is the address of the
     /// instance that is to take the media connection, **already checked by the caller**: this registry does
     /// not know the bot's instance domain or the deployment's networks, and so cannot check it. `dial` is a
-    /// number for the flow to dial instead of handing the bot the call, checked by the caller likewise.
+    /// number for the flow to dial instead of handing the bot the call, checked by the caller likewise and then put
+    /// to the call's actor, which answers on its reply.
     ///
     /// Answered as an unknown token when the session is not being prepared (a live one, or one already
     /// released), so a late callback after the call moved on is a miss like any other. The first call tells
@@ -727,7 +753,7 @@ impl VoiceSessions {
         owner: &SessionOwner,
         connect: Option<String>,
         record: bool,
-        dial: Option<String>,
+        dial: Option<DialAsked>,
     ) -> Result<Readied, ReportError> {
         let mut sessions = self
             .sessions
@@ -746,7 +772,9 @@ impl VoiceSessions {
         }
         // Never blocking while the lock is held, as `report` does not. Marked only once the call's actor
         // has been told, so a callback that could not be delivered can be retried within the wait rather
-        // than being the one that was swallowed.
+        // than being the one that was swallowed. A number to dial is not marked at all: the actor may refuse
+        // it, and the block then still waits for the bot's next word.
+        let asked = dial.is_some();
         session
             .reports
             .try_send(VoiceReport::Ready {
@@ -755,6 +783,9 @@ impl VoiceSessions {
                 dial,
             })
             .map_err(|_| ReportError::NotWaiting)?;
+        if asked {
+            return Ok(Readied::Asked);
+        }
         if let Phase::Preparing { ready, .. } = &mut session.phase {
             *ready = true;
         }
@@ -2060,10 +2091,11 @@ mod tests {
         );
     }
 
-    /// A number reaches the call as it was given, and the ports it could leave by are only there to be asked
-    /// about while the call is being prepared.
+    /// A number reaches the call as it was given, with the reply the call's actor answers on, and leaves the
+    /// session waiting: the actor may refuse it, after which the bot may post again. The ports it could leave
+    /// by are only there to be asked about while the call is being prepared.
     #[tokio::test]
-    async fn a_ready_callback_carries_a_number_to_dial_and_the_session_says_where_one_could_go() {
+    async fn a_ready_callback_carries_a_number_to_dial_and_leaves_the_session_waiting() {
         let sessions = VoiceSessions::default();
         let (office, _) = tenants();
         let (assistant, _, _) = bots();
@@ -2075,21 +2107,50 @@ mod tests {
         let token = SessionToken::new("abc123");
         let mut reports = sessions.open_preparing(token.clone(), &me, brief(), ports);
         assert_eq!(sessions.dial_ports(&token), Some(ports));
-        let number = || Some("+15550142".to_owned());
+        let (reply, answered) = DialReply::new();
+        let asked = DialAsked {
+            number: "+15550142".to_owned(),
+            reply,
+        };
         assert_eq!(
-            sessions.ready(&token, &me, None, false, number()),
+            sessions.ready(&token, &me, None, false, Some(asked.clone())),
+            Ok(Readied::Asked)
+        );
+        let Some(VoiceReport::Ready {
+            connect: None,
+            record: false,
+            dial: Some(delivered),
+        }) = reports.recv().await
+        else {
+            panic!("the number did not reach the call");
+        };
+        assert_eq!(
+            delivered, asked,
+            "the number and its reply reach the call as given"
+        );
+        delivered.reply.answer(DialAnswer::Refused {
+            code: "outbound_flow_refuses",
+            message: "not placed".to_owned(),
+        });
+        assert!(matches!(
+            answered.await,
+            Ok(DialAnswer::Refused {
+                code: "outbound_flow_refuses",
+                ..
+            })
+        ));
+
+        // Still waiting: the bot's next word reaches the call, and a plain ready is the one that marks it.
+        assert_eq!(
+            sessions.ready(&token, &me, None, false, None),
             Ok(Readied::First)
         );
-        assert_eq!(
+        assert!(matches!(
             reports.recv().await,
-            Some(VoiceReport::Ready {
-                connect: None,
-                record: false,
-                dial: number(),
-            })
-        );
+            Some(VoiceReport::Ready { dial: None, .. })
+        ));
         assert_eq!(
-            sessions.ready(&token, &me, None, false, number()),
+            sessions.ready(&token, &me, None, false, None),
             Ok(Readied::Again)
         );
         assert!(reports.try_recv().is_err(), "a second event was sent");

@@ -16091,9 +16091,33 @@ async fn a_ready_callback_may_ask_for_the_call_to_be_recorded() {
 /// **A bot may answer with a number to dial**, `{"dial": "+15550142"}`, checked as its transfer to a number is.
 /// Each refusal is a `422` with its reason and reaches nothing; the same session then takes the number that is
 /// allowed, which is what shows the refusal came from the one thing that was wrong.
+/// Read the next ready callback that reaches the call, answer the number it gives with `answer` as the call's
+/// actor would, and say what it carried: whether it asked to be recorded, and the number. `None` when nothing
+/// reached the call.
+async fn answer_a_dial(
+    reports: &mut tokio::sync::mpsc::Receiver<siphon_pbx_core::voice_sessions::VoiceReport>,
+    answer: siphon_pbx_core::voice_sessions::DialAnswer,
+) -> Option<(bool, Option<String>)> {
+    use siphon_pbx_core::voice_sessions::VoiceReport;
+    match reports.recv().await? {
+        VoiceReport::Ready {
+            connect: None,
+            record,
+            dial,
+        } => {
+            let number = dial.map(|asked| {
+                asked.reply.answer(answer);
+                asked.number
+            });
+            Some((record, number))
+        }
+        other => panic!("not a ready callback: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn a_ready_callback_may_give_a_number_to_dial_when_the_flow_and_the_organisation_allow_one() {
-    use siphon_pbx_core::voice_sessions::VoiceReport;
+    use siphon_pbx_core::voice_sessions::DialAnswer;
     use siphon_pbx_flow::executor::DialPorts;
     let test = TestDatabase::migrated().await.expect("test database");
     let (mut operator, mut office) = onboard(&test).await;
@@ -16172,9 +16196,11 @@ async fn a_ready_callback_may_give_a_number_to_dial_when_the_flow_and_the_organi
             reports.try_recv().is_err(),
             "{body}: a refused number reached the call"
         );
-        let accepted = office
-            .session_request(&path, secret, Some(allowed.clone()), None)
-            .await;
+        // The call's side answers a number it is given, as its actor does once the outbound flow places it.
+        let (accepted, delivered) = tokio::join!(
+            office.session_request(&path, secret, Some(allowed.clone()), None),
+            answer_a_dial(&mut reports, DialAnswer::Accepted),
+        );
         assert_eq!(
             accepted.status.as_u16(),
             204,
@@ -16182,15 +16208,48 @@ async fn a_ready_callback_may_give_a_number_to_dial_when_the_flow_and_the_organi
             accepted.body
         );
         assert_eq!(
-            reports.recv().await,
-            Some(VoiceReport::Ready {
-                connect: None,
-                record: allowed["record"] == true,
-                dial: allowed["dial"].as_str().map(str::to_owned),
-            }),
+            delivered,
+            Some((
+                allowed["record"] == true,
+                allowed["dial"].as_str().map(str::to_owned)
+            )),
             "{allowed}"
         );
     }
+
+    // The call refuses the number (its outbound flow does not place it): the bot is told why, and the block
+    // still waits, so the bot's next word is taken.
+    let path = "/voice/sessions/00000000000001e0/ready";
+    let mut reports =
+        open_a_session_preparing_with(&office, "00000000000001e0", &office_id, &bot_id, dial);
+    let (refused, delivered) = tokio::join!(
+        office.session_request(path, secret, Some(good.clone()), None),
+        answer_a_dial(
+            &mut reports,
+            DialAnswer::Refused {
+                code: "outbound_flow_refuses",
+                message: "the organisation's outbound flow does not place a call to that number"
+                    .to_owned(),
+            },
+        ),
+    );
+    assert_eq!(
+        delivered,
+        Some((false, Some("+15550142".to_owned()))),
+        "the number reached the call"
+    );
+    assert_eq!(refused.status.as_u16(), 422, "{}", refused.body);
+    assert_eq!(refused.body["reason"], "outbound_flow_refuses");
+    let (plain, delivered) = tokio::join!(
+        office.session_request(path, secret, Some(json!({})), None),
+        answer_a_dial(&mut reports, DialAnswer::Accepted),
+    );
+    assert_eq!(plain.status, StatusCode::NO_CONTENT, "{}", plain.body);
+    assert_eq!(
+        delivered,
+        Some((false, None)),
+        "the block still waited after the refusal"
+    );
 
     // The organisation's setting, and then the operator's over it. A plain ready is still taken after either.
     let path = "/voice/sessions/00000000000001f0/ready";

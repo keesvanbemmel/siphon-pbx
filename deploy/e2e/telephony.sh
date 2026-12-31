@@ -138,7 +138,9 @@
 #                                      answered only when it answers; an own extension's phone rings and the
 #                                      carrier sees nothing; a number shaped like an extension goes to the trunk
 #                                      that carries them; a recording asked for is kept; a busy person is a 486;
-#                                      with any number off the bot is refused and takes the call itself
+#                                      with any number off the bot is refused and takes the call itself; a
+#                                      number the outbound flow refuses (abroad) is refused 422 and never
+#                                      dialled, while a national one through that same flow is
 #   a new organisation starts with    200: `voice-bot apply` turns the setting on and says only that
 #     a flow to that bot               changed; the organisation that existed keeps its flows unchanged; a
 #                                      new one starts with one published flow on its catch-all, and a call
@@ -7110,11 +7112,67 @@ if grep -qE '^INVITE sip:' <<<"$(given_received 5090)"; then
   fail "a number the organisation does not allow was dialled: $(given_received 5090)"
 fi
 
+# 7. The organisation's outbound flow refuses numbers abroad, as its phones' toll gate: a bot that gives one is
+# refused 422 with the outbound flow's reason, nothing reaches the carrier, and the bot takes the call itself.
+given_any_number true
+abroad_refused_flow="$(publish_flow "$(jq -cn --arg trunk "$carrier_trunk" '{
+  name: "Calls out at home only",
+  nodes: [
+    {id: "start", position: {x: 0, y: 0}, block: {type: "outbound"}},
+    {id: "where", position: {x: 200, y: 0}, block: {type: "destination"}},
+    {id: "carrier", position: {x: 400, y: 0}, block: {type: "dial_out", trunks: [$trunk],
+      number: {form: "e164"}, caller_id: {from: "trunk"}, ring_secs: 30}},
+    {id: "refused", position: {x: 400, y: 200}, block: {type: "hang_up"}}
+  ],
+  edges: [
+    {from: "start", port: "next", to: "where"},
+    {from: "where", port: "national", to: "carrier"},
+    {from: "where", port: "international", to: "refused"},
+    {from: "where", port: "premium", to: "refused"},
+    {from: "where", port: "emergency", to: "refused"},
+    {from: "where", port: "internal", to: "refused"},
+    {from: "where", port: "other", to: "refused"}
+  ]
+}')")"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$abroad_refused_flow" '{flow_id: $flow}')" >/dev/null ||
+  fail "the outbound flow that refuses numbers abroad could not be made the organisation's"
+carrier_container="$(given_far_end carrier_uas.xml 5090 6090)"
+call_id="e2e-given-abroad-$run@example.invalid"
+serve_prepared_call invite_prepare_bot_uac.xml +15550167 "$call_id" \
+  "--finish --prepare ready --prepare-delay-secs 1 --dial +442079460123" 2
+jq -es 'any(.[]; .dial_refused.reason == "outbound_flow_refuses" and .ready_status == 204)
+  and any(.[]; .target != null and .report_status == 204)' <<<"$(stub_summaries "$call_id")" >/dev/null || {
+  cat "$work/bot-$call_id.log" >&2
+  fail "a number abroad that the outbound flow refuses was not refused to the bot, or the bot did not take the call"
+}
+if grep -qE '^INVITE sip:' <<<"$(given_received 5090)"; then
+  docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+  fail "a number the outbound flow refuses was dialled: $(given_received 5090)"
+fi
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+
+# 8. The control: a national number, through the same outbound flow, is dialled over the carrier.
+carrier_container="$(given_far_end carrier_uas.xml 5090 6090)"
+call_id="e2e-given-national-$run@example.invalid"
+serve_prepared_call invite_ring_answered_uac.xml +15550167 "$call_id" \
+  "--prepare ready --prepare-delay-secs 1 --dial +15550188" 2
+docker rm --force "$carrier_container" >/dev/null 2>&1 || true
+carrier_container=""
+grep -qE '^INVITE sip:\+15550188@' <<<"$(given_received 5090)" ||
+  fail "a national number through the outbound flow that refuses only numbers abroad was not dialled: $(given_received 5090)"
+given_bot "$call_id"
+api_call PUT /organisation/outbound-flow \
+  "$(jq -cn --arg flow "$outbound_flow" '{flow_id: $flow}')" >/dev/null ||
+  fail "the organisation's outbound flow could not be put back"
+api_call DELETE "/flows/$abroad_refused_flow" >/dev/null ||
+  fail "the outbound flow that refuses numbers abroad could not be removed"
+
 api_call DELETE "/flows/$given_flow" >/dev/null || fail "the flow that dials for the bot could not be removed"
 api_call DELETE "/extensions/$given_extension" >/dev/null || fail "extension $given_extension could not be removed"
 api_call PUT "/trunks/$link_trunk" "$(link_trunk_settings false)" >/dev/null
 set_stub_bot_prepare "$bot_id" Assistant "$BOT_PORT" "$bot_secret" "" none
-printf '   (dialled on a trunk, on an extension, on a linked system, recorded, busy; refused, and the bot took the call)\n'
+printf '   (dialled on a trunk, on an extension, on a linked system, recorded, busy; refused by the setting and by the outbound flow, and the bot took the call; national dialled through that flow)\n'
 
 fi
 if step 2+13 "what a carrier is offered for its media comes from its own trunk, and the trunk can override the inference"; then
