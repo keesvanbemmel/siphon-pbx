@@ -16,8 +16,8 @@ All notable changes to siphon-pbx are documented here. The format follows
   One of the organisation's own extensions is rung directly, and a number shaped like an extension that is nobody's
   here goes only over a trunk that carries extensions. Refused with `422 {"reason", "message"}`, after which the bot
   may post again: `any_number_not_allowed`, `not_a_number`, `emergency_number`, `dial_not_connected`,
-  `dial_beside_connect`, `outbound_flow_refuses` and `no_outbound_flow`. A number that is not one of the
-  organisation's own extensions must be one its outbound flow places, as for a bot's transfer, so its premium and
+  `dial_beside_connect`, `outbound_flow_refuses` and `no_outbound_flow`. A number the dialling plan does not read
+  as an extension must be one its outbound flow places, as for a bot's transfer, so its premium and
   international rules hold; the emergency services are refused whatever the flow says. Variable names starting with `prepared.` are now the engine's: a flow that sets one
   of its own must rename it before it is published again. No migration.
 

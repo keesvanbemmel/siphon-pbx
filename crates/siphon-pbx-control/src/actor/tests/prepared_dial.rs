@@ -313,3 +313,89 @@ async fn the_emergency_services_and_a_number_with_no_outbound_flow_are_refused_a
     assert_eq!(finished.dial_answers, vec![DialAnswer::Accepted]);
     assert_eq!(finished.dials.len(), 1, "{:?}", finished.dials);
 }
+
+/// [`dial_what_the_bot_says`] with its Dial out over both the carrier and a trunk to a linked phone system,
+/// sending the number as dialled: what an organisation that forwards calls to its own short numbers has.
+fn dial_what_the_bot_says_over_the_linked_trunk() -> Flow {
+    let mut flow = dial_what_the_bot_says(Some(BOT_ID), None);
+    for node in &mut flow.nodes {
+        if let Block::DialOut(dial) = &mut node.block {
+            dial.trunks = vec![TrunkId::from("carrier"), TrunkId::from("linked")];
+            dial.number = NumberForm::AsDialled;
+        }
+    }
+    flow
+}
+
+/// A short number the plan reads as an extension, which is not one of the organisation's own: it lives on a
+/// linked phone system. The block's Dial out sends such a number only over a trunk that carries extensions,
+/// so the outbound flow, which would refuse it, is not asked.
+#[tokio::test(start_paused = true)]
+async fn an_internal_number_on_a_linked_system_is_dialled_over_its_trunk_though_the_outbound_flow_refuses_it()
+ {
+    let finished = run_call_with(
+        FakeResolver::new(Lookup::Live(dial_what_the_bot_says_over_the_linked_trunk()))
+            .placing_calls_out_through(refusing_abroad_and_premium())
+            .with_trunk_carrying_extensions("linked"),
+        handover(Some(NUMBER)),
+        bot_gives(Some("250")),
+        FakeHistory::default(),
+    )
+    .await;
+    assert_eq!(finished.dial_answers, vec![DialAnswer::Accepted]);
+    let [legs] = finished.dials_out.as_slice() else {
+        panic!("expected one call out, got {:?}", finished.dials_out);
+    };
+    assert_eq!(legs.len(), 1, "only the linked trunk carries it: {legs:?}");
+    assert_eq!(legs[0].uri, "sip:250@linked.test:5060");
+}
+
+/// The same number with no trunk that carries extensions: answered, and the Dial out ends the call through its
+/// no-route port rather than leaving it hanging or reaching a carrier.
+#[tokio::test(start_paused = true)]
+async fn an_internal_number_with_no_trunk_carrying_extensions_ends_cleanly() {
+    let finished = run_call_with(
+        FakeResolver::new(Lookup::Live(dial_what_the_bot_says_over_the_linked_trunk()))
+            .placing_calls_out_through(refusing_abroad_and_premium()),
+        handover(Some(NUMBER)),
+        bot_gives(Some("250")),
+        FakeHistory::default(),
+    )
+    .await;
+    assert_eq!(finished.dial_answers, vec![DialAnswer::Accepted]);
+    assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+    assert_eq!(
+        visited(the_record(&finished)),
+        vec!["inbound", "prepare", "person", "nobody"]
+    );
+}
+
+/// Without a dialling plan nothing says a short number is internal, so it is put to the outbound flow as
+/// before, which refuses it here.
+#[tokio::test(start_paused = true)]
+async fn without_a_dialling_plan_a_short_number_is_still_put_to_the_outbound_flow() {
+    let mut plan = bot_gives(Some("250"));
+    plan.prepare.ready_after_a_refused_number = true;
+    let finished = run_call_with(
+        FakeResolver::new(Lookup::Live(dial_what_the_bot_says_over_the_linked_trunk()))
+            .placing_calls_out_through(refusing_abroad_and_premium())
+            .with_trunk_carrying_extensions("linked")
+            .without_a_number_plan(),
+        handover(Some(NUMBER)),
+        plan,
+        FakeHistory::default(),
+    )
+    .await;
+    assert!(
+        matches!(
+            finished.dial_answers.as_slice(),
+            [DialAnswer::Refused {
+                code: "outbound_flow_refuses",
+                ..
+            }]
+        ),
+        "{:?}",
+        finished.dial_answers
+    );
+    assert!(finished.dials_out.is_empty(), "{:?}", finished.dials_out);
+}

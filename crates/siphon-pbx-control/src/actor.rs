@@ -7925,10 +7925,30 @@ impl Calling<'_> {
         tenant: &TenantId,
         directory: &StaticDirectory,
     ) -> Option<crate::bot_transfer::Refused> {
-        let emergency = directory
-            .number_plan()
-            .is_some_and(|plan| crate::resolve::dials_an_emergency_number(plan, number));
-        if !emergency && directory.has_extension(&ExtensionId::from(number.to_owned())) {
+        let plan = directory.number_plan();
+        let emergency =
+            plan.is_some_and(|plan| crate::resolve::dials_an_emergency_number(plan, number));
+        if emergency {
+            return crate::bot_transfer::route_a_number_out(
+                services.resolver.as_ref(),
+                tenant,
+                number,
+                &self.caller_number,
+                crate::bot_transfer::Emergency::Refuse,
+                services.clock.now(),
+            )
+            .await
+            .err();
+        }
+        // A number the plan reads as an extension is not put to the outbound flow: the block's Dial out
+        // sends it only over a trunk that carries extensions (a linked phone system), never to a
+        // carrier, so the toll rules have nothing to decide. Without a plan only the organisation's own
+        // extensions are known to be internal.
+        let internal = plan.is_some_and(|plan| {
+            siphon_pbx_flow::numbers::read(plan, number).destination
+                == siphon_pbx_flow::numbers::Destination::Internal
+        });
+        if internal || directory.has_extension(&ExtensionId::from(number.to_owned())) {
             return None;
         }
         crate::bot_transfer::route_a_number_out(
@@ -14519,6 +14539,10 @@ pub(crate) mod tests {
         forwardings: Vec<(&'static str, siphon_pbx_flow::directory::Forwarding)>,
         /// The trunks a forward to a number outside may leave through. Empty is an organisation with none.
         forwarding_trunks: Vec<&'static str>,
+        /// Trunks to another phone system, which take numbers shaped like extensions.
+        trunks_carrying_extensions: Vec<&'static str>,
+        /// The organisation has no dialling plan.
+        without_number_plan: bool,
         /// What the call came through Microsoft Teams as, when the resolution says it did.
         teams: Option<crate::control::TeamsCaller>,
         /// The number the lookup says it matched, as the real resolver reports it.
@@ -14605,6 +14629,8 @@ pub(crate) mod tests {
                 ims_lines: Vec::new(),
                 forwardings: Vec::new(),
                 forwarding_trunks: Vec::new(),
+                trunks_carrying_extensions: Vec::new(),
+                without_number_plan: false,
                 teams: None,
                 routed: None,
                 teams_lines: Vec::new(),
@@ -14771,11 +14797,36 @@ pub(crate) mod tests {
                 .fold(directory, |directory, extension| {
                     directory.with_reject_anonymous(*extension)
                 });
+            let directory = self
+                .trunks_carrying_extensions
+                .iter()
+                .fold(directory, |directory, trunk| {
+                    directory.with_trunk_carrying_extensions(*trunk)
+                });
+            let directory = if self.without_number_plan {
+                directory.without_number_plan()
+            } else {
+                directory
+            };
             self.outbound_caller_ids
                 .iter()
                 .fold(directory, |directory, (extension, number)| {
                     directory.with_extension_outbound_caller_id(*extension, *number)
                 })
+        }
+
+        /// `trunk` reaches another phone system, which takes numbers shaped like extensions. Every trunk is
+        /// then routed to a host of its own name, so a test can tell which trunk a call left through.
+        fn with_trunk_carrying_extensions(mut self, trunk: &'static str) -> Self {
+            self.trunks_carrying_extensions.push(trunk);
+            self.trunk_route = Some("sip:{trunk}.test:5060;transport=udp".to_owned());
+            self
+        }
+
+        /// The organisation has not set up a dialling plan.
+        fn without_a_number_plan(mut self) -> Self {
+            self.without_number_plan = true;
+            self
         }
 
         /// The organisation publishes this flow for the calls its own phones place, which is also what

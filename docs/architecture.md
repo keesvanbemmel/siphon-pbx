@@ -3752,8 +3752,9 @@ has no media connection to steer), and, from the call itself, `outbound_flow_ref
 Settings that cannot be read are the bare `404` and an error in the log.
 
 **The outbound flow is asked, as for a bot's transfer.** What a bot names is whatever a language model made of a
-stranger's words, so a number that is not one of the organisation's own extensions must be one its outbound flow
-places: the call runs the flow for it exactly as for a bot's transfer to a number, and a flow that hangs up on it,
+stranger's words, so a number the dialling plan does not read as an extension must be one its outbound flow
+places (a number it reads as one, the organisation's own or a linked phone system's, goes only to an extension or
+over a trunk that carries extensions, never to a carrier, so it is not asked): the call runs the flow for it exactly as for a bot's transfer to a number, and a flow that hangs up on it,
 plays to the caller first or does anything but reach a Dial out refuses it (`outbound_flow_refuses`), as does an
 organisation with no outbound flow (`no_outbound_flow`). So the outbound flow's rules (premium or international
 numbers, whatever its author refuses) hold for this number as for a phone. The call then still leaves by the
